@@ -426,3 +426,11 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 **X0 落地（施工 ⑨）**：`run_artifacts` 的读写门是**可选接口** `ArtifactStore`（§9.6「新接口 = MINOR」，`JobQueue` 的 10 方法一个字没动），内存 + PG 各一个实现，`cmd` 用 `store.Artifacts()` 装配并开 `WithArtifacts`。三条口径写死在两个实现共用处：① 未知 run 拒写（PG 是 FK 23503、内存显式查 `Memory.Get`——同一段代码换实现不能换行为）；② 同身份重写幂等、**不刷 `created_at`**；③ 同 run_id 身份漂移 → `ErrArtifactConflict`，**不覆盖**（三 hash 是坐标，覆盖等于把两次 run 的留痕并成一次）。读面 `GET /api/runs/{id}/provenance` 只做 `run_artifacts ⋈ backtest_jobs`：hash / 指针 / 生效值来自留痕表，**`result_status` 只从 `backtest_jobs` 取**；没有留痕时按两轴分三态（非终态 409 / 终态 failed·cancelled 404 / 终态 completed·invalid 500）。父 GET 的 `children[]` 逐子补三 hash（`run_spec_hash` 来自行的 `request_hash`，另两个来自留痕；未写入就省略，不伪造）。**已落**：生产者经 `POST /api/runs/jobs/{id}/artifacts`（`SVC-ORCH-G2`）由 core worker 写入，2026-11-10 真 run 取证（`QT-44`）；全量 R5 已落（`SVC-ORCH-G1`，2026-11-09）。
 
 **自检结论**（施工 ⑩ 后）：队列的语义面与 durable 面已落地（内存 + PG 同一套 qtest，45 条/实现）；`internal/plan` 把 X5b 的**规划与汇总**做成了纯函数，`internal/plansuite` 的 8 条共享用例同跑两种父；父记录的身份 / 提交 / 汇总已落 `internal/parents` + 两个 `ParentStore` 实现；**子 run 入队已落（施工 ⑩）——提交一次就写出父记录 + 全部子 run（`parent_job_id`），`GET /parents/{id}` 的 `children[]` 不再是空数组**；X0 的 `run_artifacts` 读写与 `/provenance` 已落两个实现 + HTTP。**已收口（2026-11-11）**：worker 领取执行（`SVC-ORCH-G3`，`ClaimByKernel` 与 `ArtifactStore.SaveArtifact` 的生产消费方是 core 的 `cmd/worker`）、worker 端点（施工 ⑪）、鉴权 R5（`SVC-ORCH-G1`）均已落；`pkg/backtest` 侧迁移属 core（见 `tellurion:docs/TASKS.md`）。判据是「队列可运行、父计划可提交 / 可入队 / 可汇总落库、三 hash 可从 HTTP 读写、core worker 可领取并跑通真引擎」。
+
+## 10. v2.0 目标增量（目标，非现状）
+
+> 本节只记**本仓在 v2.0 中会多做什么**，是目标而非现状；现行行为以上文与三份契约为准。v2.0 的唯一目标真相在 `tellurion-docs:docs/design/v2-0-target-architecture.md`，本仓不复制其正文；施工只认 `tellurion:docs/TASKS.md` 的工单，所需 ADR 未 `Accepted` 前不得当成已批准，未触发不建设。（2026-11-30 增补）
+
+- **本仓增量**：按门禁调度重放、样本外、影子与前瞻 paper 对照，保留任务与证据坐标。
+- **门禁关联**：P1a（重放证据）、P1c、P2b（影子 → 前瞻 paper 排序）。
+- **不变边界**：不解释结果、不重算权威指标、不做风控裁决；`run` 是任务域，不含订单 / 持仓。

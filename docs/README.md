@@ -61,3 +61,4 @@ verified-by: M8 接口对表（QT-44 前置 ②）
 | 全局决策 / ADR-D 索引 | `tellurion:docs/design/qt-decoupling/project-engineering-file.md` |
 | 数据归属总表（DDD 分库） | `tellurion:docs/design/qt-decoupling/data-service-contract-and-ownership.md` |
 | 跨仓任务总台账 | `tellurion:docs/TASKS.md` |
+| v2.0 目标架构与九段门禁（**目标，非现状**） | `tellurion-docs:docs/design/v2-0-target-architecture.md` |
