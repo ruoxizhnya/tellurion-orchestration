@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-11
-verified-by: 代码-文档对齐审计（2026-11-11：X5b/X0/R5 状态由「未落」翻 ✅，引 SVC-ORCH-G1/G2/G3 与 QT-44 取证）；SVC-ORCH-G1 契约收编（§9.3 增 `ClaimView` / `ParentSubmitRequest` 行，`ProvenanceResponse` 契约位改 `contracts/run`）；2026-10-25 施工 ⑪
+last-verified: 2026-11-30
+verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节与本次治理修复；仅文档复核，未重验代码现状）；此前：代码-文档对齐审计（2026-11-11：X5b/X0/R5 状态由「未落」翻 ✅，引 SVC-ORCH-G1/G2/G3 与 QT-44 取证）；SVC-ORCH-G1 契约收编（§9.3 增 `ClaimView` / `ParentSubmitRequest` 行，`ProvenanceResponse` 契约位改 `contracts/run`）；2026-10-25 施工 ⑪
 ---
 
 # 架构 — tellurion-orchestration
