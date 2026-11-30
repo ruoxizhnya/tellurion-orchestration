@@ -41,8 +41,9 @@ func TestMigrateIsIdempotentAndCreatesTheWholeSchema(t *testing.T) {
 		}
 	}
 
-	// 表数与清单对表 docs/db-schema.md §1：run schema 七张（裁-13 起含 parent_jobs，
-	// v2 门禁证据起含 run_evidence；strategy_state 不在此，H5 裁决）。
+	// 表数与清单对表 docs/db-schema.md §1：run schema 八张（裁-13 起含 parent_jobs，
+	// v2 门禁证据起含 run_evidence，P1C 失败尝试留痕起含 evidence_attempts；
+	// strategy_state 不在此，H5 裁决）。
 	var tables []string
 	rows, err := store.Pool().Query(ctx, `
 		SELECT table_name FROM information_schema.tables
@@ -58,7 +59,7 @@ func TestMigrateIsIdempotentAndCreatesTheWholeSchema(t *testing.T) {
 		tables = append(tables, n)
 	}
 	rows.Close()
-	want := []string{"backtest_jobs", "batch_runs", "parent_jobs", "run_artifacts", "run_evidence", "walk_forward_reports", "worker_registry"}
+	want := []string{"backtest_jobs", "batch_runs", "evidence_attempts", "parent_jobs", "run_artifacts", "run_evidence", "walk_forward_reports", "worker_registry"}
 	if strings.Join(tables, ",") != strings.Join(want, ",") {
 		t.Fatalf("run schema tables = %v, want %v", tables, want)
 	}
@@ -70,7 +71,7 @@ func TestMigrateIsIdempotentAndCreatesTheWholeSchema(t *testing.T) {
 		"backtest_jobs_parent_idx",
 		"batch_runs_idempotency_key_uidx", "walk_forward_reports_idempotency_key_uidx",
 		"parent_jobs_idempotency_key_uidx", "parent_jobs_plan_hash_uidx", "parent_jobs_kind_status_idx",
-		"run_evidence_run_idx",
+		"run_evidence_run_idx", "evidence_attempts_run_idx",
 	} {
 		var n int
 		if err := store.Pool().QueryRow(ctx,

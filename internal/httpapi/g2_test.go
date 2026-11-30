@@ -174,6 +174,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodGet, "/api/runs/parents/x", "GET /api/runs/parents/{id}"},
 		{http.MethodGet, "/api/runs/x/provenance", "GET /api/runs/{rest...}"},
 		{http.MethodGet, "/api/runs/x/evidence", "GET /api/runs/{rest...}"},
+		{http.MethodGet, "/api/runs/x/evidence-attempts", "GET /api/runs/{rest...}"},
 		{http.MethodPost, "/api/runs/replays", "POST /api/runs/replays"},
 		{http.MethodPost, "/api/runs/jobs/x/artifacts", "POST /api/runs/jobs/{id}/artifacts"},
 		{http.MethodPost, "/api/runs/jobs/x/correlation-evidence", "POST /api/runs/jobs/{id}/correlation-evidence"},

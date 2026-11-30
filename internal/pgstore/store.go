@@ -68,7 +68,7 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 func (s *Store) Close() { s.pool.Close() }
 
 // Ready 校验持久层就绪（`/readyz` 的存储腿，SVC-ORCH-G4 ②）：池可连 +
-// run.* 七表已迁移。只查存在性，不查数据，也不代替 `/healthz` 的进程语义。
+// run.* 八表已迁移。只查存在性，不查数据，也不代替 `/healthz` 的进程语义。
 func (s *Store) Ready(ctx context.Context) error {
 	if err := s.pool.Ping(ctx); err != nil {
 		return fmt.Errorf("pgstore: ping: %w", err)
@@ -76,6 +76,7 @@ func (s *Store) Ready(ctx context.Context) error {
 	for _, table := range []string{
 		"backtest_jobs", "run_artifacts", "batch_runs",
 		"walk_forward_reports", "worker_registry", "parent_jobs", "run_evidence",
+		"evidence_attempts",
 	} {
 		var name *string
 		if err := s.pool.QueryRow(ctx, `SELECT to_regclass($1)::text`, "run."+table).Scan(&name); err != nil {
@@ -248,6 +249,15 @@ func nullableText(s string) any {
 		return nil
 	}
 	return s
+}
+
+// nullableInt 把 0 转成 SQL NULL：上游状态码 0 表示「没拿到上游响应」，
+// 与「上游回了 0」（不存在）不是同一件事，不填就是 NULL。
+func nullableInt(n int) any {
+	if n == 0 {
+		return nil
+	}
+	return n
 }
 
 func isUniqueViolation(err error) bool {

@@ -135,3 +135,106 @@ func (e *Evidence) ListEvidence(ctx context.Context, runID string) ([]*queue.Evi
 	}
 	return out, nil
 }
+
+// attemptColumns 是读写 EvidenceAttempt 的列清单（顺序 = rowToAttempt 的 Scan 顺序）。
+const attemptColumns = `attempt_id, kind, run_id, status, error_code, upstream_status,
+	upstream_code, payload_canonical, payload_hash, created_at`
+
+const saveAttemptSQL = `
+	INSERT INTO run.evidence_attempts
+		(attempt_id, kind, run_id, status, error_code, upstream_status, upstream_code,
+		 payload_json, payload_canonical, payload_hash, created_at)
+	VALUES
+		($1, $2, $3, $4, $5, $6, $7, CAST($8::text AS jsonb), $8, $9, $10)
+	RETURNING ` + attemptColumns
+
+func rowToAttempt(row pgx.Row) (*queue.EvidenceAttempt, error) {
+	var (
+		rec                       queue.EvidenceAttempt
+		kind, status              string
+		upstreamStatus            sql.NullInt32
+		upstreamCode, payloadHash sql.NullString
+		payload                   string
+		createdAt                 sql.NullTime
+	)
+	err := row.Scan(&rec.AttemptID, &kind, &rec.RunID, &status, &rec.ErrorCode,
+		&upstreamStatus, &upstreamCode, &payload, &payloadHash, &createdAt)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: scan run evidence attempt: %w", err)
+	}
+	rec.Kind = queue.EvidenceKind(kind)
+	rec.Status = queue.EvidenceAttemptStatus(status)
+	rec.UpstreamStatus = int(upstreamStatus.Int32)
+	rec.UpstreamCode = upstreamCode.String
+	rec.Payload = []byte(payload)
+	rec.PayloadHash = payloadHash.String
+	if createdAt.Valid {
+		rec.CreatedAt = createdAt.Time.UTC()
+	}
+	return &rec, nil
+}
+
+// SaveAttempt 见 queue.EvidenceStore 的契约注释（只追加的失败尝试）。
+func (e *Evidence) SaveAttempt(ctx context.Context, rec *queue.EvidenceAttempt) (*queue.EvidenceAttempt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("%w: nil evidence attempt", queue.ErrInvalidInput)
+	}
+	in := rec.Clone()
+	if in.AttemptID == "" {
+		in.AttemptID = queue.NewRunID()
+	}
+	createdAt := in.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = timeNow()
+	} else {
+		createdAt = createdAt.UTC()
+	}
+	if err := queue.PrepareEvidenceAttempt(&in); err != nil {
+		return nil, err
+	}
+
+	row := e.pool.QueryRow(ctx, saveAttemptSQL,
+		in.AttemptID, string(in.Kind), in.RunID, string(in.Status), in.ErrorCode,
+		nullableInt(in.UpstreamStatus), nullableText(in.UpstreamCode),
+		string(in.Payload), in.PayloadHash, createdAt)
+	saved, err := rowToAttempt(row)
+	if err != nil {
+		if isForeignKeyViolation(err) {
+			return nil, fmt.Errorf("%w: %s", queue.ErrJobNotFound, in.RunID)
+		}
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: duplicate evidence attempt id %q", queue.ErrInvalidInput, in.AttemptID)
+		}
+		return nil, err
+	}
+	return saved, nil
+}
+
+// ListAttempts 见 queue.EvidenceStore 的契约注释。
+func (e *Evidence) ListAttempts(ctx context.Context, runID string) ([]*queue.EvidenceAttempt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := e.pool.Query(ctx, `SELECT `+attemptColumns+`
+		FROM run.evidence_attempts WHERE run_id = $1
+		ORDER BY created_at ASC, attempt_id ASC`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: list run evidence attempts: %w", err)
+	}
+	defer rows.Close()
+	out := make([]*queue.EvidenceAttempt, 0, 4)
+	for rows.Next() {
+		rec, err := rowToAttempt(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pgstore: list run evidence attempts: %w", err)
+	}
+	return out, nil
+}

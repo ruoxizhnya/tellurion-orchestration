@@ -14,10 +14,11 @@ import (
 
 // MemoryEvidence 是 `EvidenceStore` 的内存实现。
 type MemoryEvidence struct {
-	mu    sync.Mutex
-	rows  []*EvidenceRecord
-	now   func() time.Time
-	newID func() string
+	mu       sync.Mutex
+	rows     []*EvidenceRecord
+	attempts []*EvidenceAttempt
+	now      func() time.Time
+	newID    func() string
 	// runs 用来复刻 PG 的外键语义；nil = 不做存在性检查（仅测试构造允许）。
 	runs *Memory
 }
@@ -99,4 +100,55 @@ func cloneEvidence(rec *EvidenceRecord) *EvidenceRecord {
 	}
 	out := rec.Clone()
 	return &out
+}
+
+// SaveAttempt 追加一条失败尝试（与 SaveEvidence 同构：先归一、再查主体、后生成 id）。
+func (m *MemoryEvidence) SaveAttempt(ctx context.Context, rec *EvidenceAttempt) (*EvidenceAttempt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("%w: nil evidence attempt", ErrInvalidInput)
+	}
+	row := rec.Clone()
+	if row.AttemptID == "" {
+		row.AttemptID = m.newID()
+	}
+	row.CreatedAt = m.now().UTC()
+	if err := PrepareEvidenceAttempt(&row); err != nil {
+		return nil, err
+	}
+	if m.runs != nil {
+		if _, err := m.runs.Get(ctx, row.RunID); err != nil {
+			return nil, err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.attempts {
+		if existing.AttemptID == row.AttemptID {
+			return nil, fmt.Errorf("%w: duplicate evidence attempt id %q", ErrInvalidInput, row.AttemptID)
+		}
+	}
+	m.attempts = append(m.attempts, &row)
+	out := row.Clone()
+	return &out, nil
+}
+
+// ListAttempts 返回指向 runID 的失败尝试，按写入顺序（追加即序）。
+func (m *MemoryEvidence) ListAttempts(ctx context.Context, runID string) ([]*EvidenceAttempt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*EvidenceAttempt, 0, len(m.attempts))
+	for _, row := range m.attempts {
+		if row.RunID == runID {
+			clone := row.Clone()
+			out = append(out, &clone)
+		}
+	}
+	return out, nil
 }

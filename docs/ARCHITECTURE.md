@@ -443,5 +443,6 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
   - `internal/correlation`：analytics 相关性端点的**薄客户端**（只发请求、取 `method_version` 口径标识，不计算也不解释）。
   - `internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`：`run.run_evidence` 的 port 与两个实现（只追加，原文按字节存）。
 - **两个写面**：`POST /api/runs/replays` 写 `kind=replay`；`POST /api/runs/jobs/{id}/correlation-evidence` 写 `kind=correlation`（上游失败 ⇒ 502 + 上游错误码，**不写证据**、不落「默认通过」）；读面 `GET /api/runs/{id}/evidence` 按 `run_id` 取回原文。
+- **失败留痕**：每次相关性调用失败（传输层 / 非 2xx / 缺 `method_version`）都往 `run.evidence_attempts` 追加一行（`status=failed` + 本仓错误码 + 上游码 + 调用坐标），502 报文带 `attempt_id`，读面 `GET /api/runs/{id}/evidence-attempts`。门禁三态互斥：证据非空 = 做成了；尝试非空 = 做了但失败；皆空 = 没做。**证据表保持纯净**（只有上游返回的行），理由见 ADR 0002 的补记。
 - **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation}`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
 - **边界重申**：是否「同一冻结输入逐位一致」、相关性 `pass` 是否意味着策略去留，都由调用方 / 门禁记录拿证据判断；本仓不比较结果、不下结论（`pass` 仅作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支）。

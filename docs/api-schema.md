@@ -189,6 +189,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | POST | `/api/runs/replays` | **重放提交**（`ORCH-V2-P1A-REPLAY-JOB`）：既有 `run_spec` + 数据集身份 → 一条子 run + 一条 `kind=replay` 证据（202） |
 | POST | `/api/runs/jobs/{id}/correlation-evidence` | **相关性证据**（`ORCH-V2-P1C-CORRELATION-EVIDENCE`）：调 analytics 并把响应原文落成 `kind=correlation` 证据（201） |
 | GET | `/api/runs/{id}/evidence` | **证据只读面**（两种 kind 共用）：按 run_id 取回坐标与上游原文（200） |
+| GET | `/api/runs/{id}/evidence-attempts` | **失败尝试只读面**：按 run_id 取回「做了校验但上游失败」的留痕（200；证据表保持纯净） |
 
 **`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
 
@@ -222,7 +223,8 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 上游 = analytics `POST /api/analysis/correlation`（目标契约见 ODR-075 D3）；本仓把 `candidate_run_id` 显式传过去。
 - 成功 `201`：`{evidence_id, run_id, kind:"correlation", method_version, response_hash}`。**证据只追加**：同一 run 复核两次 = 两条证据。
 - `method_version` 取自**上游响应**（口径标识归 analytics）；2xx 却缺它 ⇒ `502 correlation_upstream_invalid`，不落证据（fail-closed）。
-- 上游非 2xx / 传输失败 ⇒ `502 correlation_upstream_failed`，报文带 `upstream_status` / `upstream_code`（上游原文只进日志且截断 512 字节）；**不写任何证据**，尤其不写「默认通过」。
+- 上游非 2xx / 传输失败 ⇒ `502 correlation_upstream_failed`，报文带 `upstream_status` / `upstream_code`（上游原文只进日志且截断 512 字节）与 `attempt_id`；**不写任何证据**，尤其不写「默认通过」。
+- **失败也留痕**：每次上游失败（传输层 / 非 2xx / 2xx 缺 `method_version`）都往 `run.evidence_attempts` 追加一行（`status=failed` + 本仓错误码 + 上游码 + 调用坐标），响应里的 `attempt_id` 就是它的 id；留痕写不进去 ⇒ `500 evidence_attempt_not_stored`（不静默回 502，否则门禁会以为留痕在）。证据表仍只装上游原文，见下一小节。
 - 上游的结论字段只随 `response_text` 原文存在；本仓代码**不出现该字段、不据此分支**（守卫测试 `TestCorrelationEvidence_DoesNotInterpretUpstreamVerdict` 扫描源码）。
 
 **`GET /api/runs/{id}/evidence` 响应形状**：
@@ -246,6 +248,30 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 未知 run → **404 `job_not_found`**；已知 run 但没证据 → **200 + 空数组**（「没记过」是可观测事实，不是错误）。
 - 证据**只追加、按写入顺序**返回；`response` 是上游原文（逐字节可回读），`response_hash = sha256(原文)` 供调用方校验。
 - 未装配证据门时本路由不注册（404）：不把「未装配」伪装成「这个 run 没有证据」。
+
+**`GET /api/runs/{id}/evidence-attempts` 响应形状**（失败尝试，**不是证据**）：
+
+```json
+{
+  "run_id": "…",
+  "attempts": [
+    {
+      "attempt_id": "…", "kind": "correlation", "run_id": "…",
+      "status": "failed",
+      "error_code": "correlation_upstream_failed",
+      "upstream_status": 409,
+      "upstream_code": "run_result_incomplete",
+      "payload": { "……发出去的调用坐标（无 method_version）……": true },
+      "payload_hash": "…64 hex…",
+      "created_at": "…"
+    }
+  ]
+}
+```
+
+- **门禁三态（互斥）**：`evidence` 非空 = 做过校验且有上游原文；`attempts` 非空 = 做过但上游失败；两者皆空 = 没做。**不靠日志推断**。
+- `run.run_evidence` 里**查不到任何非上游返回的行**：传输层失败（没有上游原文）只出现在本端点；4xx 的原文也只进日志与尝试码，不写证据。
+- 未知 run → 404 `job_not_found`；没失败过 → 200 + 空数组；未装配证据门 → 本子资源不注册（404）。
 
 ### port（给内核用，不是 HTTP）
 
@@ -280,8 +306,9 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |
 | `evidence_not_stored` | 500 | 重放：子 run **已入队**但证据坐标没写进去（`run.run_evidence` 写失败 / 坐标无法编码） | run 会照常执行但没有 P1a② 坐标；**凭报文/日志里的 run id 补证**，不得当成「已重放」 |
-| `correlation_upstream_failed` | 502 | 相关性：analytics 传输失败或返回非 2xx；报文带 `upstream_status` / `upstream_code` | 按上游码决定是否修参；**没有证据落库**，不重试即成功 |
-| `correlation_upstream_invalid` | 502 | 相关性：analytics 返回 2xx 但缺 `method_version`（上游未按契约扩展） | 联系 analytics；本仓 fail-closed，不回填默认口径 |
+| `correlation_upstream_failed` | 502 | 相关性：analytics 传输失败或返回非 2xx；报文带 `upstream_status` / `upstream_code` / `attempt_id` | 按上游码决定是否修参；**没有证据落库**，不重试即成功；`attempt_id` 可在 `GET …/evidence-attempts` 查到留痕 |
+| `correlation_upstream_invalid` | 502 | 相关性：analytics 返回 2xx 但缺 `method_version`（上游未按契约扩展）；同样留一条失败尝试 | 联系 analytics；本仓 fail-closed，不回填默认口径 |
+| `evidence_attempt_not_stored` | 500 | 相关性：上游失败**且**失败尝试没写进 `run.evidence_attempts`（留痕丢失） | 告警；门禁侧此时**无法区分**「没做」与「做了但失败」，不得当成正常 502 |
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。

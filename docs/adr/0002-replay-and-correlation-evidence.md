@@ -10,3 +10,11 @@
 - **理由**：控制面只承担「派活 + 留痕」的故障域；证据可被任何下游按 hash 复核，但判定权留在门禁与 analytics。只追加保证历史不被覆写（同一 run 重放两次就是两条证据，抹掉一条等于抹掉一次调度）。
 - **代价 / 后果**：① 证据表随调度线性增长，需按 run 保留期清理（当前与 `run_artifacts` 同策略：永久）；② 入队与证据是两张表、无跨表事务，证据写失败时 run 已入队——选择 fail-loud（`evidence_not_stored` + 报文点名 run id）而非伪造回滚；③ 相关性端点依赖 analytics 的 `method_version` 扩展，未实现前该端点会 fail-closed（502 `correlation_upstream_invalid`），这是预期行为。
 - **替代关系**：曾考虑「给 `run_artifacts` 加列」——撞冻结面（评审成本高且语义不同）；「把证据写成 run 的 `result` 字段」——变成解释结果；均否决。
+
+## 补记（2026-11-30）：失败尝试为什么不能进证据表
+
+- **背景**：P1C 口径澄清——门禁侧必须能区分「没做相关性校验」与「做了但上游失败」，且不能只靠 502 与日志；同时 `run.run_evidence` 的语义是「上游说了什么」，读它的人会把每一行当原文读。
+- **决策**：新开只追加表 `run.evidence_attempts`（第八张表），`status` 由 CHECK 限定为 `failed`，带本仓 `error_code`、上游 `upstream_status` / `upstream_code`（拿不到即 NULL）与调用坐标。证据表**只有上游返回的行**。
+- **为什么不用现成的任务表 `run.backtest_jobs`**：那是**可被 worker 领取**的任务队列——`Enqueue` 强制 `pending`、`request_json` 必须是 `BacktestRequest`、行会被 `Claim` 派给执行进程。一条「校验尝试」没有可执行体，写进去只能伪造一个 run（`GET /api/runs/jobs` 会列出它、`/provenance` 会因无留痕报 500），且要绕过冻结的 10 方法队列语义（加方法 = MAJOR）。`parent_jobs` 的 `kind` 限定 `{batch, walkforward}`、`run_artifacts` 是冻结面，同样不合身。
+- **为什么不把失败写成一条「response 为空的证据」**：传输层失败根本没有上游原文，4xx 的原文也只是拒绝原因；混进证据表会让「我们没打通」冒充「上游这么说」。证据表一旦出现非上游返回的行，就不能再按「原文逐字节」读。
+- **代价**：多一张表与一对读写方法（`SaveAttempt` / `ListAttempts` 并进 `EvidenceStore`），`Ready` / `Reset` / 表数守卫 / 迁移指纹从七表同步到八表；失败腿多一次写库，写不进去时返回 `500 evidence_attempt_not_stored`（不静默回 502——留痕丢失必须响亮）。

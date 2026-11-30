@@ -69,3 +69,62 @@ func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request, runID str
 	}
 	writeJSON(w, http.StatusOK, evidenceListBody{RunID: runID, Evidence: views})
 }
+
+// evidenceAttemptView 是一条失败尝试的 wire 形状（`GET …/evidence-attempts`）。
+//
+// 它**不是证据**：没有上游原文（`payload` 是我们发出去的调用坐标），只回答
+// 「这次校验发过、但没拿到可用原文」。门禁侧的三态判定：
+// 证据非空 = 做过且有原文；尝试非空 = 做过但失败；两者皆空 = 没做。
+type evidenceAttemptView struct {
+	AttemptID      string          `json:"attempt_id"`
+	Kind           string          `json:"kind"`
+	RunID          string          `json:"run_id"`
+	Status         string          `json:"status"`
+	ErrorCode      string          `json:"error_code"`
+	UpstreamStatus int             `json:"upstream_status,omitempty"`
+	UpstreamCode   string          `json:"upstream_code,omitempty"`
+	Payload        json.RawMessage `json:"payload"`
+	PayloadHash    string          `json:"payload_hash"`
+	CreatedAt      *time.Time      `json:"created_at"`
+}
+
+// evidenceAttemptListBody 是失败尝试读面的响应体。
+type evidenceAttemptListBody struct {
+	RunID    string                `json:"run_id"`
+	Attempts []evidenceAttemptView `json:"attempts"`
+}
+
+func evidenceAttemptViewOf(rec *queue.EvidenceAttempt) evidenceAttemptView {
+	return evidenceAttemptView{
+		AttemptID:      rec.AttemptID,
+		Kind:           string(rec.Kind),
+		RunID:          rec.RunID,
+		Status:         string(rec.Status),
+		ErrorCode:      rec.ErrorCode,
+		UpstreamStatus: rec.UpstreamStatus,
+		UpstreamCode:   rec.UpstreamCode,
+		Payload:        rec.Payload,
+		PayloadHash:    rec.PayloadHash,
+		CreatedAt:      timePtr(rec.CreatedAt),
+	}
+}
+
+// serveEvidenceAttempts 见 docs/api-schema.md §1「证据坐标」。
+//
+// 与 serveEvidence 同形：未知 run → 404，没失败过 → 200 空数组。
+func (s *Server) serveEvidenceAttempts(w http.ResponseWriter, r *http.Request, runID string) {
+	if _, err := s.q.Get(r.Context(), runID); err != nil {
+		writeError(w, err)
+		return
+	}
+	rows, err := s.evidence.ListAttempts(r.Context(), runID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	views := make([]evidenceAttemptView, 0, len(rows))
+	for _, rec := range rows {
+		views = append(views, evidenceAttemptViewOf(rec))
+	}
+	writeJSON(w, http.StatusOK, evidenceAttemptListBody{RunID: runID, Attempts: views})
+}

@@ -252,6 +252,14 @@ func (f failingEvidence) ListEvidence(context.Context, string) ([]*queue.Evidenc
 	return nil, f.listErr
 }
 
+func (f failingEvidence) SaveAttempt(context.Context, *queue.EvidenceAttempt) (*queue.EvidenceAttempt, error) {
+	return nil, f.saveErr
+}
+
+func (f failingEvidence) ListAttempts(context.Context, string) ([]*queue.EvidenceAttempt, error) {
+	return nil, f.listErr
+}
+
 func TestCorrelationEvidence_StoreFailureIsLoud(t *testing.T) {
 	m := queue.NewMemory(queue.MemoryOptions{Now: func() time.Time { return baseTime }})
 	runner := &fakeCorrelation{resp: correlation.Response{StatusCode: http.StatusOK, Body: []byte(correlationBody)}}

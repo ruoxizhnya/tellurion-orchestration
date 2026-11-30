@@ -199,6 +199,34 @@ var migrations = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS run_evidence_run_idx
 		ON run.run_evidence (run_id, created_at ASC, evidence_id ASC)`,
+
+	// ── 2026-11-30 相关性校验的失败尝试（ORCH-V2-P1C 口径澄清）━━━━━━━━━━━━━━━━
+	//
+	// 为什么不进 run.run_evidence：那张表的语义是「上游说了什么」，读它的人会把
+	// 每一行当原文读；失败尝试（尤其传输层失败）根本没有上游原文，混进去等于让
+	// 「没打通」冒充「上游这么说」。门禁侧要靠这张表区分「没做校验」与「做了但
+	// 上游失败」——证据非空 = 做过且有原文；尝试非空 = 做过但失败；两者皆空 = 没做。
+	//
+	// 也不落 run.backtest_jobs：那是**可被 worker 领取**的任务队列（入队强制
+	// pending、请求体必须是 BacktestRequest），一条「校验尝试」没有可执行体，写进去
+	// 只能伪造一个 run 并绕过冻结的 10 方法队列语义。见 ADR 0002 的补记。
+	//
+	// 只追加；status 今天只有 failed（成功写成一条证据，不在这里）。
+	`CREATE TABLE IF NOT EXISTS run.evidence_attempts (
+		attempt_id        TEXT PRIMARY KEY,
+		kind              TEXT NOT NULL CHECK (kind IN ('correlation')),
+		run_id            TEXT NOT NULL REFERENCES run.backtest_jobs (id),
+		status            TEXT NOT NULL CHECK (status IN ('failed')),
+		error_code        TEXT NOT NULL,
+		upstream_status   INT,
+		upstream_code     TEXT,
+		payload_json      JSONB NOT NULL,
+		payload_canonical TEXT NOT NULL,
+		payload_hash      CHAR(64) NOT NULL,
+		created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`,
+	`CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx
+		ON run.evidence_attempts (run_id, created_at ASC, attempt_id ASC)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

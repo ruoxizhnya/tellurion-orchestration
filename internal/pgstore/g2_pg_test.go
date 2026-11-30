@@ -17,7 +17,7 @@ const testDSNEnv = "ORCHESTRATION_TEST_DSN"
 
 var runTablesForFingerprint = []string{
 	"backtest_jobs", "run_artifacts", "batch_runs", "walk_forward_reports", "worker_registry", "parent_jobs",
-	"run_evidence",
+	"run_evidence", "evidence_attempts",
 }
 
 // TestPGMigrationsAreReplayable 同一 DSN 上跑两遍 Migrate，比对 schema 指纹：

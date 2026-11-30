@@ -1,7 +1,8 @@
 package httpapi
 
 // X0（B6-4）：`GET /api/runs/{id}/provenance`（v2 起同一 catch-all 还承载
-// `GET /api/runs/{id}/evidence`，见 runSubresource）。
+// `GET /api/runs/{id}/evidence` 与 `GET /api/runs/{id}/evidence-attempts`，
+// 见 runSubresource）。
 //
 // 三 hash 是 run **开始之后**才产出的身份（docs/api-schema.md §2 fail-closed ④），
 // 所以这条端点是一次 `run.run_artifacts ⋈ run.backtest_jobs` 的读：
@@ -53,8 +54,8 @@ func provenanceOf(job *queue.RunRecord, art *queue.ArtifactRecord) run.Provenanc
 	}
 }
 
-// runSubresource 是 `GET /api/runs/{rest...}` 的分派器：catch-all 承载 run 的两个
-// 子资源（provenance / evidence），按后缀分派，别的后缀一律 404。
+// runSubresource 是 `GET /api/runs/{rest...}` 的分派器：catch-all 承载 run 的三个
+// 子资源（provenance / evidence / evidence-attempts），按后缀分派，别的后缀一律 404。
 //
 // 为什么是 catch-all：Go 1.22 ServeMux 里 `GET /api/runs/parents/{id}` 与
 // `GET /api/runs/{id}/provenance` 在 `/api/runs/parents/provenance` 上互相覆盖
@@ -79,6 +80,12 @@ func (s *Server) runSubresource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.serveEvidence(w, r, runID)
+	case "evidence-attempts":
+		if s.evidence == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveEvidenceAttempts(w, r, runID)
 	default:
 		http.NotFound(w, r)
 	}

@@ -64,7 +64,11 @@ func (e EvidenceRecord) Clone() EvidenceRecord {
 	return out
 }
 
-// EvidenceStore 是 `run.run_evidence` 的读写门。
+// EvidenceStore 是 `run.run_evidence` + `run.evidence_attempts` 的读写门。
+//
+// 两块流水同一把门：它们都是「某个 run 的留痕」，主体校验（run 必须存在）与
+// 实现（内存 / PG）完全一样；但**表是分开的**——证据只装上游原文，失败尝试
+// （`SaveAttempt`）装「做了但没拿到原文」的痕迹，读的人不会把两者混为一谈。
 //
 // 错误语义：
 //   - 写一个不存在的 run → ErrJobNotFound（PG 侧是 FK、内存侧显式查——同一个报错）；
@@ -74,6 +78,10 @@ func (e EvidenceRecord) Clone() EvidenceRecord {
 type EvidenceStore interface {
 	SaveEvidence(ctx context.Context, rec *EvidenceRecord) (*EvidenceRecord, error)
 	ListEvidence(ctx context.Context, runID string) ([]*EvidenceRecord, error)
+	// SaveAttempt 追加一条失败尝试（只追加；同 run 可以失败多次）。
+	SaveAttempt(ctx context.Context, rec *EvidenceAttempt) (*EvidenceAttempt, error)
+	// ListAttempts 返回指向 runID 的失败尝试，按写入顺序。未知 run 返回空切片。
+	ListAttempts(ctx context.Context, runID string) ([]*EvidenceAttempt, error)
 }
 
 // PrepareEvidence 是**两个实现共用**的入参校验与归一。

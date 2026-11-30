@@ -144,6 +144,14 @@ func (failingEvidence) ListEvidence(context.Context, string) ([]*queue.EvidenceR
 	return nil, nil
 }
 
+func (failingEvidence) SaveAttempt(context.Context, *queue.EvidenceAttempt) (*queue.EvidenceAttempt, error) {
+	return nil, errors.New("disk full")
+}
+
+func (failingEvidence) ListAttempts(context.Context, string) ([]*queue.EvidenceAttempt, error) {
+	return nil, nil
+}
+
 func TestServiceSubmit_EvidenceFailureIsLoud(t *testing.T) {
 	now := func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) }
 	jobs := queue.NewMemory(queue.MemoryOptions{Now: now})
