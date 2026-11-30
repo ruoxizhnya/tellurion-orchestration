@@ -182,6 +182,56 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 响应：首次 `201` + 落库行；同身份重放 `200` + **原行**（`created_at` 不刷新）；身份漂移 `409 artifact_conflict`（原行不被覆盖）；run 不存在 `404 job_not_found`；未装配鉴权闸 `503 auth_unavailable`；无凭证 `401`；非 service 角色 `403`。
 - 幂等与冲突判定**只在 `ArtifactStore` 一处**：HTTP 层先查 `GetArtifact` 只为选 201 / 200，最终以 `SaveArtifact` 的 `ON CONFLICT … WHERE 身份全等` 为准。
 
+### 重放与证据（v2 P1a，2026-11-30）
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/runs/replays` | **重放提交**（`ORCH-V2-P1A-REPLAY-JOB`）：既有 `run_spec` + 数据集身份 → 一条子 run + 一条 `kind=replay` 证据（202） |
+| GET | `/api/runs/{id}/evidence` | **证据只读面**：按 run_id 取回坐标与上游原文（200） |
+
+**`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
+
+```json
+{
+  "parent_run_id": "原 run id（重放对象，必填）",
+  "run_spec": { "……既有 RunSpec，原样不改一个字段……": true },
+  "dataset": {
+    "snapshot_hash": "…",
+    "data_version": "1d:2026-11-29+1250=987654#c=3f2a59d1",
+    "identity": { "universe": ["600000.SH"], "frequency": "1d" }
+  },
+  "risk_rules_hash": "",
+  "params": { "window": 20 }
+}
+```
+
+- **没有 `idempotency_key`**：重放的意义就是「同参数可被再次提交」——服务端按 `replay:<随机>` 派生唯一键，同一份 `run_spec` 提交两次必得**两条 run + 两条证据**（§3）。
+- 子 run 的 `max_attempts` 恒为 **1**：失败 / 超时由 K9 状态机判定并 `failed`，**不静默重投**（工单 ③）。
+- `dataset.snapshot_hash` 与 `dataset.data_version` 必填；`dataset.identity` / `params` 缺省归一成 `{}`，非对象 = 400。`risk_rules_hash` 可为空串（= 未登记，与 `run_artifacts` 同口径）。
+- `data_version` 的语义归 `tellurion-data`（内容派生文本，改行即变）；本仓**只原样存**，不解析、不参与判定。
+- 响应 `202`：`{run_id, parent_run_id, evidence_id, status, run_spec_hash, dataset_snapshot_hash, data_version}`。
+- 本仓**不比较结果、不下「逐位一致」结论**：是否同一冻结输入由 `(run_spec_hash, dataset_snapshot_hash, seed)` 判定，结论由调用方拿两份证据比对。
+
+**`GET /api/runs/{id}/evidence` 响应形状**：
+
+```json
+{
+  "run_id": "…",
+  "evidence": [
+    {
+      "evidence_id": "…", "kind": "replay", "run_id": "…", "parent_run_id": "…",
+      "payload": { "……canonical 坐标……": true },
+      "payload_hash": "…64 hex…",
+      "created_at": "…"
+    }
+  ]
+}
+```
+
+- 未知 run → **404 `job_not_found`**；已知 run 但没证据 → **200 + 空数组**（「没记过」是可观测事实，不是错误）。
+- 证据**只追加、按写入顺序**返回；`response`（上游原文，仅 `kind=correlation` 有值）与 `response_hash = sha256(原文)` 供调用方逐字节校验。
+- 未装配证据门时本路由不注册（404）：不把「未装配」伪装成「这个 run 没有证据」。
+
 ### port（给内核用，不是 HTTP）
 
 `JobQueue` / `WorkerRegistry` 的**方法集、签名、错误语义**见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §9.2；本文件不重复，避免两份签名漂移。
@@ -214,6 +264,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | `queue_full` | 429 | 待领取深度达上限（含父作业逐条入队子 run 时） | 按 `Retry-After` 退避重试；父记录保留，重放同一请求按幂等键补齐；**不 silently 丢弃** |
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |
+| `evidence_not_stored` | 500 | 重放：子 run **已入队**但证据坐标没写进去（`run.run_evidence` 写失败 / 坐标无法编码） | run 会照常执行但没有 P1a② 坐标；**凭报文/日志里的 run id 补证**，不得当成「已重放」 |
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
@@ -244,6 +295,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - **租约与重试**：`running` 的租约过期 → 回 `pending` 且 `attempts+1`；超过 `max_attempts` → `failed`（`attempts_exhausted`）。租约丢失的 worker **禁止**再写结果（`ErrLeaseLost`），否则两个 worker 会各写一份终态。
 - 三 hash 相同 + 参数相同 → 可复用已完成结果（可选优化，但必须由 hash 决定，不能猜）；复用不改变「每次提交仍是一个有身份的 run 行」这一审计事实。
 - **artifact 写（2026-11-07，G2 ③）**：身份 = `run_artifacts` 的身份字段全集（`db-schema.md` §1 + `ARCHITECTURE.md` §9.5，13 项）。首次 → `201`；同身份重放 → `200` + 原行且 **`created_at` 不刷新**；同 `run_id` 不同身份 → `409 artifact_conflict` 且原行不被覆盖。判定唯一入口是 `ArtifactStore.SaveArtifact`（PG `ON CONFLICT (run_id) DO UPDATE … WHERE 身份全等`；0 行受影响 = 冲突）。HTTP 层的 `GetArtifact` 只用于选 201/200，不参与冲突判定。
+- **重放（2026-11-30，P1a）刻意不幂等**：`POST /api/runs/replays` 不接受客户端幂等键，服务端按 `replay:<随机>` 派生唯一键——同一份冻结输入重放两次得到两条独立 run 与两条证据。这是与 `POST /jobs` 相反的取舍：门禁要看的是「同一输入的多次执行」，把第二次压成幂等命中就把证据抹掉了一次。子 run `max_attempts=1`，失败不重投（§3 通用租约重试**不适用于**重放任务）。证据表 `run.run_evidence` 只追加，没有 upsert 语义。
 
 ## 4. 版本与兼容
 

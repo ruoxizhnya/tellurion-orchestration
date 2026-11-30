@@ -173,6 +173,8 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/runs/parents", "POST /api/runs/parents"},
 		{http.MethodGet, "/api/runs/parents/x", "GET /api/runs/parents/{id}"},
 		{http.MethodGet, "/api/runs/x/provenance", "GET /api/runs/{rest...}"},
+		{http.MethodGet, "/api/runs/x/evidence", "GET /api/runs/{rest...}"},
+		{http.MethodPost, "/api/runs/replays", "POST /api/runs/replays"},
 		{http.MethodPost, "/api/runs/jobs/x/artifacts", "POST /api/runs/jobs/{id}/artifacts"},
 		{http.MethodGet, "/api/runs/workers", "GET /api/runs/workers"},
 		{http.MethodPost, "/api/runs/workers", "POST /api/runs/workers"},
@@ -191,13 +193,20 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 	s := New(m,
 		WithParents(queue.NewMemoryParents(queue.MemoryOptions{Now: clock})),
 		WithArtifacts(queue.NewMemoryArtifacts(m, queue.MemoryOptions{Now: clock})),
+		WithEvidence(queue.NewMemoryEvidence(m, queue.MemoryOptions{Now: clock})),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),
 	)
 
 	entries := PolicyEntries()
-	if len(entries) != len(routes) {
-		t.Fatalf("policy entries = %d, want %d (route census)", len(entries), len(routes))
+	// 多条探测行可以共用一个策略键（catch-all 承载 provenance 与 evidence 两个子资源），
+	// 所以按**去重后的键数**对拍，而不是按行数。
+	uniqueKeys := make(map[string]struct{}, len(routes))
+	for _, rt := range routes {
+		uniqueKeys[rt.key] = struct{}{}
+	}
+	if len(entries) != len(uniqueKeys) {
+		t.Fatalf("policy entries = %d, want %d (route census)", len(entries), len(uniqueKeys))
 	}
 	for _, rt := range routes {
 		key := rt.key

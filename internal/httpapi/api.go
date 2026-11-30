@@ -19,19 +19,23 @@ import (
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/replay"
 )
 
 // MaxBodyBytes 是单个请求体上限。提交的 run_spec 是完整 RunSpec JSON，管理面小 JSON。
 const MaxBodyBytes = 1 << 20
 
-// Server 是 jobs 4 端点 + 父作业 2 端点 + provenance 端点的 HTTP 面。
+// Server 是 jobs 4 端点 + 父作业 2 端点 + provenance / 证据读面 +
+// 重放提交端点的 HTTP 面。
 //
-// artifacts 为 nil 时不注册 provenance 路由：没有留痕表就没有三 hash 可答，
+// artifacts / evidence 为 nil 时对应路由不注册：没有留痕表就没有三 hash 可答，
 // 注册了只会给一个假的 404「run 从未产出」，把「未装配」伪装成「没产出」。
 type Server struct {
 	q           queue.JobQueue
 	psvc        *parents.Service
 	artifacts   queue.ArtifactStore
+	evidence    queue.EvidenceStore
+	replays     *replay.Service
 	authorizer  Authorizer
 	limiter     *rateLimiter
 	workers     queue.WorkerRegistry
@@ -62,6 +66,20 @@ func WithArtifacts(store queue.ArtifactStore) Option {
 	return func(s *Server) {
 		if store != nil {
 			s.artifacts = store
+		}
+	}
+}
+
+// WithEvidence 装配 v2 的门禁证据面（P1a）：
+//   - `GET /api/runs/{id}/evidence`（读）；
+//   - `POST /api/runs/replays`（重放提交，入队 + 写 kind=replay 证据）。
+//
+// 未提供时这两条都不注册：没有证据表就答不出坐标，注册只会给假 404。
+func WithEvidence(store queue.EvidenceStore) Option {
+	return func(s *Server) {
+		if store != nil {
+			s.evidence = store
+			s.replays = replay.New(s.q, store)
 		}
 	}
 }
@@ -107,6 +125,8 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 			}
 		}
 	}
+	// 相关性端点没有证据门就没有「成功」可言：装配期 fail-closed，而不是运行到
+	// 第一次调用才发现结果无处可写。
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
 	s.mux.HandleFunc("GET /api/runs/jobs/{id}", s.guarded(s.get))
@@ -115,11 +135,17 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		s.mux.HandleFunc("POST /api/runs/parents", s.guarded(s.submitParent))
 		s.mux.HandleFunc("GET /api/runs/parents/{id}", s.guarded(s.getParent))
 	}
-	if s.artifacts != nil {
+	if s.replays != nil {
+		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))
+	}
+	if s.artifacts != nil || s.evidence != nil {
 		// catch-all 而不是 `GET /api/runs/{id}/provenance`：后者与
 		// `GET /api/runs/parents/{id}` 在 `/api/runs/parents/provenance` 上冲突
 		// （互不更具体 ⇒ 注册期 panic）。jobs / parents 都比它具体，仍优先。
-		s.mux.HandleFunc("GET /api/runs/{rest...}", s.guarded(s.provenance))
+		// 同一个 catch-all 承载 provenance 与 evidence 两个子资源（按后缀分派）。
+		s.mux.HandleFunc("GET /api/runs/{rest...}", s.guarded(s.runSubresource))
+	}
+	if s.artifacts != nil {
 		// X0 生产者（裁决 ⑱）：唯一写路径。
 		s.mux.Handle("POST /api/runs/jobs/{id}/artifacts", s.requireAuth(http.HandlerFunc(s.saveArtifact)))
 	}
@@ -363,6 +389,10 @@ func classify(err error) (int, string) {
 		return http.StatusNotFound, "artifact_not_found"
 	case errors.Is(err, queue.ErrArtifactConflict):
 		return http.StatusConflict, "artifact_conflict"
+	case errors.Is(err, replay.ErrEvidenceNotStored):
+		// 入队成功、证据没落：不是 4xx（请求本身没错），也不是「internal」这种
+		// 无信息量的码——调用方需要知道「run 在跑但没有坐标」。
+		return http.StatusInternalServerError, "evidence_not_stored"
 	case errors.Is(err, plan.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, queue.ErrIdempotencyConflict):

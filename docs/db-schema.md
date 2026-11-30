@@ -24,6 +24,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | `run.batch_runs` | **迁移期旧表**：批量扫描批次（被 `parent_jobs` 取代，停写） | DDL 保留只前滚；不再写入，O1 对拍后删除 |
 | `run.run_artifacts` | 每次 run 的三 hash（`strategy_ref` / `dataset_snapshot_hash` / `risk_rules_hash`）+ artifact 指针 | DDL 已落（FK 生效已实测）；**写入 / 读已落两个实现**（`queue.ArtifactStore`：内存 + `pgstore.Artifacts`，施工 ⑨）与 `GET /api/runs/{id}/provenance`；**唯一写入口 = `POST /api/runs/jobs/{id}/artifacts`（2026-11-07，G2 ③，裁决 ⑱：core worker 调本端点、不直写库）**；worker 进程本身不在本仓；🔒 冻结面，变更须走评审 |
 | `run.worker_registry` | worker 注册与心跳（active / draining / offline） | DDL 已落并**已接 PG**（`internal/pgstore` 的 `WorkerRegistry` 实现）；心跳超时 → `offline` 由可选接口 `WorkerReaper.ReapOffline` 写入（施工 ⑤） |
+| `run.run_evidence` | **v2 门禁证据（只追加）**：`kind ∈ {replay, correlation}` + 主体 `run_id`（FK）+ `parent_run_id`（重放的原始 run，仅信息）+ 结构化坐标 `payload_canonical` / `payload_hash` + 上游原文 `response_text` / `response_hash` | DDL 已落（2026-11-30，`ORCH-V2-P1A`）；两个实现 `queue.EvidenceStore`（内存 + `pgstore.Evidence`）；写面（`kind=replay`）= `POST /api/runs/replays`，读面 = `GET /api/runs/{id}/evidence`；`kind=correlation` 的写面随后续单落地；设计取向见 [`adr/0002`](adr/0002-replay-and-correlation-evidence.md) |
 | `quant.strategy_state`（不属本仓） | 运行状态检查点（断点续跑） | 归 strategy-runtime 模块 · core 写（2026-10-21 裁决，指 `tellurion:docs/design/system-spec-review-2026-10-21.md` H5） |
 
 > 🔒 **冻结标注**：`run_artifacts` 的三 hash 与 artifact 指针属 **ResultSpec 冻结 schema 面**（`tellurion:docs/SPEC.md` K9「ResultSpec 冻结」；内容寻址三兄弟见 `tellurion-contracts:docs/api-schema.md` §3）——增列 / 改口径 / 改 hash 算法都算改冻结面，**须走评审**（`tellurion:docs/TASKS.md`「维护本文件」的冻结 schema 变更评审硬规则），不得顺手改。
@@ -37,6 +38,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | `run.backtest_jobs` | 本仓 `pgstore.JobQueue`（+ `parents` 写 `parent_job_id`） | core / analytics / ui（HTTP） | 永久（审计）；取消**不删行** |
 | `run.parent_jobs` | 本仓 `pgstore.Parents` | core / ui | 永久（审计）；随子 run 永久 |
 | `run.run_artifacts` | 本仓，**唯一 HTTP 入口** `POST /api/runs/jobs/{id}/artifacts` | `/provenance`、analytics、core | 永久；冻结面，不做自动清理 |
+| `run.run_evidence` | 本仓，写面 HTTP 入口（当前 `POST /api/runs/replays` 写 `kind=replay`） | `GET /api/runs/{id}/evidence`、门禁 / 复核方（HTTP） | 永久（审计）；**只追加**，同一 run 可有多条；`response_text` 与 `response_hash` 同生共死（CHECK） |
 | `run.worker_registry` | 本仓 `pgstore.WorkerRegistry` + `WorkerReaper` | 本仓运维面 `GET /api/runs/workers` | `offline` 保留供排查；无自动删除 |
 | `run.walk_forward_reports` | **停写**（旧表） | 迁移期对拍脚本 | O1 对拍后删除 |
 | `run.batch_runs` | **停写**（旧表） | 迁移期对拍脚本 | O1 对拍后删除 |
@@ -79,7 +81,8 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
   **取向**：X1~X3 期间优先 ①（少一层依赖），服务数 ≥3 或出现"必须先降级"的需求时重估 ②。
   **落定（2026-10-23，施工 ①）：取取向 ①**。DDL 的唯一真相是 `internal/queue/ddl.go` 的 `migrations` 切片（`Migrations()` 只返副本）；本仓**不建** `migrations/*.sql` 可执行件——上面「迁移文件只放 `migrations/`」那条在本仓按此口径解释为「若将来改取向 ② 才启用」。切换取向 = 结构级变更，须走 ADR。
   **执行入口落地（2026-10-23，施工 ③）**：`pgstore.Store.Migrate(ctx)` 按序执行该切片，`cmd/orchestrationservice` 在**监听之前**调用它；每条语句幂等（`IF NOT EXISTS`），可反复执行。首次真库落地时改了两处 DDL 原文（`request_canonical` 列 + 领取索引形状），因为当时**任何库里都还没有这套表**——追加 ALTER 是给已落库的语句用的。
-  **重放用例（2026-11-07，SVC-ORCH-G2 ①）**：`internal/pgstore/g2_pg_test.go` 的 `TestPGMigrationsAreReplayable` 在同一 DSN 连跑两遍 `Migrate`，比对列 / `pg_indexes` / 六表行数的 sha256 指纹；`ORCHESTRATION_TEST_DSN` 未设则 skip（台账必须记「未执行」，不得当已跑）。
+  **重放用例（2026-11-07，SVC-ORCH-G2 ①）**：`internal/pgstore/g2_pg_test.go` 的 `TestPGMigrationsAreReplayable` 在同一 DSN 连跑两遍 `Migrate`，比对列 / `pg_indexes` / 七表行数的 sha256 指纹；`ORCHESTRATION_TEST_DSN` 未设则 skip（台账必须记「未执行」，不得当已跑）。
+  **v2 证据表（2026-11-30，`ORCH-V2-P1A/P1C`）**：追加 `run.run_evidence` + `run_evidence_run_idx`（只前滚、`IF NOT EXISTS`）。它是**第七张表**，多一张已按 §4 的「结构级变更须走 ADR」补了 [`adr/0002`](adr/0002-replay-and-correlation-evidence.md)；`testdb.Reset` / `pgstore.Ready` / 两处表数守卫已同步到七表。
 - **只前滚**：已合并的迁移不改；修错靠新增一条。
 - 每条必须可重入（`IF NOT EXISTS` / `IF EXISTS`），且能在空库上一次跑完。
 - 跨 schema 取数只走**只读视图或 API**；出现 `join` 别人的表就是边界腐化的第一信号。
@@ -96,6 +99,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | `run.backtest_jobs` | `id`；`UNIQUE(idempotency_key) WHERE NOT NULL`；索引 `(priority DESC, created_at ASC, id ASC) WHERE status='pending'` | `request_json` 是完整 canonical RunSpec 的 **JSONB 投影**（可查询），`request_canonical` 是同一份内容的 **TEXT 字节锚点**——`request_hash` 恒等于 `sha256(request_canonical)`，读路径回后者（JSONB 会把 `1e-05` 规范化成 `0.00001`，拿它复算 hash 会把同一个幂等键判成两次不同请求；实测钉子 `internal/pgstore/hashanchor_test.go`）；`status` 六态；`result_status` K9 三值可空；`worker_id` / `lease_until` / `attempts` / `cancel_requested` 支撑多 worker；`result_uri` 是结果指针；**目标无 `result` 内容列**（迁移期旧列保留只读，切读后删除） |
 | `run.run_artifacts` | `run_id` | 三 hash + `artifact_uri` 是冻结最小集；**无 `status`**（QT-63 ④）；`/provenance` 与本表 ⋈ `backtest_jobs` 取结论。写入语义（施工 ⑨）：同身份重写幂等、**不刷 `created_at`**；同 `run_id` 身份漂移 → `ErrArtifactConflict`（`ON CONFLICT DO UPDATE … WHERE <身份全等>` 下 0 行受影响），**禁止** `DO NOTHING` 静默吞；未知 `run_id` 由 FK 拒（23503 → `ErrJobNotFound`）；可空列比较用 `IS NOT DISTINCT FROM` |
 | `run.parent_jobs` | `parent_job_id`；`UNIQUE(idempotency_key) WHERE NOT NULL`；**`UNIQUE(plan_hash)`** | **一张表承载两种父**（裁-13）：`kind ∈ {batch, walkforward}`；身份 = `plan_canonical`（TEXT 字节锚点）+ `plan_hash = sha256(plan_canonical)`；**同计划（即使换幂等键）只留一行**——由 `parent_jobs_plan_hash_uidx` 兜底，`EnqueueParent` 先按计划身份查；`total/completed/invalid/failed` 三值计数；`status` 与 job 同词表；`summary_json` 只放排序 / 逐窗结论，不复制子结果 |
+| `run.run_evidence` | `evidence_id`；索引 `(run_id, created_at ASC, evidence_id ASC)` | **只追加的证据流水**（不 upsert）：`kind ∈ {replay, correlation}`；`run_id` FK→`backtest_jobs`（未知 run 由 23503 → `ErrJobNotFound`，与内存实现同报错）；`payload_canonical` 是坐标的 TEXT 字节锚点（`payload_hash = sha256(payload_canonical)`），`payload_json` 只是可查询投影；`response_text` 是上游响应**原字节**，`response_hash = sha256(原字节)`，两列由 CHECK 绑定同生共死；`parent_run_id` 只对 replay 有值（不立外键：跨环境重放合法） |
 | `run.backtest_jobs.parent_job_id` | 可空 FK → `parent_jobs.parent_job_id`；索引 `WHERE parent_job_id IS NOT NULL` | 子 run 关系**只有这一列**（裁-13 明确不塞 `request_json` 父元数据，那会改 `request_hash` 的语义）。**写入方 = `internal/parents` 的子 run 入队（施工 ⑩）**；PG 的 FK 顺带兜住「父行必须已存在」 |
 | `run.batch_runs` / `run.walk_forward_reports` | 旧键不变 | **迁移期旧表**：由 `parent_jobs` 取代，停写；O1 对拍后删除 |
 | `run.worker_registry` | `worker_id` | 能力（`kernels`，施工 ④ 起由可选接口 `KernelAwareJobQueue.ClaimByKernel` 消费；空数组 = 不过滤，不是「什么都不能干」）/ 心跳 / active → draining → offline（施工 ⑤：`last_heartbeat_at <= now-timeout` 由 `ReapOffline` 推 offline，含 draining；未请求 drain 的可用心跳 / 重注册恢复 active）；超时不删行 |

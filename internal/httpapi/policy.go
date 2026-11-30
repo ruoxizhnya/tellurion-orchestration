@@ -23,6 +23,7 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/runs/parents":                {Roles: []string{"service"}},
 	"GET /api/runs/parents/{id}":            {Roles: []string{"service"}},
 	"GET /api/runs/{rest...}":               {Roles: []string{"service"}},
+	"POST /api/runs/replays":                {Roles: []string{"service"}},
 	"POST /api/runs/jobs/{id}/artifacts":    {Roles: []string{"service"}},
 	"GET /api/runs/workers":                 {Roles: []string{"service"}},
 	"POST /api/runs/workers":                {Roles: []string{"service"}},

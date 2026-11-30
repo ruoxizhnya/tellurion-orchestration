@@ -1,6 +1,7 @@
 package httpapi
 
-// X0（B6-4）：`GET /api/runs/{id}/provenance`。
+// X0（B6-4）：`GET /api/runs/{id}/provenance`（v2 起同一 catch-all 还承载
+// `GET /api/runs/{id}/evidence`，见 runSubresource）。
 //
 // 三 hash 是 run **开始之后**才产出的身份（docs/api-schema.md §2 fail-closed ④），
 // 所以这条端点是一次 `run.run_artifacts ⋈ run.backtest_jobs` 的读：
@@ -52,17 +53,42 @@ func provenanceOf(job *queue.RunRecord, art *queue.ArtifactRecord) run.Provenanc
 	}
 }
 
-// provenance 见 docs/api-schema.md §1「结果坐标（X0）」与 §2 的三个 provenance 码：
-// 非终态 → 409 `provenance_not_ready`（留痕还没写，等）；
-// 终态 failed / cancelled 且无留痕 → 404 `provenance_not_found`（从未产出）；
-// 终态 completed / invalid 却无留痕 → 500 `provenance_missing`（数据完整性破坏）。
-func (s *Server) provenance(w http.ResponseWriter, r *http.Request) {
-	runID, ok := provenanceRunID(r.PathValue("rest"))
+// runSubresource 是 `GET /api/runs/{rest...}` 的分派器：catch-all 承载 run 的两个
+// 子资源（provenance / evidence），按后缀分派，别的后缀一律 404。
+//
+// 为什么是 catch-all：Go 1.22 ServeMux 里 `GET /api/runs/parents/{id}` 与
+// `GET /api/runs/{id}/provenance` 在 `/api/runs/parents/provenance` 上互相覆盖
+// 且**谁也不更具体**，两条同时注册是启动期 panic（实测）。jobs / parents 的路由
+// 都比 catch-all 更具体，仍然优先。
+func (s *Server) runSubresource(w http.ResponseWriter, r *http.Request) {
+	runID, resource, ok := splitRunSubresource(r.PathValue("rest"))
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
+	switch resource {
+	case "provenance":
+		if s.artifacts == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveProvenance(w, r, runID)
+	case "evidence":
+		if s.evidence == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveEvidence(w, r, runID)
+	default:
+		http.NotFound(w, r)
+	}
+}
 
+// serveProvenance 见 docs/api-schema.md §1「结果坐标（X0）」与 §2 的三个 provenance 码：
+// 非终态 → 409 `provenance_not_ready`（留痕还没写，等）；
+// 终态 failed / cancelled 且无留痕 → 404 `provenance_not_found`（从未产出）；
+// 终态 completed / invalid 却无留痕 → 500 `provenance_missing`（数据完整性破坏）。
+func (s *Server) serveProvenance(w http.ResponseWriter, r *http.Request, runID string) {
 	job, err := s.q.Get(r.Context(), runID)
 	if err != nil {
 		writeError(w, err)
@@ -113,15 +139,16 @@ func writeProvenanceAbsent(w http.ResponseWriter, job *queue.RunRecord) {
 	})
 }
 
-// provenanceRunID 从 catch-all 的剩余路径里切出 run id。
-// 只接受恰好 `<id>/provenance` 的形状；带斜杠的 id / 空 id / 别的后缀一律 404
-// （不是本端点，也不猜）。
-func provenanceRunID(rest string) (string, bool) {
-	runID, ok := strings.CutSuffix(rest, "/provenance")
-	if !ok || runID == "" || strings.Contains(runID, "/") {
-		return "", false
+// splitRunSubresource 从 catch-all 的剩余路径里切出 (run id, 子资源名)。
+//
+// 只接受恰好 `<id>/<resource>` 的形状；带斜杠的 id / 空段 / 更深的路径一律不认
+// （不是本端点的形状，也不猜）。
+func splitRunSubresource(rest string) (runID, resource string, ok bool) {
+	runID, resource, ok = strings.Cut(rest, "/")
+	if !ok || runID == "" || resource == "" || strings.Contains(resource, "/") {
+		return "", "", false
 	}
-	return runID, true
+	return runID, resource, true
 }
 
 // optString 把「可选文本列」折成 JSON null / 字符串。

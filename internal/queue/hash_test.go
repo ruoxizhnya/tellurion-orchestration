@@ -74,3 +74,25 @@ func TestRequestHashIsStable(t *testing.T) {
 		t.Fatalf("hash = %s, want %s", h3, want)
 	}
 }
+
+// CanonicalWithHash 是入队 / 重放证据共用的「一次归一 + 一次 hash」：
+// canonical 与 hash 必须出自同一份字节，非法 JSON 只有一条错误路径。
+func TestCanonicalWithHash(t *testing.T) {
+	canonical, hash, err := CanonicalWithHash(json.RawMessage(`{ "b": 2, "a": 1 }`))
+	if err != nil {
+		t.Fatalf("CanonicalWithHash: %v", err)
+	}
+	if string(canonical) != `{"a":1,"b":2}` {
+		t.Fatalf("canonical = %s", canonical)
+	}
+	viaRequestHash, err := RequestHash(json.RawMessage(`{ "b": 2, "a": 1 }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash != viaRequestHash {
+		t.Fatalf("hash = %s, want %s", hash, viaRequestHash)
+	}
+	if _, _, err := CanonicalWithHash(json.RawMessage(`{`)); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("bad JSON err = %v, want ErrInvalidInput", err)
+	}
+}

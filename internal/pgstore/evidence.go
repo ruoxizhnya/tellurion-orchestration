@@ -1,0 +1,137 @@
+package pgstore
+
+// `run.run_evidence` 的 PostgreSQL 实现（ORCH-V2-P1A / P1C）。
+//
+// 与 queue.MemoryEvidence 同口径：只追加、出库深拷贝、未知 run → ErrJobNotFound
+// （这里由外键兜底，内存实现显式查一次）。
+//
+// 两个「不做」：
+//   - 不做 ON CONFLICT：证据是审计流水，同参数重放两次就是两条证据，压成一条等于
+//     把第二次调度从台账里抹掉；
+//   - 不回读 `payload_json`：身份只认 `payload_canonical`（TEXT 字节锚点），与
+//     `backtest_jobs.request_canonical` 同一条纪律（JSONB 会规范化数字文本）。
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"tellurion-orchestration/internal/queue"
+)
+
+// evidenceColumns 是读写 EvidenceRecord 的列清单（顺序 = rowToEvidence 的 Scan 顺序）。
+const evidenceColumns = `evidence_id, kind, run_id, parent_run_id, payload_canonical,
+	payload_hash, response_text, response_hash, created_at`
+
+const saveEvidenceSQL = `
+	INSERT INTO run.run_evidence
+		(evidence_id, kind, run_id, parent_run_id, payload_json, payload_canonical,
+		 payload_hash, response_text, response_hash, created_at)
+	VALUES
+		($1, $2, $3, $4, CAST($5::text AS jsonb), $5, $6, $7, $8, $9)
+	RETURNING ` + evidenceColumns
+
+// Evidence 是 queue.EvidenceStore 的 PG 实现。
+type Evidence struct{ pool *pgxpool.Pool }
+
+// 编译期断言：方法集少一个就是实现方全红。
+var _ queue.EvidenceStore = (*Evidence)(nil)
+
+// Evidence 返回 EvidenceStore 的 PG 实现。
+func (s *Store) Evidence() *Evidence { return &Evidence{pool: s.pool} }
+
+func rowToEvidence(row pgx.Row) (*queue.EvidenceRecord, error) {
+	var (
+		rec                   queue.EvidenceRecord
+		kind                  string
+		parentRunID, response sql.NullString
+		payload               string
+		responseHash          sql.NullString
+		createdAt             sql.NullTime
+	)
+	err := row.Scan(&rec.EvidenceID, &kind, &rec.RunID, &parentRunID, &payload,
+		&rec.PayloadHash, &response, &responseHash, &createdAt)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: scan run evidence: %w", err)
+	}
+	rec.Kind = queue.EvidenceKind(kind)
+	rec.ParentRunID = parentRunID.String
+	rec.Payload = []byte(payload)
+	rec.ResponseHash = responseHash.String
+	if response.Valid {
+		rec.Response = []byte(response.String)
+	}
+	if createdAt.Valid {
+		rec.CreatedAt = createdAt.Time.UTC()
+	}
+	return &rec, nil
+}
+
+// SaveEvidence 见 queue.EvidenceStore 的契约注释。
+func (e *Evidence) SaveEvidence(ctx context.Context, rec *queue.EvidenceRecord) (*queue.EvidenceRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, fmt.Errorf("%w: nil evidence record", queue.ErrInvalidInput)
+	}
+	in := rec.Clone()
+	if in.EvidenceID == "" {
+		in.EvidenceID = queue.NewRunID()
+	}
+	createdAt := in.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = timeNow()
+	} else {
+		createdAt = createdAt.UTC()
+	}
+	if err := queue.PrepareEvidence(&in); err != nil {
+		return nil, err
+	}
+
+	row := e.pool.QueryRow(ctx, saveEvidenceSQL,
+		in.EvidenceID, string(in.Kind), in.RunID, nullableText(in.ParentRunID),
+		string(in.Payload), in.PayloadHash,
+		nullableText(string(in.Response)), nullableText(in.ResponseHash), createdAt)
+	saved, err := rowToEvidence(row)
+	if err != nil {
+		if isForeignKeyViolation(err) {
+			// 与内存实现同一条报错：证据不能指向不存在的 run。
+			return nil, fmt.Errorf("%w: %s", queue.ErrJobNotFound, in.RunID)
+		}
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("%w: duplicate evidence id %q", queue.ErrInvalidInput, in.EvidenceID)
+		}
+		return nil, err
+	}
+	return saved, nil
+}
+
+// ListEvidence 见 queue.EvidenceStore 的契约注释。
+func (e *Evidence) ListEvidence(ctx context.Context, runID string) ([]*queue.EvidenceRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := e.pool.Query(ctx, `SELECT `+evidenceColumns+`
+		FROM run.run_evidence WHERE run_id = $1
+		ORDER BY created_at ASC, evidence_id ASC`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: list run evidence: %w", err)
+	}
+	defer rows.Close()
+	out := make([]*queue.EvidenceRecord, 0, 4)
+	for rows.Next() {
+		rec, err := rowToEvidence(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pgstore: list run evidence: %w", err)
+	}
+	return out, nil
+}

@@ -39,11 +39,21 @@ func Canonicalize(raw json.RawMessage) (json.RawMessage, error) {
 // RequestHash 返回 `sha256(canonical request_json)` 的十六进制串（64 字符，
 // 与 `run.backtest_jobs.request_hash CHAR(64)` 对齐）。
 func RequestHash(raw json.RawMessage) (string, error) {
+	_, hash, err := CanonicalWithHash(raw)
+	return hash, err
+}
+
+// CanonicalWithHash 一次返回 canonical 字节与其 sha256。
+//
+// 入队与重放证据都要「canonical 落库 + hash 落库」两件东西；分成两次调用
+// （Canonicalize + RequestHash）会白归一一次，还让调用方多写一条不可能失败的
+// 错误分支。这里只归一一次，调用方只有一条错误路径。
+func CanonicalWithHash(raw json.RawMessage) (json.RawMessage, string, error) {
 	canonical, err := Canonicalize(raw)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	return hashBytes(canonical), nil
+	return canonical, hashBytes(canonical), nil
 }
 
 func hashBytes(b []byte) string {

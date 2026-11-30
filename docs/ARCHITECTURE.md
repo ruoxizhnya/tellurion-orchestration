@@ -434,3 +434,12 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **本仓增量**：按门禁调度重放、样本外、影子与前瞻 paper 对照，保留任务与证据坐标。
 - **门禁关联**：P1a（重放证据）、P1c、P2b（影子 → 前瞻 paper 排序）。
 - **不变边界**：不解释结果、不重算权威指标、不做风控裁决；`run` 是任务域，不含订单 / 持仓。
+
+### 10.1 已落地：重放证据（2026-11-30）
+
+- **新分层**（依赖方向仍单向：`httpapi → replay → plan/queue`）：
+  - `internal/plan/replay.go`：把「既有 `run_spec` + 数据集身份」展开成子 run 请求与证据坐标；携带 `FrozenInput`（`run_spec_hash` + `dataset_snapshot_hash` + `seed`）判据，**不裁决**是否一致。
+  - `internal/replay`：提交腿（入队 + 写 `kind=replay` 证据，子 run `max_attempts=1`）。
+  - `internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`：`run.run_evidence` 的 port 与两个实现（只追加，原文按字节存）。
+- **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation}`；当前写面只有 replay），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
+- **边界重申**：是否「同一冻结输入逐位一致」由调用方拿证据比对；本仓不比较结果、不下结论。

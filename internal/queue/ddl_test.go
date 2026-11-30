@@ -14,8 +14,8 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatalf("first statement must create the run schema, got %q", stmts[0])
 	}
 
-	// 六张表（docs/db-schema.md §1；parent_jobs 是裁-13 新增）：少一张就是没落地，
-	// 多一张要走 ADR。
+	// 七张表（docs/db-schema.md §1；parent_jobs 是裁-13 新增，run_evidence 是 v2
+	// 门禁证据新增）：少一张就是没落地，多一张要走 ADR。
 	want := []string{
 		"run.backtest_jobs",
 		"run.run_artifacts",
@@ -23,6 +23,7 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		"run.walk_forward_reports",
 		"run.worker_registry",
 		"run.parent_jobs",
+		"run.run_evidence",
 	}
 	joined := strings.Join(stmts, "\n")
 	for _, table := range want {
@@ -57,6 +58,16 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	// X5b：计划身份唯一——同计划（换键也算）只能有一个父记录。
 	if !strings.Contains(normalized, "CREATE UNIQUE INDEX IF NOT EXISTS parent_jobs_plan_hash_uidx ON run.parent_jobs") {
 		t.Fatal("parent_jobs.plan_hash unique index is missing")
+	}
+	// v2 门禁证据：只追加 + 主体外键 + 原文与 hash 同生共死。
+	if !strings.Contains(normalized, "run.run_evidence") {
+		t.Fatal("run.run_evidence table is missing")
+	}
+	if !strings.Contains(normalized, "CHECK ((response_text IS NULL) = (response_hash IS NULL))") {
+		t.Fatal("run_evidence must keep response_text and response_hash together")
+	}
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS run_evidence_run_idx ON run.run_evidence") {
+		t.Fatal("run_evidence run_id index is missing")
 	}
 }
 

@@ -17,6 +17,7 @@
 | ORCH-RATELIMIT | 编排服务无身份限流，429 不带 Retry-After | 2026-11-12 | —（见 `git log --grep ORCH-RATELIMIT`） | [原文](#ORCH-RATELIMIT) |
 | X-DEP-BUMP-CONSUMERS | 消费方依赖抬升（kit v0.5.0 / contracts v0.10.0 / go 1.26.11）+ govulncheck 门 | 2026-11-12 | `d093481`（pin）、`4a7112c`（回补门） | [施工记录](#X-DEP-BUMP-CONSUMERS) |
 | ORCH-CI-GATES | CI 起 PG 16 + 覆盖率门（库侧 15 条 SKIP→PASS；实测 56.4% → 门 51%） | 2026-11-13 | 见本条 | [原文与施工记录](#ORCH-CI-GATES) |
+| ORCH-V2-P1A-REPLAY-JOB | 门禁驱动的「重放」任务与证据坐标 | 2026-11-30 | 见本条 | [原文与施工记录](#ORCH-V2-P1A-REPLAY-JOB) |
 
 ---
 
@@ -412,3 +413,20 @@
 - **⑥ 边界**：本仓 CI + 测试夹具。
 
 **施工记录（2026-11-13）**：DSN 变量按代码取 `ORCHESTRATION_TEST_DSN`；迁移入口 = `internal/pgstore` 内嵌 DDL（真库用例打开 store 时执行），CI 不另设迁移步。CI 起 `postgres:16` service（`pg_isready -U postgres -d tellurion_orchestration_test`）+ job 级注入 DSN；`Test` 步改带 `-coverprofile` 并加门（解析不到 total 也 `exit 1`）；`-race` / `staticcheck` / `govulncheck` 步不变。**实测（隔离 PG16 容器 55432 / 库 `tellurion_orchestration_test`，未碰部署库）**：带 DSN `168 PASS / 0 SKIP`、覆盖率 `56.4%`；无 DSN `153 PASS / 15 SKIP`。单内「4 条」是旧口径，**实测库侧 15 条**由 SKIP 转 PASS，已按实测改正。门 = 56 取整 - 5 = **51%**。破坏/负向验证（真做真还原）：① 删 `internal/queue/memory_test.go` ⇒ 测试 `EXIT=1` 红（同包构造器缺失/断言失败），`git checkout` 逐字节还原后复绿、`git diff` 为空；② 可编译单文件最大影响 3.4 点（删 `internal/httpapi/workers_test.go` ⇒ 53.0%，仍在门内），故 5 点余量按「防累计漂移」定位；③ 漏配 DSN ⇒ 43.0% < 51% 门红（门真正要拦的事故）。
+
+## 2026-11-30 收口
+
+<a id="ORCH-V2-P1A-REPLAY-JOB"></a>
+### ORCH-V2-P1A-REPLAY-JOB · 门禁驱动的「重放」任务与证据坐标 [P1] ✅ 2026-11-30
+
+> 档 5（v2 门禁）· 来源：v2 目标 §6 P1a② · 裁决：ODR-075 D2 · 依赖：`tellurion-data:DATA-V2-DATA-VERSION-SEMANTICS`（已交付 `fc4f6dd`：`data_version = <freq>:<水位>+n=<行数>#c=<内容指纹>`，内容派生、改行即变）
+
+- **① 目标**：让「重放」成为可调度的任务类型，并把三 hash 证据坐标落库，使 P1a② 的重放一致性有可执行载体。
+- **② 上下文（实测）**：现有调度只有 walkforward 窗口展开；证据坐标已能落（`run_artifacts`），但它是三 hash 冻结面，不能承载「同一 run 多条调度流水」。
+- **③ 要求**：① 新增「重放」任务类型：入参只接受既有 `run_spec` + 数据集身份，登记父子关系（parent_run_id / child_run_id）；② 证据坐标写全三 hash、`data_version`、数据集身份与调用参数；③ 失败与超时按现有状态机分类，**不静默重试**；④ 调度器不比较结果、不下结论，只保证「同参数可被再次提交」。
+- **④ 约束与非目标**：不解释结果、不重算权威指标；不做风控裁决；不引入新消息队列；**不做**相关性调用与存证（另单 `ORCH-V2-P1C-CORRELATION-EVIDENCE`）。
+- **⑤ 验收**（可机械执行）：① `go test ./internal/plan ./internal/httpapi -run 'TestReplayJob_SubmitAndParentChild|TestReplayJob_EvidenceCoordinates' -count=1` PASS；② 破坏验证：改 `run_spec` 一个字段 ⇒ 不再判定为同一冻结输入、证据坐标的 `run_spec_hash` 变；③ 失败腿：模拟子任务失败 ⇒ 状态为 failed 且**不自动重试**（attempts 保持 1）。
+- **⑥ 边界**：任务类型、状态机与证据坐标在本仓；hash 语义归 `tellurion`；数据集版本语义归 `tellurion-data`；不碰 analytics 的统计口径。
+
+**施工记录（2026-11-30）**：新增 `internal/plan/replay.go`（`BuildReplayPlan`：子 run 请求 = 既有 `run_spec` 的 canonical 字节，证据坐标含 `run_spec_hash` / `dataset_snapshot_hash` / `risk_rules_hash` / `data_version` / `dataset` / `params` / `seed`，并携带 `FrozenInput` 判据）、`internal/replay`（入队 + 写证据，子 run `max_attempts=1`）、`internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`（`run.run_evidence`：只追加、`payload_canonical` + `payload_hash`、`response_text` 原字节 + `response_hash`）、`POST /api/runs/replays` 与 `GET /api/runs/{id}/evidence`。DDL 追加 `run.run_evidence`（第 7 张表）+ 索引；`testdb.Reset` / `pgstore.Ready` / 两处表数守卫同步为七表；结构级变更按 `docs/db-schema.md` §4 补 [`adr/0002`](../adr/0002-replay-and-correlation-evidence.md)。**`data_version` 按新口径（`fc4f6dd`）只原样存**：不解析、不比较、不参与判定（判据 = `run_spec_hash` + `dataset_snapshot_hash` + `seed`，`TestReplayEvidence_DataVersionIsOpaque` 钉住）。**真跑取证**（隔离库 `tellurion_orchestration_test`，未碰部署库）：`go build ./... && go vet ./... && go test ./... -count=1` 全绿；验收命令 PASS。**破坏验证（真做真还原）**：把 `BuildReplayPlan` 的 `run_spec_hash` 改成常量 ⇒ `TestBuildReplayPlan_KeepsChildSpecUnchanged` / `TestReplayEvidence_FrozenInputIdentity` / `TestReplayJob_EvidenceCoordinates` 红（报错互相印证：`run_spec_hash` 与期望不符、改 `run_spec` 后 hash 不变）；从备份逐字节还原（SHA256 前后相同）后复绿。**覆盖率**（带 DSN）：`internal/plan` 90.6%、`internal/replay` 100%、`internal/queue` 93.7%、`internal/pgstore` 85.3%、`internal/httpapi` 84.7%；新增代码语句覆盖 **98.6%**（417/423，余下 6 条为不可达的防御分支）。
+

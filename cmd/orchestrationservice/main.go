@@ -1,15 +1,16 @@
 // Command orchestrationservice 是编排服务的进程装配（X5 的第一个可运行件）。
 //
 // 今天它做的四件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
-// 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance + artifacts + workers 8
-// = 16 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时）。
+// 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
+// 重放 1 + artifacts 1 + workers 8 = 17 条 `/api/*`，加 `/healthz` / `/readyz`）
+// → 周期回收（租约过期 + 心跳超时）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
 //   - 不执行 run：领取后的内核装配属 core / NT 两侧，本仓没有引擎（§5 边界）；
 //   - 不做 worker 进程本身：worker 在 core（`tellurion:cmd/worker`），本仓只提供
 //     派活 / 打活 HTTP 面；心跳超时回收走可选接口 queue.WorkerReaper（§9.7 R10）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 16 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 17 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -45,6 +46,7 @@ type Deps struct {
 	Parents   queue.ParentStore
 	Workers   queue.WorkerRegistry
 	Artifacts queue.ArtifactStore
+	Evidence  queue.EvidenceStore
 	Store     *pgstore.Store
 }
 
@@ -57,6 +59,7 @@ var (
 	_ queue.WorkerRegistry      = (*pgstore.Registry)(nil)
 	_ queue.WorkerReaper        = (*pgstore.Registry)(nil)
 	_ queue.ArtifactStore       = (*pgstore.Artifacts)(nil)
+	_ queue.EvidenceStore       = (*pgstore.Evidence)(nil)
 )
 
 func main() {
@@ -132,6 +135,7 @@ func run() error {
 		Parents:   store.Parents(),
 		Workers:   workers,
 		Artifacts: store.Artifacts(),
+		Evidence:  store.Evidence(),
 		Store:     store,
 	}
 
@@ -178,12 +182,7 @@ func run() error {
 		authorizer = httpapi.NewAuthorizer(tokens)
 	}
 
-	api := httpapi.New(deps.Jobs,
-		httpapi.WithParents(deps.Parents),
-		httpapi.WithArtifacts(deps.Artifacts),
-		httpapi.WithAuthorizer(authorizer),
-		httpapi.WithRateLimit(*ratePerSec, *rateBurst),
-		httpapi.WithWorkers(deps.Workers, httpapi.WorkerOptions{Lease: *workerLease})).Handler()
+	api := httpapi.New(deps.Jobs, apiOptions(deps, authorizer, *ratePerSec, *rateBurst, *workerLease)...).Handler()
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -221,7 +220,23 @@ func resolveDSN(fromFlag string) (string, error) {
 		"(本仓不在启动时退回内存队列——那会把「重启即丢」伪装成 durable 部署)")
 }
 
-// readiness 是 /readyz 的最小依赖面：PG 池可连 + run.* 六表已迁移。
+// apiOptions 组装 HTTP 面的装配项。
+//
+// 抽成纯函数是为了让「证据门接没接」成为可测事实：装配漏一项不会在启动时报错，
+// 只会在调用方那里表现成一条不存在的路由（404）。
+func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, rateBurst int,
+	workerLease time.Duration) []httpapi.Option {
+	return []httpapi.Option{
+		httpapi.WithParents(deps.Parents),
+		httpapi.WithArtifacts(deps.Artifacts),
+		httpapi.WithEvidence(deps.Evidence),
+		httpapi.WithAuthorizer(authorizer),
+		httpapi.WithRateLimit(ratePerSec, rateBurst),
+		httpapi.WithWorkers(deps.Workers, httpapi.WorkerOptions{Lease: workerLease}),
+	}
+}
+
+// readiness 是 /readyz 的最小依赖面：PG 池可连 + run.* 七表已迁移。
 // 声明成接口是为了让探针本身可测（不需要真库）。
 type readiness interface {
 	Ready(ctx context.Context) error

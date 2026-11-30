@@ -173,6 +173,32 @@ var migrations = []string{
 		ADD COLUMN IF NOT EXISTS parent_job_id TEXT REFERENCES run.parent_jobs (parent_job_id) ON DELETE SET NULL`,
 	`CREATE INDEX IF NOT EXISTS backtest_jobs_parent_idx
 		ON run.backtest_jobs (parent_job_id) WHERE parent_job_id IS NOT NULL`,
+
+	// ── 2026-11-30 v2 门禁证据（ORCH-V2-P1A / P1C）━━━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 为什么不进 run.run_artifacts：那是「一次 run 的三 hash + artifact 指针」的
+	// 冻结最小集（🔒，增列须评审）；重放 / 相关性证据是「某次调度留下了什么证据」，
+	// 主体可以是同一个 run 的多条流水，且只追加。设计取向见
+	// docs/adr/0002-replay-and-correlation-evidence.md。
+	//
+	// 身份双列（payload_json + payload_canonical）沿用 request_json /
+	// request_canonical 的教训：JSONB 会规范化数字文本，身份只认 TEXT 锚点。
+	// `response_text` 是上游响应的**原字节**，不重编码、不 JSONB。
+	`CREATE TABLE IF NOT EXISTS run.run_evidence (
+		evidence_id       TEXT PRIMARY KEY,
+		kind              TEXT NOT NULL CHECK (kind IN ('replay','correlation')),
+		run_id            TEXT NOT NULL REFERENCES run.backtest_jobs (id),
+		parent_run_id     TEXT,
+		payload_json      JSONB NOT NULL,
+		payload_canonical TEXT NOT NULL,
+		payload_hash      CHAR(64) NOT NULL,
+		response_text     TEXT,
+		response_hash     CHAR(64),
+		created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+		CHECK ((response_text IS NULL) = (response_hash IS NULL))
+	)`,
+	`CREATE INDEX IF NOT EXISTS run_evidence_run_idx
+		ON run.run_evidence (run_id, created_at ASC, evidence_id ASC)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。
