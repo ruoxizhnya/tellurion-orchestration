@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,28 +271,32 @@ func TestConcurrentClaimsNeverHandOutTheSameRowTwice(t *testing.T) {
 		}
 	}
 
+	// 重叠靠「先全部就位、再一起放行」的闸门，不靠 sleep 错峰；close(seen) 必须等
+	// 所有发送方退出——close 与 chansend 并发既是数据竞争，也会 panic「send on
+	// closed channel」（此前只等「goroutine 起完」就 close，正是那条存量红）。
 	seen := make(chan string, goroutines)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < goroutines; i++ {
-			go func(i int) {
-				row, err := q.Claim(ctx, fmt.Sprintf("w%d", i), time.Hour)
-				if err != nil {
-					t.Errorf("claim: %v", err)
-					seen <- ""
-					return
-				}
-				if row == nil {
-					seen <- ""
-					return
-				}
-				seen <- row.ID
-			}(i)
-			time.Sleep(2 * time.Millisecond) // 让 goroutine 真正重叠，而不是依次拿锁
-		}
-	}()
-	<-done
+	start := make(chan struct{})
+	var senders sync.WaitGroup
+	senders.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func(i int) {
+			defer senders.Done()
+			<-start
+			row, err := q.Claim(ctx, fmt.Sprintf("w%d", i), time.Hour)
+			if err != nil {
+				t.Errorf("claim: %v", err)
+				seen <- ""
+				return
+			}
+			if row == nil {
+				seen <- ""
+				return
+			}
+			seen <- row.ID
+		}(i)
+	}
+	close(start)
+	senders.Wait()
 	close(seen)
 
 	distinct := map[string]int{}
