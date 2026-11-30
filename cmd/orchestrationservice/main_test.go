@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"tellurion-orchestration/internal/correlation"
 	"tellurion-orchestration/internal/httpapi"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
@@ -23,6 +24,52 @@ import (
 
 // state3RunSpec 是第 3 态写面用例的最小合法 run_spec。
 const state3RunSpec = `{"kernel":"default","symbol":"600000.SH"}`
+
+// TestAnalyticsRunner 钉住 P1c 的装配口径：
+//   - URL 空 ⇒ 不装配（nil），端点不注册，而不是注册一个永远失败的假端点；
+//   - URL 非法 ⇒ 启动期报错，而不是第一次调用才 404；
+//   - URL 合法 ⇒ 拿到可用的上游面（token 可选）。
+func TestAnalyticsRunner(t *testing.T) {
+	for _, base := range []string{"", "   "} {
+		runner, err := analyticsRunner(base, "tok")
+		if err != nil || runner != nil {
+			t.Fatalf("analyticsRunner(%q) = %v / %v, want nil / nil", base, runner, err)
+		}
+	}
+	if _, err := analyticsRunner("localhost:8089", ""); err == nil {
+		t.Fatal("invalid analytics URL must fail at assembly time")
+	}
+	runner, err := analyticsRunner("http://127.0.0.1:8089/", "tok")
+	if err != nil || runner == nil {
+		t.Fatalf("analyticsRunner = %v / %v", runner, err)
+	}
+}
+
+// TestAPIOptions_WireEvidenceAndCorrelation 钉住「装没装」这件事：
+// 证据门恒装（重放与证据读面都在它后面），相关性面只在有上游时多一项。
+func TestAPIOptions_WireEvidenceAndCorrelation(t *testing.T) {
+	deps := Deps{
+		Parents:   queue.NewMemoryParents(),
+		Artifacts: queue.NewMemoryArtifacts(nil),
+		Evidence:  queue.NewMemoryEvidence(nil),
+		Workers:   queue.NewMemoryRegistry(),
+	}
+	without := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, nil)
+	with := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, &stubRunner{})
+	if len(without) != 6 {
+		t.Fatalf("options without analytics = %d, want 6", len(without))
+	}
+	if len(with) != len(without)+1 {
+		t.Fatalf("options with analytics = %d, want %d", len(with), len(without)+1)
+	}
+}
+
+// stubRunner 只用于装配计数：不发起任何调用。
+type stubRunner struct{}
+
+func (stubRunner) Correlate(context.Context, correlation.Request) (correlation.Response, error) {
+	return correlation.Response{}, errors.New("stub")
+}
 
 func TestResolveDSN(t *testing.T) {
 	t.Setenv("ORCHESTRATION_DSN", "")

@@ -182,12 +182,13 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 响应：首次 `201` + 落库行；同身份重放 `200` + **原行**（`created_at` 不刷新）；身份漂移 `409 artifact_conflict`（原行不被覆盖）；run 不存在 `404 job_not_found`；未装配鉴权闸 `503 auth_unavailable`；无凭证 `401`；非 service 角色 `403`。
 - 幂等与冲突判定**只在 `ArtifactStore` 一处**：HTTP 层先查 `GetArtifact` 只为选 201 / 200，最终以 `SaveArtifact` 的 `ON CONFLICT … WHERE 身份全等` 为准。
 
-### 重放与证据（v2 P1a，2026-11-30）
+### 重放与证据（v2 P1a / P1c，2026-11-30）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/api/runs/replays` | **重放提交**（`ORCH-V2-P1A-REPLAY-JOB`）：既有 `run_spec` + 数据集身份 → 一条子 run + 一条 `kind=replay` 证据（202） |
-| GET | `/api/runs/{id}/evidence` | **证据只读面**：按 run_id 取回坐标与上游原文（200） |
+| POST | `/api/runs/jobs/{id}/correlation-evidence` | **相关性证据**（`ORCH-V2-P1C-CORRELATION-EVIDENCE`）：调 analytics 并把响应原文落成 `kind=correlation` 证据（201） |
+| GET | `/api/runs/{id}/evidence` | **证据只读面**（两种 kind 共用）：按 run_id 取回坐标与上游原文（200） |
 
 **`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
 
@@ -212,6 +213,18 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 响应 `202`：`{run_id, parent_run_id, evidence_id, status, run_spec_hash, dataset_snapshot_hash, data_version}`。
 - 本仓**不比较结果、不下「逐位一致」结论**：是否同一冻结输入由 `(run_spec_hash, dataset_snapshot_hash, seed)` 判定，结论由调用方拿两份证据比对。
 
+**`POST /api/runs/jobs/{id}/correlation-evidence` 请求体**（`id` = 候选 run）：
+
+```json
+{ "baseline_run_ids": ["run-v1", "run-v2"], "window": 60, "threshold": 0.5 }
+```
+
+- 上游 = analytics `POST /api/analysis/correlation`（目标契约见 ODR-075 D3）；本仓把 `candidate_run_id` 显式传过去。
+- 成功 `201`：`{evidence_id, run_id, kind:"correlation", method_version, response_hash}`。**证据只追加**：同一 run 复核两次 = 两条证据。
+- `method_version` 取自**上游响应**（口径标识归 analytics）；2xx 却缺它 ⇒ `502 correlation_upstream_invalid`，不落证据（fail-closed）。
+- 上游非 2xx / 传输失败 ⇒ `502 correlation_upstream_failed`，报文带 `upstream_status` / `upstream_code`（上游原文只进日志且截断 512 字节）；**不写任何证据**，尤其不写「默认通过」。
+- 上游的结论字段只随 `response_text` 原文存在；本仓代码**不出现该字段、不据此分支**（守卫测试 `TestCorrelationEvidence_DoesNotInterpretUpstreamVerdict` 扫描源码）。
+
 **`GET /api/runs/{id}/evidence` 响应形状**：
 
 ```json
@@ -222,6 +235,8 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
       "evidence_id": "…", "kind": "replay", "run_id": "…", "parent_run_id": "…",
       "payload": { "……canonical 坐标……": true },
       "payload_hash": "…64 hex…",
+      "response": { "……上游原文（仅 correlation）……": true },
+      "response_hash": "…64 hex…",
       "created_at": "…"
     }
   ]
@@ -229,7 +244,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 ```
 
 - 未知 run → **404 `job_not_found`**；已知 run 但没证据 → **200 + 空数组**（「没记过」是可观测事实，不是错误）。
-- 证据**只追加、按写入顺序**返回；`response`（上游原文，仅 `kind=correlation` 有值）与 `response_hash = sha256(原文)` 供调用方逐字节校验。
+- 证据**只追加、按写入顺序**返回；`response` 是上游原文（逐字节可回读），`response_hash = sha256(原文)` 供调用方校验。
 - 未装配证据门时本路由不注册（404）：不把「未装配」伪装成「这个 run 没有证据」。
 
 ### port（给内核用，不是 HTTP）
@@ -265,6 +280,8 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |
 | `evidence_not_stored` | 500 | 重放：子 run **已入队**但证据坐标没写进去（`run.run_evidence` 写失败 / 坐标无法编码） | run 会照常执行但没有 P1a② 坐标；**凭报文/日志里的 run id 补证**，不得当成「已重放」 |
+| `correlation_upstream_failed` | 502 | 相关性：analytics 传输失败或返回非 2xx；报文带 `upstream_status` / `upstream_code` | 按上游码决定是否修参；**没有证据落库**，不重试即成功 |
+| `correlation_upstream_invalid` | 502 | 相关性：analytics 返回 2xx 但缺 `method_version`（上游未按契约扩展） | 联系 analytics；本仓 fail-closed，不回填默认口径 |
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
@@ -295,7 +312,8 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - **租约与重试**：`running` 的租约过期 → 回 `pending` 且 `attempts+1`；超过 `max_attempts` → `failed`（`attempts_exhausted`）。租约丢失的 worker **禁止**再写结果（`ErrLeaseLost`），否则两个 worker 会各写一份终态。
 - 三 hash 相同 + 参数相同 → 可复用已完成结果（可选优化，但必须由 hash 决定，不能猜）；复用不改变「每次提交仍是一个有身份的 run 行」这一审计事实。
 - **artifact 写（2026-11-07，G2 ③）**：身份 = `run_artifacts` 的身份字段全集（`db-schema.md` §1 + `ARCHITECTURE.md` §9.5，13 项）。首次 → `201`；同身份重放 → `200` + 原行且 **`created_at` 不刷新**；同 `run_id` 不同身份 → `409 artifact_conflict` 且原行不被覆盖。判定唯一入口是 `ArtifactStore.SaveArtifact`（PG `ON CONFLICT (run_id) DO UPDATE … WHERE 身份全等`；0 行受影响 = 冲突）。HTTP 层的 `GetArtifact` 只用于选 201/200，不参与冲突判定。
-- **重放（2026-11-30，P1a）刻意不幂等**：`POST /api/runs/replays` 不接受客户端幂等键，服务端按 `replay:<随机>` 派生唯一键——同一份冻结输入重放两次得到两条独立 run 与两条证据。这是与 `POST /jobs` 相反的取舍：门禁要看的是「同一输入的多次执行」，把第二次压成幂等命中就把证据抹掉了一次。子 run `max_attempts=1`，失败不重投（§3 通用租约重试**不适用于**重放任务）。证据表 `run.run_evidence` 只追加，没有 upsert 语义。
+- **重放（2026-11-30，P1a）刻意不幂等**：`POST /api/runs/replays` 不接受客户端幂等键，服务端按 `replay:<随机>` 派生唯一键——同一份冻结输入重放两次得到两条独立 run 与两条证据。这是与 `POST /jobs` 相反的取舍：门禁要看的是「同一输入的多次执行」，把第二次压成幂等命中就把证据抹掉了一次。子 run `max_attempts=1`，失败不重投（§3 通用租约重试**不适用于**重放任务）。
+- **证据只追加（2026-11-30，P1c）**：`run.run_evidence` 没有 upsert 语义；同一次相关性复核两次就是两条证据，`evidence_id` 唯一（PG 主键 / 内存实现显式查）。
 
 ## 4. 版本与兼容
 

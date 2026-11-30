@@ -24,7 +24,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | `run.batch_runs` | **迁移期旧表**：批量扫描批次（被 `parent_jobs` 取代，停写） | DDL 保留只前滚；不再写入，O1 对拍后删除 |
 | `run.run_artifacts` | 每次 run 的三 hash（`strategy_ref` / `dataset_snapshot_hash` / `risk_rules_hash`）+ artifact 指针 | DDL 已落（FK 生效已实测）；**写入 / 读已落两个实现**（`queue.ArtifactStore`：内存 + `pgstore.Artifacts`，施工 ⑨）与 `GET /api/runs/{id}/provenance`；**唯一写入口 = `POST /api/runs/jobs/{id}/artifacts`（2026-11-07，G2 ③，裁决 ⑱：core worker 调本端点、不直写库）**；worker 进程本身不在本仓；🔒 冻结面，变更须走评审 |
 | `run.worker_registry` | worker 注册与心跳（active / draining / offline） | DDL 已落并**已接 PG**（`internal/pgstore` 的 `WorkerRegistry` 实现）；心跳超时 → `offline` 由可选接口 `WorkerReaper.ReapOffline` 写入（施工 ⑤） |
-| `run.run_evidence` | **v2 门禁证据（只追加）**：`kind ∈ {replay, correlation}` + 主体 `run_id`（FK）+ `parent_run_id`（重放的原始 run，仅信息）+ 结构化坐标 `payload_canonical` / `payload_hash` + 上游原文 `response_text` / `response_hash` | DDL 已落（2026-11-30，`ORCH-V2-P1A`）；两个实现 `queue.EvidenceStore`（内存 + `pgstore.Evidence`）；写面（`kind=replay`）= `POST /api/runs/replays`，读面 = `GET /api/runs/{id}/evidence`；`kind=correlation` 的写面随后续单落地；设计取向见 [`adr/0002`](adr/0002-replay-and-correlation-evidence.md) |
+| `run.run_evidence` | **v2 门禁证据（只追加）**：`kind ∈ {replay, correlation}` + 主体 `run_id`（FK）+ `parent_run_id`（重放的原始 run，仅信息）+ 结构化坐标 `payload_canonical` / `payload_hash` + 上游原文 `response_text` / `response_hash` | DDL 已落（2026-11-30，`ORCH-V2-P1A`）；两个实现 `queue.EvidenceStore`（内存 + `pgstore.Evidence`）；两个写面：`kind=replay` 走 `POST /api/runs/replays`、`kind=correlation` 走 `POST /api/runs/jobs/{id}/correlation-evidence`（2026-11-30，`ORCH-V2-P1C`）；读面 = `GET /api/runs/{id}/evidence`；设计取向见 [`adr/0002`](adr/0002-replay-and-correlation-evidence.md) |
 | `quant.strategy_state`（不属本仓） | 运行状态检查点（断点续跑） | 归 strategy-runtime 模块 · core 写（2026-10-21 裁决，指 `tellurion:docs/design/system-spec-review-2026-10-21.md` H5） |
 
 > 🔒 **冻结标注**：`run_artifacts` 的三 hash 与 artifact 指针属 **ResultSpec 冻结 schema 面**（`tellurion:docs/SPEC.md` K9「ResultSpec 冻结」；内容寻址三兄弟见 `tellurion-contracts:docs/api-schema.md` §3）——增列 / 改口径 / 改 hash 算法都算改冻结面，**须走评审**（`tellurion:docs/TASKS.md`「维护本文件」的冻结 schema 变更评审硬规则），不得顺手改。
@@ -38,7 +38,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | `run.backtest_jobs` | 本仓 `pgstore.JobQueue`（+ `parents` 写 `parent_job_id`） | core / analytics / ui（HTTP） | 永久（审计）；取消**不删行** |
 | `run.parent_jobs` | 本仓 `pgstore.Parents` | core / ui | 永久（审计）；随子 run 永久 |
 | `run.run_artifacts` | 本仓，**唯一 HTTP 入口** `POST /api/runs/jobs/{id}/artifacts` | `/provenance`、analytics、core | 永久；冻结面，不做自动清理 |
-| `run.run_evidence` | 本仓，写面 HTTP 入口（当前 `POST /api/runs/replays` 写 `kind=replay`） | `GET /api/runs/{id}/evidence`、门禁 / 复核方（HTTP） | 永久（审计）；**只追加**，同一 run 可有多条；`response_text` 与 `response_hash` 同生共死（CHECK） |
+| `run.run_evidence` | 本仓，两个写面 HTTP 入口：`POST /api/runs/replays`（`kind=replay`）与 `POST /api/runs/jobs/{id}/correlation-evidence`（`kind=correlation`） | `GET /api/runs/{id}/evidence`、门禁 / 复核方（HTTP） | 永久（审计）；**只追加**，同一 run 可有多条；`response_text` 与 `response_hash` 同生共死（CHECK） |
 | `run.worker_registry` | 本仓 `pgstore.WorkerRegistry` + `WorkerReaper` | 本仓运维面 `GET /api/runs/workers` | `offline` 保留供排查；无自动删除 |
 | `run.walk_forward_reports` | **停写**（旧表） | 迁移期对拍脚本 | O1 对拍后删除 |
 | `run.batch_runs` | **停写**（旧表） | 迁移期对拍脚本 | O1 对拍后删除 |

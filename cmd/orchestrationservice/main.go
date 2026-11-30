@@ -2,15 +2,15 @@
 //
 // 今天它做的四件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
-// 重放 1 + artifacts 1 + workers 8 = 17 条 `/api/*`，加 `/healthz` / `/readyz`）
-// → 周期回收（租约过期 + 心跳超时）。
+// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 = 18 条 `/api/*`，加
+// `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
 //   - 不执行 run：领取后的内核装配属 core / NT 两侧，本仓没有引擎（§5 边界）；
 //   - 不做 worker 进程本身：worker 在 core（`tellurion:cmd/worker`），本仓只提供
 //     派活 / 打活 HTTP 面；心跳超时回收走可选接口 queue.WorkerReaper（§9.7 R10）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 17 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 18 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -33,6 +33,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 	kithttp "github.com/ruoxizhnya/tellurion-kit/auth/httpadapter"
 
+	"tellurion-orchestration/internal/correlation"
 	"tellurion-orchestration/internal/httpapi"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
@@ -87,6 +88,10 @@ func run() error {
 			"显式开放声明（只接受 loopback-published）；有声明时任何绑定都放开写面")
 		allowInsecure = flag.Bool("allow-insecure", envBool("AUTH_ALLOW_INSECURE", true),
 			"允许无 secret 的降级/开放态（false = JWT_SECRET 必填，缺则拒绝启动）")
+		analyticsURL = flag.String("analytics-url", os.Getenv("ANALYTICS_URL"),
+			"analytics 基地址（空 = 不装配相关性证据端点，P1c 端点不注册）")
+		analyticsToken = flag.String("analytics-token", os.Getenv("ANALYTICS_SERVICE_TOKEN"),
+			"调用 analytics 的服务凭证（空 = 不带 Authorization，部署未开鉴权时如此）")
 	)
 	flag.Parse()
 
@@ -139,6 +144,13 @@ func run() error {
 		Store:     store,
 	}
 
+	// 相关性证据端点需要一个真上游：URL 空 ⇒ 不装配（不注册假端点，
+	// 否则「未接通」会被调用方读成「分析说没关系」）。
+	runner, err := analyticsRunner(*analyticsURL, *analyticsToken)
+	if err != nil {
+		return err
+	}
+
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
 	// 第一轮才发现注册表根本没实现它（§9.8 取舍 6 的同一类代价）。
 	var reaper queue.WorkerReaper
@@ -182,7 +194,7 @@ func run() error {
 		authorizer = httpapi.NewAuthorizer(tokens)
 	}
 
-	api := httpapi.New(deps.Jobs, apiOptions(deps, authorizer, *ratePerSec, *rateBurst, *workerLease)...).Handler()
+	api := httpapi.New(deps.Jobs, apiOptions(deps, authorizer, *ratePerSec, *rateBurst, *workerLease, runner)...).Handler()
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -198,8 +210,8 @@ func run() error {
 		}
 	}()
 
-	log.Printf("orchestrationservice: listening on %s (max_pending=%d, reap=%s, heartbeat_timeout=%s, auth=%t, auth_scope=%s, rate_limit=%g/s burst=%d)",
-		*addr, *depth, *reapEvery, *heartbeatTO, mode == authModeEnforced, httpapi.AuthStatus, *ratePerSec, *rateBurst)
+	log.Printf("orchestrationservice: listening on %s (max_pending=%d, reap=%s, heartbeat_timeout=%s, auth=%t, auth_scope=%s, rate_limit=%g/s burst=%d, analytics=%t)",
+		*addr, *depth, *reapEvery, *heartbeatTO, mode == authModeEnforced, httpapi.AuthStatus, *ratePerSec, *rateBurst, runner != nil)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("listen: %w", err)
 	}
@@ -220,13 +232,28 @@ func resolveDSN(fromFlag string) (string, error) {
 		"(本仓不在启动时退回内存队列——那会把「重启即丢」伪装成 durable 部署)")
 }
 
+// analyticsRunner 按配置构造相关性上游调用面（P1c）。
+//
+// URL 空 ⇒ nil：调用方据此**不注册**端点。不注册比注册一个「永远 503」的假端点
+// 好——后者会让调用方把「未接通」读成「分析说没关系」。
+func analyticsRunner(baseURL, token string) (httpapi.CorrelationRunner, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return nil, nil
+	}
+	client, err := correlation.New(baseURL, correlation.Options{Token: token})
+	if err != nil {
+		return nil, fmt.Errorf("analytics: %w", err)
+	}
+	return client, nil
+}
+
 // apiOptions 组装 HTTP 面的装配项。
 //
-// 抽成纯函数是为了让「证据门接没接」成为可测事实：装配漏一项不会在启动时报错，
-// 只会在调用方那里表现成一条不存在的路由（404）。
+// 抽成纯函数是为了让「证据门接没接、相关性面接没接」成为可测事实：装配漏一项
+// 不会在启动时报错，只会在调用方那里表现成一条不存在的路由（404）。
 func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, rateBurst int,
-	workerLease time.Duration) []httpapi.Option {
-	return []httpapi.Option{
+	workerLease time.Duration, runner httpapi.CorrelationRunner) []httpapi.Option {
+	opts := []httpapi.Option{
 		httpapi.WithParents(deps.Parents),
 		httpapi.WithArtifacts(deps.Artifacts),
 		httpapi.WithEvidence(deps.Evidence),
@@ -234,6 +261,10 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 		httpapi.WithRateLimit(ratePerSec, rateBurst),
 		httpapi.WithWorkers(deps.Workers, httpapi.WorkerOptions{Lease: workerLease}),
 	}
+	if runner != nil {
+		opts = append(opts, httpapi.WithCorrelation(runner))
+	}
+	return opts
 }
 
 // readiness 是 /readyz 的最小依赖面：PG 池可连 + run.* 七表已迁移。

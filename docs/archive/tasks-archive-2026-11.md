@@ -18,6 +18,7 @@
 | X-DEP-BUMP-CONSUMERS | 消费方依赖抬升（kit v0.5.0 / contracts v0.10.0 / go 1.26.11）+ govulncheck 门 | 2026-11-12 | `d093481`（pin）、`4a7112c`（回补门） | [施工记录](#X-DEP-BUMP-CONSUMERS) |
 | ORCH-CI-GATES | CI 起 PG 16 + 覆盖率门（库侧 15 条 SKIP→PASS；实测 56.4% → 门 51%） | 2026-11-13 | 见本条 | [原文与施工记录](#ORCH-CI-GATES) |
 | ORCH-V2-P1A-REPLAY-JOB | 门禁驱动的「重放」任务与证据坐标 | 2026-11-30 | 见本条 | [原文与施工记录](#ORCH-V2-P1A-REPLAY-JOB) |
+| ORCH-V2-P1C-CORRELATION-EVIDENCE | P1c 相关性证据的调度与存证（原样存、不解释 `pass`） | 2026-11-30 | 见本条 | [原文与施工记录](#ORCH-V2-P1C-CORRELATION-EVIDENCE) |
 
 ---
 
@@ -429,4 +430,18 @@
 - **⑥ 边界**：任务类型、状态机与证据坐标在本仓；hash 语义归 `tellurion`；数据集版本语义归 `tellurion-data`；不碰 analytics 的统计口径。
 
 **施工记录（2026-11-30）**：新增 `internal/plan/replay.go`（`BuildReplayPlan`：子 run 请求 = 既有 `run_spec` 的 canonical 字节，证据坐标含 `run_spec_hash` / `dataset_snapshot_hash` / `risk_rules_hash` / `data_version` / `dataset` / `params` / `seed`，并携带 `FrozenInput` 判据）、`internal/replay`（入队 + 写证据，子 run `max_attempts=1`）、`internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`（`run.run_evidence`：只追加、`payload_canonical` + `payload_hash`、`response_text` 原字节 + `response_hash`）、`POST /api/runs/replays` 与 `GET /api/runs/{id}/evidence`。DDL 追加 `run.run_evidence`（第 7 张表）+ 索引；`testdb.Reset` / `pgstore.Ready` / 两处表数守卫同步为七表；结构级变更按 `docs/db-schema.md` §4 补 [`adr/0002`](../adr/0002-replay-and-correlation-evidence.md)。**`data_version` 按新口径（`fc4f6dd`）只原样存**：不解析、不比较、不参与判定（判据 = `run_spec_hash` + `dataset_snapshot_hash` + `seed`，`TestReplayEvidence_DataVersionIsOpaque` 钉住）。**真跑取证**（隔离库 `tellurion_orchestration_test`，未碰部署库）：`go build ./... && go vet ./... && go test ./... -count=1` 全绿；验收命令 PASS。**破坏验证（真做真还原）**：把 `BuildReplayPlan` 的 `run_spec_hash` 改成常量 ⇒ `TestBuildReplayPlan_KeepsChildSpecUnchanged` / `TestReplayEvidence_FrozenInputIdentity` / `TestReplayJob_EvidenceCoordinates` 红（报错互相印证：`run_spec_hash` 与期望不符、改 `run_spec` 后 hash 不变）；从备份逐字节还原（SHA256 前后相同）后复绿。**覆盖率**（带 DSN）：`internal/plan` 90.6%、`internal/replay` 100%、`internal/queue` 93.7%、`internal/pgstore` 85.3%、`internal/httpapi` 84.7%；新增代码语句覆盖 **98.6%**（417/423，余下 6 条为不可达的防御分支）。
+
+<a id="ORCH-V2-P1C-CORRELATION-EVIDENCE"></a>
+### ORCH-V2-P1C-CORRELATION-EVIDENCE · P1c 相关性证据的调度与存证 [P1] ✅ 2026-11-30
+
+> 档 5（v2 门禁）· 来源：v2 目标 §4 + §6 P1c · 裁决：ODR-075 D3 · 依赖：`tellurion-analytics:ANALYTICS-V2-P1C-ROLLING-CORRELATION` 提供端点（本仓按契约先接、联调需其先绿）
+
+- **① 目标**：让 P1c 的滚动相关性结论可被调度、可被追溯：本仓只发起调用并把请求/响应原样写进证据坐标，**不解释 `pass`**。
+- **② 上下文**：analytics 已有 `POST /api/analysis/correlation`（`tellurion-analytics:internal/httpapi/api.go:69`），将扩展 `rolling[]/pass/method_version`；本仓证据坐标写面已存在（`internal/httpapi/artifacts.go:3-27`、`run.run_artifacts`）。
+- **③ 要求**：① 新增一种证据类型 `correlation`：字段含 `baseline_run_ids` / `candidate_run_id` / `window` / `threshold` / `method_version` / 响应体 hash 与全文；② 调用失败或 analytics 返回 4xx ⇒ 任务失败并保留错误码，**不得**写入「默认通过」；③ 提供只读查询：按 `run_id` 取回该证据原文。
+- **④ 约束与非目标**：不计算相关系数、不改阈值、不判断策略去留（决定权在门禁记录）；不把 `pass` 翻译成业务文案；不新增 analytics 端点的镜像路由。
+- **⑤ 验收**（可机械执行）：① `go test ./internal/httpapi -run 'TestCorrelationEvidence_StoredVerbatim|TestCorrelationEvidence_UpstreamErrorFails' -count=1` PASS（响应逐字节可回读；上游 4xx ⇒ 任务 failed 且无证据写入）；② 破坏验证：把 `method_version` 从证据里剔除 ⇒ 存证用例红；③ 证据里 `pass` 仅作为原始字段存在，代码中无「pass → 采纳/淘汰」的分支（`grep` 断言或静态检查）。
+- **⑥ 边界**：调度与存证在本仓；阈值口径与 `method_version` 归 analytics；退市标的腿归 core。
+
+**施工记录（2026-11-30）**：新增 `internal/correlation/client.go`（`POST /api/analysis/correlation` 的薄客户端：1 MiB 响应上限、10s 超时、Bearer token，`MethodVersion` 只取上游口径标识）、`internal/httpapi/correlation.go`（`POST /api/runs/jobs/{id}/correlation-evidence` → 先本地校验参数（不消耗上游调用）→ 调 analytics → 2xx 才写 `kind=correlation` 证据并回 201；传输层失败 / 非 2xx / 2xx 缺 `method_version` ⇒ 502 + `correlation_upstream_failed|correlation_invalid`，**不写任何证据**、不落默认通过）、`internal/queue/evidence.go` 的 `validateCorrelationPayload`（`baseline_run_ids` 非空、`window` 正整数、`threshold` 数值、`method_version` 非空文本、`candidate_run_id` 必须等于主体 `run_id`）。证据坐标 = 请求参数 canonical（`payload_hash`）+ 上游响应**原字节**（`response_text` / `response_hash`），读面复用 `GET /api/runs/{id}/evidence`。**真跑取证**（隔离库 `tellurion_orchestration_test`，未碰部署库）：`go build ./... && go vet ./... && go test ./... -count=1` 全绿；验收命令 PASS（含 `analytics 4xx` / `transport failure` / `2xx without method_version` 三条失败腿，均无证据写入）。**破坏验证（真做真还原）**：把 `correlationPayload` 的 `method_version` 字段剔除 ⇒ `TestCorrelationEvidence_StoredVerbatim` 红（`status = 400, want 201`，报错点名 `queue: invalid input: method_version is required`，即校验确实拦住缺口径的坐标而不是静默存）；从备份逐字节还原（SHA256 `63BD7813672E2C3164AA1F07C1E8E62EE5FDBF93F455534CAA6EE825B3A82B5F` 前后相同）后复绿。**不解释 `pass` 的静态断言**：`TestCorrelationEvidence_DoesNotInterpretUpstreamVerdict` 扫本包三个源文件（`correlation.go` / `evidence.go` / `replays.go`）断言无 `pass` 字面量分支，`pass` 只在响应原文里原样存。**覆盖率**（带 DSN）：`internal/correlation` 95.7%、`internal/httpapi` 84.7%、`internal/queue` 93.7%、`internal/pgstore` 85.3%、`internal/plan` 90.8%、`internal/replay` 100%；仓储总 61.4%（CI 门 51%）；新增代码语句覆盖 **98.6%**（417/423，与 P1A 同批文件合计）。**如实登记**：`cmd/orchestrationservice` 44.2%（基线 41.3%，装配/进程接线未覆盖，低于「改动所在包 ≥80%」的口径，按实测报不修饰）；analytics 联调待其 `ANALYTICS-V2-P1C-ROLLING-CORRELATION` 绿。**「任务失败」口径**：本仓不新建任务状态——上游失败直接把调用判失败并返回 502（`upstream_status` / `upstream_code` 原样带回），**不排任何「默认通过」的后台任务**；证据只有拿到 2xx 原文才写，符合「只调度、不解释」。
 

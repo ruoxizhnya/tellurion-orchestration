@@ -176,6 +176,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodGet, "/api/runs/x/evidence", "GET /api/runs/{rest...}"},
 		{http.MethodPost, "/api/runs/replays", "POST /api/runs/replays"},
 		{http.MethodPost, "/api/runs/jobs/x/artifacts", "POST /api/runs/jobs/{id}/artifacts"},
+		{http.MethodPost, "/api/runs/jobs/x/correlation-evidence", "POST /api/runs/jobs/{id}/correlation-evidence"},
 		{http.MethodGet, "/api/runs/workers", "GET /api/runs/workers"},
 		{http.MethodPost, "/api/runs/workers", "POST /api/runs/workers"},
 		{http.MethodPost, "/api/runs/workers/x/heartbeat", "POST /api/runs/workers/{id}/heartbeat"},
@@ -194,6 +195,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithParents(queue.NewMemoryParents(queue.MemoryOptions{Now: clock})),
 		WithArtifacts(queue.NewMemoryArtifacts(m, queue.MemoryOptions{Now: clock})),
 		WithEvidence(queue.NewMemoryEvidence(m, queue.MemoryOptions{Now: clock})),
+		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),
 	)

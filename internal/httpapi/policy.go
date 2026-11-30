@@ -33,6 +33,8 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/runs/jobs/{id}/lease":        {Roles: []string{"service"}},
 	"POST /api/runs/jobs/{id}/result":       {Roles: []string{"service"}},
 	"POST /api/runs/jobs/{id}/cancel-ack":   {Roles: []string{"service"}},
+	// P1c：相关性证据的生产端点（证据读面走 GET /api/runs/{rest...}）。
+	"POST /api/runs/jobs/{id}/correlation-evidence": {Roles: []string{"service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

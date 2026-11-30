@@ -26,7 +26,7 @@ import (
 const MaxBodyBytes = 1 << 20
 
 // Server 是 jobs 4 端点 + 父作业 2 端点 + provenance / 证据读面 +
-// 重放提交端点的 HTTP 面。
+// 重放提交 + 相关性证据端点的 HTTP 面。
 //
 // artifacts / evidence 为 nil 时对应路由不注册：没有留痕表就没有三 hash 可答，
 // 注册了只会给一个假的 404「run 从未产出」，把「未装配」伪装成「没产出」。
@@ -36,6 +36,7 @@ type Server struct {
 	artifacts   queue.ArtifactStore
 	evidence    queue.EvidenceStore
 	replays     *replay.Service
+	correlation CorrelationRunner
 	authorizer  Authorizer
 	limiter     *rateLimiter
 	workers     queue.WorkerRegistry
@@ -70,7 +71,7 @@ func WithArtifacts(store queue.ArtifactStore) Option {
 	}
 }
 
-// WithEvidence 装配 v2 的门禁证据面（P1a）：
+// WithEvidence 装配 v2 的门禁证据面（P1a / P1c）：
 //   - `GET /api/runs/{id}/evidence`（读）；
 //   - `POST /api/runs/replays`（重放提交，入队 + 写 kind=replay 证据）。
 //
@@ -80,6 +81,18 @@ func WithEvidence(store queue.EvidenceStore) Option {
 		if store != nil {
 			s.evidence = store
 			s.replays = replay.New(s.q, store)
+		}
+	}
+}
+
+// WithCorrelation 装配 `POST /api/runs/jobs/{id}/correlation-evidence`（P1c）。
+//
+// 依赖证据门：相关性调用成功就是一条证据，没有证据表就没有成功可言。
+// 两个装配项顺序无关——校验在 New 的收尾统一做（见下）。
+func WithCorrelation(runner CorrelationRunner) Option {
+	return func(s *Server) {
+		if runner != nil {
+			s.correlation = runner
 		}
 	}
 }
@@ -127,6 +140,9 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	}
 	// 相关性端点没有证据门就没有「成功」可言：装配期 fail-closed，而不是运行到
 	// 第一次调用才发现结果无处可写。
+	if s.correlation != nil && s.evidence == nil {
+		panic("httpapi: WithCorrelation requires WithEvidence")
+	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
 	s.mux.HandleFunc("GET /api/runs/jobs/{id}", s.guarded(s.get))
@@ -137,6 +153,9 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	}
 	if s.replays != nil {
 		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))
+	}
+	if s.evidence != nil {
+		s.mux.Handle("POST /api/runs/jobs/{id}/correlation-evidence", s.requireAuth(http.HandlerFunc(s.serveCorrelationEvidence)))
 	}
 	if s.artifacts != nil || s.evidence != nil {
 		// catch-all 而不是 `GET /api/runs/{id}/provenance`：后者与
