@@ -64,8 +64,8 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRI
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
-github.com/ruoxizhnya/tellurion-contracts v0.10.0 h1:y5mOkKV5eVE7kaEq1A/Uu1+ADeokGdZWjKNOsANloIQ=
-github.com/ruoxizhnya/tellurion-contracts v0.10.0/go.mod h1:F8trdn54YaEx1/gRsDpZ/aLX7XZycyB5o5N2OgOHaSA=
+github.com/ruoxizhnya/tellurion-contracts v0.11.0 h1:74yIS2lbt4R3P1CSggFlNCMSApNVGBpgp1+ko5neFkc=
+github.com/ruoxizhnya/tellurion-contracts v0.11.0/go.mod h1:F8trdn54YaEx1/gRsDpZ/aLX7XZycyB5o5N2OgOHaSA=
 github.com/ruoxizhnya/tellurion-kit v0.5.0 h1:VBmlHyyJUP1Tk+VrOwEv80hHBs08k1+ht5MaBxMHbNA=
 github.com/ruoxizhnya/tellurion-kit v0.5.0/go.mod h1:wPrCbNjrh3/qsTAg8lc0yLRb1aZMQtA80ErbjhJHxGk=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
