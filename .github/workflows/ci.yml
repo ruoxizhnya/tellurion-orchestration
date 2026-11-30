@@ -80,7 +80,13 @@ jobs:
       - name: Test（-race，数据竞争即红）
         run: go test -race ./... -count=1
 
+      # X-CI-BASELINE-PIN（2026-11-30）：版本由 `@latest` 钉成 `@v0.8.2`。
+      # `@latest` 让「同一份代码昨天绿、今天红」只取决于上游发版 —— 一条没人改过的
+      # 流水线会自己变色。v0.8.2 = 施工时 `go list -m honnef.co/go/tools@latest`
+      # 实际解析到的版本（staticcheck 2026.2.2），与 data/risk/strategy 三仓同版本；
+      # 本仓 `staticcheck ./...` 实测 EXIT=0、0 finding（无存量噪音，未放宽任何规则）。
+      # 升级是显式动作：改这里 + 重跑一次。
       - name: Staticcheck
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           "$(go env GOPATH)/bin/staticcheck" ./...
