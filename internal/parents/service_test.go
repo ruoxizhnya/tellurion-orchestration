@@ -90,7 +90,7 @@ func TestSubmitWalkForwardCountsWindowsNotLegs(t *testing.T) {
 	store := queue.NewMemoryParents()
 	svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{}})
 
-	parent, created, lock, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+	parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1",
 		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}, wfDays())
 	if err != nil || !created {
 		t.Fatalf("SubmitWalkForward: created=%v err=%v", created, err)
@@ -99,13 +99,30 @@ func TestSubmitWalkForwardCountsWindowsNotLegs(t *testing.T) {
 	if parent.Kind != queue.ParentWalkForward || parent.Total != 3 {
 		t.Fatalf("parent = %+v, want walkforward/3 units", parent)
 	}
-	// 锁随提交一起回来：折数必须等于窗口数（对账已在 service 里做过一次，
-	// 这里钉住「回给调用方的锁与父作业是同一份计划」）。
+	// 锁与判据在**父记录里**（不只活在提交回执里）：异步路径跑完之后，读的人
+	// 还得能回答「这份报告锁没锁、锁的是哪组折」。
+	if parent.OOSStatus != queue.ParentOOSLocked || !parent.OOSValid {
+		t.Fatalf("oos = %q/%v, want locked/true", parent.OOSStatus, parent.OOSValid)
+	}
+	var lock run.OOSLock
+	if err := json.Unmarshal(parent.TestWindowLock, &lock); err != nil {
+		t.Fatalf("父记录里的锁解不开: %v", err)
+	}
 	if len(lock.Folds) != parent.Total {
 		t.Fatalf("lock folds = %d, want %d（每窗一折）", len(lock.Folds), parent.Total)
 	}
 	if lock.Digest == "" {
 		t.Fatal("lock digest 不能为空（空 digest 的回执不是凭证）")
+	}
+
+	// 幂等重放：同一份计划再交一次，读回的父记录仍带同一把锁。
+	again, replayed, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}, wfDays())
+	if err != nil || replayed {
+		t.Fatalf("重放: created=%v err=%v", replayed, err)
+	}
+	if string(again.TestWindowLock) != string(parent.TestWindowLock) {
+		t.Fatalf("重放读回的锁变了:\n got %s\nwant %s", again.TestWindowLock, parent.TestWindowLock)
 	}
 }
 
@@ -119,7 +136,7 @@ func TestSubmitWalkForwardFailClosed(t *testing.T) {
 	t.Run("unavailable", func(t *testing.T) {
 		store := queue.NewMemoryParents()
 		svc := New(store, queue.NewMemory())
-		parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+		parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1",
 			json.RawMessage(batchBase), cfg, wfDays())
 		if !errors.Is(err, ErrWindowLockUnavailable) {
 			t.Fatalf("err = %v, want ErrWindowLockUnavailable", err)
@@ -132,7 +149,7 @@ func TestSubmitWalkForwardFailClosed(t *testing.T) {
 	t.Run("mismatch", func(t *testing.T) {
 		store := queue.NewMemoryParents()
 		svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{shiftFold: true}})
-		parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+		parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1",
 			json.RawMessage(batchBase), cfg, wfDays())
 		if !errors.Is(err, ErrWindowLockMismatch) {
 			t.Fatalf("err = %v, want ErrWindowLockMismatch", err)
@@ -238,7 +255,7 @@ func TestApplyWalkForwardSummaryMatchesPlanAggregation(t *testing.T) {
 	ctx := context.Background()
 	store := queue.NewMemoryParents()
 	svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{}})
-	parent, _, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+	parent, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
 		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}, wfDays())
 	if err != nil {
 		t.Fatal(err)
@@ -359,7 +376,7 @@ func TestSubmitWalkForwardEnqueuesTrainAndTestLegs(t *testing.T) {
 	svc := New(store, jobs, Options{WindowLock: stubSigner{}})
 
 	cfg := plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}
-	parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1", json.RawMessage(batchBase), cfg, wfDays())
+	parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1", json.RawMessage(batchBase), cfg, wfDays())
 	if err != nil || !created {
 		t.Fatalf("SubmitWalkForward: created=%v err=%v", created, err)
 	}

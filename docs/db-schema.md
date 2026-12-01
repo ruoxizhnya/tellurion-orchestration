@@ -19,7 +19,7 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 | 表 | 内容 | 现状 |
 |---|---|---|
 | `run.backtest_jobs` | 任务队列（生命周期六态 + K9 `result_status` 两轴，见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §9.5）；`parent_job_id` 指向父计划（可空，子 run 关系） | DDL 已落并**已接 PG**（`internal/pgstore` 的 `JobQueue` 实现 + 启动迁移） |
-| `run.parent_jobs` | **父计划（batch / walkforward 共用一张表）**：`kind` + `plan_canonical` / `plan_hash`（唯一，计划身份）+ 三值汇总 + 父状态（裁-13） | DDL 已落并已接 PG（`internal/pgstore.Parents`）；提交 / 汇总写入已落 `internal/parents`；`POST/GET /api/runs/parents` 已落（施工 ⑧）；**子 run 入队已落（施工 ⑩，`parent_job_id` 由 `internal/parents` 写入）** |
+| `run.parent_jobs` | **父计划（batch / walkforward 共用一张表）**：`kind` + `plan_canonical` / `plan_hash`（唯一，计划身份）+ 三值汇总 + 父状态（裁-13）+ **测试窗锁三列**（`test_window_lock` JSONB / `oos_status` TEXT CHECK(`locked`/`unlocked`) / `oos_valid` BOOLEAN，V-27.P3，2026-12-01 加列；与父行同一条 INSERT 写入，存量行与 batch 是 NULL/`unlocked`/false） | DDL 已落并已接 PG（`internal/pgstore.Parents`）；提交 / 汇总写入已落 `internal/parents`；`POST/GET /api/runs/parents` 已落（施工 ⑧）；**子 run 入队已落（施工 ⑩，`parent_job_id` 由 `internal/parents` 写入）**；**窗锁落库与读面已落（V-27.P3：提交回执与 GET 同源，真库往返 `internal/pgstore/parents_lock_test.go`）** |
 | `run.walk_forward_reports` | **迁移期旧表**：前向验证报告（被 `parent_jobs` 取代，停写） | DDL 保留只前滚；不再写入，O1 对拍后删除 |
 | `run.batch_runs` | **迁移期旧表**：批量扫描批次（被 `parent_jobs` 取代，停写） | DDL 保留只前滚；不再写入，O1 对拍后删除 |
 | `run.run_artifacts` | 每次 run 的三 hash（`strategy_ref` / `dataset_snapshot_hash` / `risk_rules_hash`）+ artifact 指针 | DDL 已落（FK 生效已实测）；**写入 / 读已落两个实现**（`queue.ArtifactStore`：内存 + `pgstore.Artifacts`，施工 ⑨）与 `GET /api/runs/{id}/provenance`；**唯一写入口 = `POST /api/runs/jobs/{id}/artifacts`（2026-11-07，G2 ③，裁决 ⑱：core worker 调本端点、不直写库）**；worker 进程本身不在本仓；🔒 冻结面，变更须走评审 |

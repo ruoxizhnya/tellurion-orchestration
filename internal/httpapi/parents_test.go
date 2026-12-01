@@ -248,6 +248,25 @@ func TestSubmitParent_WalkForwardCountsWindowsAndNamesBadDays(t *testing.T) {
 		t.Fatalf("fold 1 = %+v, want train_start=%s test_start=%s（gap 1 天）", first, days[0], days[4])
 	}
 
+	// 读面同源（V-27.P3）：`GET /api/runs/parents/{id}` 读的是**父记录里落库的那份**，
+	// 所以它给出的锁与判据必须与提交回执逐字节一致 —— 异步路径跑完之后，读的人
+	// 只有这条路能回答「这份报告锁没锁、锁的是哪组折」。
+	code, got := do(t, s, "GET", "/api/runs/parents/"+out.ParentJobID, "")
+	if code != http.StatusOK {
+		t.Fatalf("GET parent = %d %s", code, got)
+	}
+	var view parentView
+	if err := json.Unmarshal([]byte(got), &view); err != nil {
+		t.Fatalf("decode parent view: %v (%s)", err, got)
+	}
+	if view.OOSStatus != "locked" || !view.OOSValid || view.TestWindowLock == nil {
+		t.Fatalf("GET 的 oos = %q/%v lock=%v", view.OOSStatus, view.OOSValid, view.TestWindowLock)
+	}
+	if view.TestWindowLock.Digest != out.TestWindowLock.Digest {
+		t.Fatalf("GET 的锁 digest = %q, 提交回执 = %q（两处必须同源）",
+			view.TestWindowLock.Digest, out.TestWindowLock.Digest)
+	}
+
 	bad := fmt.Sprintf(`{"idempotency_key":"wf-2","kind":"walkforward","walkforward":{
 		"base_run_spec":%s,
 		"windows":{"train_days":3,"test_days":2,"step_days":2},

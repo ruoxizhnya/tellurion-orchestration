@@ -88,9 +88,12 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
   - 网格（`POST /api/runs/grid`）与影子（`POST /api/runs/shadow`）**不接受窗口参数**（它们只吃单条 run spec），故无此三态。
 - 网格空 / 取值非标量 / 展开超过 100 / 窗口参数非法 / 区间不足 → `invalid_params`，报文点名字段（`grid`、`walk_forward.train_days`…）。
 - 响应：新建 **202**，幂等重放 **200**，体为
-  `{parent_job_id, kind, status, plan_hash, total, counts:{completed,invalid,failed,pending,settled}, idempotent_replay?}`；
-  walkforward 另带 `{test_window_lock:{walk_forward_params, purge_embargo, folds[], digest}, oos_status:"locked", oos_valid:true}` ——
-  锁与判据**一起下发**：判据由 core 写入（本仓不自评 `oos_valid`），锁用来复核判据盖在哪组折上。batch 无此三项（键整段省略）。
+  `{parent_job_id, kind, status, plan_hash, total, counts:{completed,invalid,failed,pending,settled}, idempotent_replay?, oos_status, oos_valid, test_window_lock?}`；
+  walk-forward 的 `test_window_lock` = `{walk_forward_params, purge_embargo, folds[], digest}`，`oos_status:"locked"`、`oos_valid:true`；
+  batch 是 `unlocked` / `false` 且无该键。锁与判据**都读已落库的父记录**——提交回执与 `GET /api/runs/parents/{id}` 同源，
+  判据由 core 写入（本仓不自评 `oos_valid`），锁用来复核判据盖在哪组折上。
+- `GET /api/runs/parents/{id}` 响应同样带 `oos_status` / `oos_valid` / `test_window_lock`（此前只有提交回执里有）：
+  异步父作业跑完之后，读的人只有这条路能回答「这份 walk-forward 报告锁没锁、锁的是哪一组折」。
 
 **`GET /api/runs/parents/{id}` 响应形状**：
 

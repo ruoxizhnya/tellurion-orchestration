@@ -106,7 +106,7 @@ func (s *Service) SubmitBatch(ctx context.Context, idempotencyKey string, req pl
 	if err != nil {
 		return nil, false, err
 	}
-	parent, created, _, err := s.submit(ctx, idempotencyKey, pp)
+	parent, created, _, err := s.submit(ctx, idempotencyKey, pp, nil)
 	return parent, created, err
 }
 
@@ -116,30 +116,31 @@ func (s *Service) SubmitBatch(ctx context.Context, idempotencyKey string, req pl
 // days 是交易日历，由调用方提供（core QT-67 的只读端点可作来源）；本仓不自己
 // 造日历，也不直连 `market.*`。
 //
-// 返回的锁是 core 对「本次生效参数 + 隔离带 + 这份日历」的签发结果，调用方应原样
-// 交给读的人，**不要自己填 `oos_valid`**：那是由签发方写入的判据。
+// 锁与判据落在**父记录里**（`test_window_lock` / `oos_status` / `oos_valid`），
+// 与父行同一条 INSERT —— 不只在提交回执里活一次：异步路径跑完之后，读的人要能
+// 事后问「这份报告锁没锁、锁的是哪组折」，而一次 HTTP 响应不是可复核的证据。
 //
 // 顺序是刻意的：**先签发、再落库入队**。反过来的话，签发失败会留下一个「父行与
 // 子 run 都在、却没有任何锁覆盖它们」的父作业，读的人只能看到 running，跑完才发现
 // 证据不可采信。签发是纯函数，重放同一份父作业会得到同一把锁（digest 逐字节一致），
 // 所以幂等重放也会重新签发一次，结果不变。
-func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, base json.RawMessage, cfg plan.WindowConfig, days []time.Time) (*queue.ParentRecord, bool, run.OOSLock, error) {
+func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, base json.RawMessage, cfg plan.WindowConfig, days []time.Time) (*queue.ParentRecord, bool, error) {
 	pp, err := plan.BuildWalkForwardPlan(base, cfg, days)
 	if err != nil {
-		return nil, false, run.OOSLock{}, err
+		return nil, false, err
 	}
 	// 与 pp 用同一份输入再切一次，专门用来与签发方对账（不重新解析请求、
 	// 不另算一遍默认值）：两次不一致就是 plan 包自己漂了，那也该在这里炸出来。
 	windows, err := plan.SplitWindows(days, cfg)
 	if err != nil {
-		return nil, false, run.OOSLock{}, err
+		return nil, false, err
 	}
 	lock, err := s.lockWindows(ctx, cfg, windows, days)
 	if err != nil {
-		return nil, false, run.OOSLock{}, err
+		return nil, false, err
 	}
-	parent, created, _, err := s.submit(ctx, idempotencyKey, pp)
-	return parent, created, lock, err
+	parent, created, _, err := s.submit(ctx, idempotencyKey, pp, &lock)
+	return parent, created, err
 }
 
 // lockWindows 调签发方拿锁，并**逐折对照本地切出来的窗口**。
@@ -206,7 +207,7 @@ func formatDays(days []time.Time) []string {
 	return out
 }
 
-func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.ParentPlan) (*queue.ParentRecord, bool, map[int]*queue.RunRecord, error) {
+func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.ParentPlan, lock *run.OOSLock) (*queue.ParentRecord, bool, map[int]*queue.RunRecord, error) {
 	canonical, err := pp.Canonical()
 	if err != nil {
 		return nil, false, nil, err
@@ -227,6 +228,18 @@ func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.Par
 		PlanHash:       hash,
 		Status:         status,
 		Total:          counts.Total,
+	}
+	if lock != nil {
+		// 锁与判据**与父行同一条 INSERT** 落库（不是提交后补写）：补写会在两步之间
+		// 留下「父作业已存在、却没有任何锁覆盖它」的窗口，而那正是读的人会撞上的
+		// 那一刻。判据由签发方写入，这里只搬运。
+		raw, err := json.Marshal(*lock)
+		if err != nil {
+			return nil, false, nil, fmt.Errorf("parents: encode test window lock: %w", err)
+		}
+		rec.TestWindowLock = raw
+		rec.OOSStatus = queue.ParentOOSLocked
+		rec.OOSValid = true
 	}
 	parent, created, err := s.store.EnqueueParent(ctx, rec)
 	if err != nil {
@@ -310,7 +323,7 @@ func (s *Service) SubmitGrid(ctx context.Context, idempotencyKey string, req pla
 		}
 	}
 
-	parent, created, children, err := s.submit(ctx, idempotencyKey, grid.Plan)
+	parent, created, children, err := s.submit(ctx, idempotencyKey, grid.Plan, nil)
 	if err != nil {
 		return nil, grid.Report, false, err
 	}

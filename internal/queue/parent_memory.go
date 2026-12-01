@@ -88,6 +88,26 @@ func PrepareParent(rec *ParentRecord) (canonical, hash string, err error) {
 	if settled := rec.Completed + rec.Invalid + rec.Failed; settled > rec.Total {
 		return "", "", fmt.Errorf("%w: settled counts (%d) exceed total (%d)", ErrInvalidInput, settled, rec.Total)
 	}
+	// 窗锁与判据必须自洽（V-27.P3）：`locked` 却没有锁、或有锁却说 `unlocked`，
+	// 都会让读的人拿到一组自相矛盾的字段。默认值只补「没说」，不替谁猜。
+	if rec.OOSStatus == "" {
+		rec.OOSStatus = ParentOOSUnlocked
+	}
+	switch rec.OOSStatus {
+	case ParentOOSLocked:
+		if len(rec.TestWindowLock) == 0 {
+			return "", "", fmt.Errorf("%w: oos_status=locked requires test_window_lock", ErrInvalidInput)
+		}
+	case ParentOOSUnlocked:
+		if len(rec.TestWindowLock) != 0 {
+			return "", "", fmt.Errorf("%w: test_window_lock requires oos_status=locked", ErrInvalidInput)
+		}
+		if rec.OOSValid {
+			return "", "", fmt.Errorf("%w: oos_valid=true requires oos_status=locked", ErrInvalidInput)
+		}
+	default:
+		return "", "", fmt.Errorf("%w: unknown oos_status %q", ErrInvalidInput, rec.OOSStatus)
+	}
 	return string(normalized), sum, nil
 }
 

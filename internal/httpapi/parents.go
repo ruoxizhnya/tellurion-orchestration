@@ -79,7 +79,7 @@ type parentChildView struct {
 	CreatedAt           *time.Time `json:"created_at"`
 }
 
-// parentView 是 GET 的响应体：父记录 + 三值汇总 + 逐子状态 + 汇总明细。
+// parentView 是 GET 的响应体：父记录 + 三值汇总 + 逐子状态 + 汇总明细 + 窗锁。
 type parentView struct {
 	ParentJobID string            `json:"parent_job_id"`
 	Kind        string            `json:"kind"`
@@ -89,8 +89,13 @@ type parentView struct {
 	Counts      parentCountsView  `json:"counts"`
 	Children    []parentChildView `json:"children"`
 	Summary     json.RawMessage   `json:"summary,omitempty"`
-	CreatedAt   *time.Time        `json:"created_at"`
-	CompletedAt *time.Time        `json:"completed_at"`
+	// 测试窗锁与判据（V-27.P3）：读的是**父记录里落库的那份**，不重算、不自评。
+	// batch / 历史行是 `unlocked` + false + 无锁（键省略）。
+	TestWindowLock *run.OOSLock `json:"test_window_lock,omitempty"`
+	OOSStatus      string       `json:"oos_status"`
+	OOSValid       bool         `json:"oos_valid"`
+	CreatedAt      *time.Time   `json:"created_at"`
+	CompletedAt    *time.Time   `json:"completed_at"`
 }
 
 // submitParent 见 docs/api-schema.md §1「批量 / 前向」：新建 202、幂等重放 200。
@@ -126,12 +131,12 @@ func (s *Server) submitParent(w http.ResponseWriter, r *http.Request) {
 			writeInvalidParams(w, err)
 			return
 		}
-		parent, created, lock, err := s.psvc.SubmitWalkForward(r.Context(), req.IdempotencyKey, base, cfg, days)
+		parent, created, err := s.psvc.SubmitWalkForward(r.Context(), req.IdempotencyKey, base, cfg, days)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		s.writeParentSubmitWithLock(w, parent, created, lock)
+		s.writeParentSubmit(w, parent, created)
 
 	default:
 		writeInvalidParams(w, fmt.Errorf("kind must be %q or %q, got %q",
@@ -139,7 +144,19 @@ func (s *Server) submitParent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeParentSubmit 写提交回执。锁与判据直接读**已落库的父记录**（V-27.P3）：
+// 提交回执与 GET 共用同一个来源，两处不会各说一套。
+//
+// 锁与 `oos_status` / `oos_valid` **必须一起下发**：只给锁不给判据，读的人会自己
+// 从 digest 猜「算不算锁定」；只给判据不给锁，又没人能复核这份判据是对哪组折盖的章。
+// 判据由签发方写入，本仓只搬运。batch 没有锁，落库值就是 `unlocked` / false
+// （与 core 的 `leakage_control` 同一词表），`test_window_lock` 键省略。
 func (s *Server) writeParentSubmit(w http.ResponseWriter, parent *queue.ParentRecord, created bool) {
+	lock, err := decodeWindowLock(parent)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	writeJSON(w, submitCode(created), parentSubmitBody{
 		ParentJobID:      parent.ID,
 		Kind:             string(parent.Kind),
@@ -148,29 +165,25 @@ func (s *Server) writeParentSubmit(w http.ResponseWriter, parent *queue.ParentRe
 		Total:            parent.Total,
 		Counts:           countsOf(parent),
 		IdempotentReplay: !created,
+		TestWindowLock:   lock,
+		OOSStatus:        parent.OOSStatus,
+		OOSValid:         parent.OOSValid,
 	})
 }
 
-// writeParentSubmitWithLock 是 walk-forward 的提交回执：在通用回执上补 core 签发的
-// 测试窗锁与它的判据（V-27.P3）。
+// decodeWindowLock 把父记录里的锁原字节解成契约形状（nil = 没有锁）。
 //
-// 锁与 `oos_status` / `oos_valid` **必须一起下发**：只给锁不给判据，读的人会自己
-// 从 digest 猜「算不算锁定」；只给判据不给锁，又没人能复核这份判据是对哪组折盖的章。
-// 判据由签发方写入，本仓只搬运（batch 没有这把锁，字段省略）。
-func (s *Server) writeParentSubmitWithLock(w http.ResponseWriter, parent *queue.ParentRecord, created bool, lock run.OOSLock) {
-	body := parentSubmitBody{
-		ParentJobID:      parent.ID,
-		Kind:             string(parent.Kind),
-		Status:           string(parent.Status),
-		PlanHash:         parent.PlanHash,
-		Total:            parent.Total,
-		Counts:           countsOf(parent),
-		IdempotentReplay: !created,
-		TestWindowLock:   &lock,
-		OOSStatus:        "locked",
-		OOSValid:         true,
+// 解不开就是**存储违约**（写进去的必须是 core 回执里那把锁的原字节）：报内部错误，
+// 不吞成「没有锁」—— 吞掉会让一份其实锁过的父作业在读出时变成 unlocked。
+func decodeWindowLock(parent *queue.ParentRecord) (*run.OOSLock, error) {
+	if len(parent.TestWindowLock) == 0 {
+		return nil, nil
 	}
-	writeJSON(w, submitCode(created), body)
+	var lock run.OOSLock
+	if err := json.Unmarshal(parent.TestWindowLock, &lock); err != nil {
+		return nil, fmt.Errorf("parent %s has an undecodable test_window_lock: %w", parent.ID, err)
+	}
+	return &lock, nil
 }
 
 // batchRequest 把 wire 载荷折成 plan.BatchRequest，并拒绝歧义 / 缺字段。
@@ -319,16 +332,25 @@ func (s *Server) getParent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	lock, err := decodeWindowLock(parent)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
 	writeJSON(w, http.StatusOK, parentView{
-		ParentJobID: parent.ID,
-		Kind:        string(parent.Kind),
-		Status:      string(parent.Status),
-		PlanHash:    parent.PlanHash,
-		Total:       parent.Total,
-		Counts:      countsOf(parent),
-		Children:    children,
-		Summary:     parent.SummaryJSON,
-		CreatedAt:   timePtr(parent.CreatedAt),
-		CompletedAt: timePtr(parent.CompletedAt),
+		ParentJobID:    parent.ID,
+		Kind:           string(parent.Kind),
+		Status:         string(parent.Status),
+		PlanHash:       parent.PlanHash,
+		Total:          parent.Total,
+		Counts:         countsOf(parent),
+		Children:       children,
+		Summary:        parent.SummaryJSON,
+		TestWindowLock: lock,
+		OOSStatus:      parent.OOSStatus,
+		OOSValid:       parent.OOSValid,
+		CreatedAt:      timePtr(parent.CreatedAt),
+		CompletedAt:    timePtr(parent.CompletedAt),
 	})
 }

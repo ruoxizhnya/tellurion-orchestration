@@ -25,7 +25,7 @@ const parentEnqueueLockKey = int64(0x5255_4E50)
 
 // parentColumns 是读写 ParentRecord 的列清单（顺序 = rowToParent 的 Scan 顺序）。
 const parentColumns = `parent_job_id, idempotency_key, kind, plan_canonical, plan_hash, status,
-	total, completed, invalid, failed, summary_json, created_at, completed_at`
+	total, completed, invalid, failed, summary_json, test_window_lock, oos_status, oos_valid, created_at, completed_at`
 
 // Parents 是 queue.ParentStore 的 PG 实现。
 type Parents struct{ pool *pgxpool.Pool }
@@ -38,18 +38,20 @@ func (s *Store) Parents() *Parents { return &Parents{pool: s.pool} }
 
 func rowToParent(row pgx.Row) (*queue.ParentRecord, error) {
 	var (
-		rec                 queue.ParentRecord
-		idemKey             sql.NullString
-		kind, planHash      string
-		status              string
-		summary             []byte
-		createdAt           sql.NullTime
-		completedAt         sql.NullTime
-		id, planCanonical   string
-		total, comp, inv, f int
+		rec                  queue.ParentRecord
+		idemKey              sql.NullString
+		kind, planHash       string
+		status               string
+		summary, windowLock  []byte
+		oosStatus            string
+		oosValid             bool
+		createdAt            sql.NullTime
+		completedAt          sql.NullTime
+		id, planCanonical    string
+		total, comp, inv, f  int
 	)
 	err := row.Scan(&id, &idemKey, &kind, &planCanonical, &planHash, &status,
-		&total, &comp, &inv, &f, &summary, &createdAt, &completedAt)
+		&total, &comp, &inv, &f, &summary, &windowLock, &oosStatus, &oosValid, &createdAt, &completedAt)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: scan parent record: %w", err)
 	}
@@ -66,6 +68,11 @@ func rowToParent(row pgx.Row) (*queue.ParentRecord, error) {
 	if summary != nil {
 		rec.SummaryJSON = append([]byte(nil), summary...)
 	}
+	if windowLock != nil {
+		rec.TestWindowLock = append([]byte(nil), windowLock...)
+	}
+	rec.OOSStatus = oosStatus
+	rec.OOSValid = oosValid
 	if createdAt.Valid {
 		rec.CreatedAt = createdAt.Time.UTC()
 	}
@@ -139,11 +146,15 @@ func (p *Parents) EnqueueParent(ctx context.Context, rec *queue.ParentRecord) (*
 		_, err := tx.Exec(ctx, `
 			INSERT INTO run.parent_jobs
 				(parent_job_id, idempotency_key, kind, plan_canonical, plan_hash, status,
-				 total, completed, invalid, failed, summary_json, created_at, completed_at)
+				 total, completed, invalid, failed, summary_json, test_window_lock, oos_status, oos_valid,
+				 created_at, completed_at)
 			VALUES
-				($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, NULL)`,
+				($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL,
+				 CAST($11::text AS jsonb), $12, $13, $14, NULL)`,
 			id, rec.IdempotencyKey, string(rec.Kind), canonical, hash, string(rec.Status),
-			rec.Total, rec.Completed, rec.Invalid, rec.Failed, createdAt)
+			rec.Total, rec.Completed, rec.Invalid, rec.Failed,
+			nullableText(string(rec.TestWindowLock)), rec.OOSStatus, rec.OOSValid,
+			createdAt)
 		if isUniqueViolation(err) {
 			// 幂等键与 plan_hash 都在锁内查过了，这里唯一能撞的是主键
 			// （与内存实现同一条错误）。

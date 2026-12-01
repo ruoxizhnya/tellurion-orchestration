@@ -413,6 +413,34 @@ var migrations = []string{
 	`CREATE INDEX IF NOT EXISTS skill_jobs_lane_claim_idx
 		ON run.skill_jobs (priority DESC, created_at ASC, id ASC)
 		WHERE status = 'pending'`,
+
+	// ── 2026-12-01 父作业的测试窗锁（V-27.P3）━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 为什么落库、而不是只活在提交回执里：异步路径（父作业 → 子 run → 汇总）要能
+	// **事后**回答「这份 walk-forward 报告锁没锁、锁的是哪一组折」。证据只存在于
+	// 一次 HTTP 响应里，等于没有证据 —— 读的人拿不到，工具也复核不了。
+	//
+	// `test_window_lock` 存 core 回执里那把锁的**原字节**（本仓不解释、不复算
+	// digest）；`oos_status` / `oos_valid` 是签发方写入的判据，同样原样搬运，本仓
+	// 不自评。两者分开存而不是折成一个 JSON：判据要能按列查（「哪些父作业 locked
+	// 但结果 invalid」是运维真会问的一句），锁本身是给人和工具复核的载荷。
+	//
+	// 存量行回填成 NULL / `unlocked` / false：batch 与历史 walkforward 都没有锁，
+	// 这是事实，不是拿默认值凑数。
+	`ALTER TABLE run.parent_jobs ADD COLUMN IF NOT EXISTS test_window_lock JSONB`,
+	`ALTER TABLE run.parent_jobs ADD COLUMN IF NOT EXISTS oos_status TEXT NOT NULL DEFAULT 'unlocked'`,
+	`ALTER TABLE run.parent_jobs ADD COLUMN IF NOT EXISTS oos_valid BOOLEAN NOT NULL DEFAULT false`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'parent_jobs_oos_status_known'
+			  AND conrelid = 'run.parent_jobs'::regclass
+		) THEN
+			ALTER TABLE run.parent_jobs ADD CONSTRAINT parent_jobs_oos_status_known
+				CHECK (oos_status IN ('locked','unlocked'));
+		END IF;
+	END $$`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

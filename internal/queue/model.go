@@ -199,6 +199,16 @@ func ValidParentKind(k ParentKind) bool {
 // 身份是 plan_canonical（TEXT 字节锚点）+ plan_hash，不是 JSONB：与
 // `backtest_jobs.request_canonical` 同一条实测教训（JSONB 会规范化数字文本，
 // 拿它复算 hash 会把同一次提交判成两次）。三值计数只放汇总，不放子结果内容。
+// 父记录的测试窗锁判据（V-27.P3）。取值与 core 的 `oos_status` 同一词表：
+// 本仓只搬运签发方的结论，不自评、不改写。
+const (
+	// ParentOOSLocked 表示父作业的窗口计划已由 core 签发并复判，`TestWindowLock` 必有值。
+	ParentOOSLocked = "locked"
+	// ParentOOSUnlocked 表示没有锁（batch，或签发前的历史行）。
+	ParentOOSUnlocked = "unlocked"
+)
+
+// ParentRecord 是一条 `run.parent_jobs` 行（父作业=一份计划，不是一次执行）。
 type ParentRecord struct {
 	ID             string          `json:"parent_job_id"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
@@ -211,8 +221,16 @@ type ParentRecord struct {
 	Invalid        int             `json:"invalid"`
 	Failed         int             `json:"failed"`
 	SummaryJSON    json.RawMessage `json:"summary_json,omitempty"`
-	CreatedAt      time.Time       `json:"created_at"`
-	CompletedAt    time.Time       `json:"completed_at,omitempty"`
+	// TestWindowLock 是 core 签发的测试窗锁（V-27.P3），只对 walkforward 父记录写。
+	// 原样存 core 回执里的 `test_window_lock`：本仓不解释、不复算 digest、不改写折。
+	// nil = 没有锁（batch，或签发前的历史行）。
+	TestWindowLock json.RawMessage `json:"test_window_lock,omitempty"`
+	// OOSStatus 是签发方写入的判据：`locked` / `unlocked`。本仓只搬运，不自评。
+	OOSStatus string `json:"oos_status"`
+	// OOSValid 是复判结论，同样由签发方写入。
+	OOSValid      bool      `json:"oos_valid"`
+	CreatedAt     time.Time `json:"created_at"`
+	CompletedAt   time.Time `json:"completed_at,omitempty"`
 }
 
 // Terminal 报告父记录是否已到终态。
@@ -220,11 +238,14 @@ func (p ParentRecord) Terminal() bool {
 	return p.Status == RunCompleted || p.Status == RunFailed || p.Status == RunCancelled
 }
 
-// Clone 深拷贝（PlanCanonical 是字符串不可变，SummaryJSON 是切片）。
+// Clone 深拷贝（PlanCanonical 是字符串不可变，SummaryJSON / TestWindowLock 是切片）。
 func (p ParentRecord) Clone() ParentRecord {
 	out := p
 	if p.SummaryJSON != nil {
 		out.SummaryJSON = append(json.RawMessage(nil), p.SummaryJSON...)
+	}
+	if p.TestWindowLock != nil {
+		out.TestWindowLock = append(json.RawMessage(nil), p.TestWindowLock...)
 	}
 	return out
 }
