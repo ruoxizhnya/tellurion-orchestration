@@ -227,6 +227,21 @@ var migrations = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx
 		ON run.evidence_attempts (run_id, created_at ASC, attempt_id ASC)`,
+
+	// ── 2026-12-01 v2 网格预算/复用（I-V24.P6）━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// `run.run_evidence.kind` 的词表扩两项：`reuse`（命中既有结论）、
+	// `reuse_conflict`（同身份多指纹的冲突留证）。
+	// 约束是建表时内联的，PG 自动命名 `run_evidence_kind_check`；改词表只能
+	// 先删后加（迁移只前滚，不改上面 CREATE TABLE 的原文）。
+	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
+	`ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_check
+		CHECK (kind IN ('replay','correlation','reuse','reuse_conflict'))`,
+
+	// 复用查询的驱动键：按 canonical RunSpec 的 hash 找「同一次求值」的历史结论。
+	// 没有它，`run_artifacts` 的联表只能全表扫 backtest_jobs。
+	`CREATE INDEX IF NOT EXISTS backtest_jobs_request_hash_idx
+		ON run.backtest_jobs (request_hash)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

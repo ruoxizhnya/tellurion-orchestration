@@ -103,6 +103,32 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - `children` 由 `JobQueue` 的可选能力 `ParentChildLister` 提供；实现不支持时返回空数组（不伪造状态）。顺序为 `created_at` 升序 → `run_id` 升序。**施工 ⑩ 起 `children` 就是提交时入队的那批子 run**（batch = 网格点数；walkforward = 窗口数 × 2），不再通常为空。
 - `children[]` 的三 hash（X0）：`run_spec_hash` 取自 `backtest_jobs.request_hash`，任何子 run 都有；`dataset_snapshot_hash` / `artifact_hash` 取自 `run_artifacts`，**只有留痕已写入时才有**（未跑完 / 从未产出的子省略这两个键，不伪造空值）。完整性判据仍由 `/provenance` 的 `provenance_missing` 报，父列表不制造第二个判据。
 
+### 网格搜索（预算硬闸 + 结果复用，v2 `I-V24.P6`，2026-12-01）
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/runs/grid` | 提交**预算受限**的网格搜索 → `parent_job_id` + 预算判决；身份 = `plan_hash`（只由网格决定） |
+
+**请求形状**（`caliber` 必填：数据集快照与引擎版本不在 RunSpec 里，必须由调用方声明；见 ADR 0003 的风险段）：
+
+```json
+{
+  "idempotency_key": "…",
+  "base_run_spec": { "…完整 RunSpec…": "…" },
+  "grid": { "lookback": [10, 20] },
+  "budget": { "max_evaluations": 40 },
+  "caliber": { "dataset_snapshot_hash": "…", "engine_version": "…" }
+}
+```
+
+- **预算是硬闸**：`required = planned - reused`；`required > budget` ⇒ **422 `budget_exceeded`**，报文 `{error, code, budget:{planned,reused,required,budget,conflicted,caliber_mismatches?}}`，**不落父行、不落子 run**。
+- **复用**：同 `request_hash` × 数据集快照 × 引擎版本的既有结论（须为 `status=completed` 且 `result_status=completed`，且有 `artifact_uri` + `artifact_hash`）才可复用；命中的子 run 照常入队后立刻按既有结果收尾，并落 `kind=reuse` 证据。
+- **同身份两个不同 `artifact_hash`** ⇒ 判不确定性：本次**不复用**（该格照常重算、计入 `required`），并把全部来源落成 `kind=reuse_conflict` 证据；判决里 `conflicted` 计数。
+- **口径差异**：同 `request_hash`、不同数据集 / 引擎版本的既有结论逐条进 `budget.caliber_mismatches`（声明值 vs 实际值）——不复用，只提示，这是「口径声明写错」的唯一可视信号。
+- 响应：新建 **202**、幂等重放 **200**，体为
+  `{parent_job_id, kind, status, plan_hash, total, budget:{…}, idempotent_replay?}`。
+- 复用**不改计划身份**：命中项仍占一个汇总单元（`total` 含它、`children` 含它、`plan_hash` 与缓存状态无关），所以重放同一请求拿回同一父记录。
+
 ### 算力
 
 | 方法 | 路径 | 用途 |
@@ -303,6 +329,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | `provenance_missing` | 500 | 终态为 `completed` / `invalid` 却查不到 `run_artifacts`（数据完整性破坏） | 告警；**不得**当成功使用 |
 | `rate_limited` | 429 | 同一调用方身份的令牌桶耗尽（默认 50 rps / 突发 200；探针豁免） | 按 `Retry-After` 退避重试；不并发重打 |
 | `queue_full` | 429 | 待领取深度达上限（含父作业逐条入队子 run 时） | 按 `Retry-After` 退避重试；父记录保留，重放同一请求按幂等键补齐；**不 silently 丢弃** |
+| `budget_exceeded` | 422 | 网格搜索：`required = planned - reused` 超过声明的 `budget.max_evaluations`（硬闸，整单拒绝） | **不要原样重试**：缩网格 / 提预算 / 等既有结论变暖；报文带 `budget` 判决（`required` / `reused` / `conflicted` / `caliber_mismatches`） |
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |
 | `evidence_not_stored` | 500 | 重放：子 run **已入队**但证据坐标没写进去（`run.run_evidence` 写失败 / 坐标无法编码） | run 会照常执行但没有 P1a② 坐标；**凭报文/日志里的 run id 补证**，不得当成「已重放」 |

@@ -2,7 +2,7 @@
 //
 // 今天它做的四件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
-// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 = 18 条 `/api/*`，加
+// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 = 19 条 `/api/*`，加
 // `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
@@ -10,7 +10,7 @@
 //   - 不做 worker 进程本身：worker 在 core（`tellurion:cmd/worker`），本仓只提供
 //     派活 / 打活 HTTP 面；心跳超时回收走可选接口 queue.WorkerReaper（§9.7 R10）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 18 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 19 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -48,6 +48,7 @@ type Deps struct {
 	Workers   queue.WorkerRegistry
 	Artifacts queue.ArtifactStore
 	Evidence  queue.EvidenceStore
+	Reuse     queue.ReuseIndex
 	Store     *pgstore.Store
 }
 
@@ -56,11 +57,13 @@ var (
 	_ queue.JobQueue            = (*pgstore.Queue)(nil)
 	_ queue.KernelAwareJobQueue = (*pgstore.Queue)(nil)
 	_ queue.ParentChildLister   = (*pgstore.Queue)(nil)
+	_ queue.CacheCompleter      = (*pgstore.Queue)(nil)
 	_ queue.ParentStore         = (*pgstore.Parents)(nil)
 	_ queue.WorkerRegistry      = (*pgstore.Registry)(nil)
 	_ queue.WorkerReaper        = (*pgstore.Registry)(nil)
 	_ queue.ArtifactStore       = (*pgstore.Artifacts)(nil)
 	_ queue.EvidenceStore       = (*pgstore.Evidence)(nil)
+	_ queue.ReuseIndex          = (*pgstore.ReuseIndex)(nil)
 )
 
 func main() {
@@ -141,6 +144,7 @@ func run() error {
 		Workers:   workers,
 		Artifacts: store.Artifacts(),
 		Evidence:  store.Evidence(),
+		Reuse:     store.ReuseIndex(),
 		Store:     store,
 	}
 
@@ -257,6 +261,7 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 		httpapi.WithParents(deps.Parents),
 		httpapi.WithArtifacts(deps.Artifacts),
 		httpapi.WithEvidence(deps.Evidence),
+		httpapi.WithReuseIndex(deps.Reuse),
 		httpapi.WithAuthorizer(authorizer),
 		httpapi.WithRateLimit(ratePerSec, rateBurst),
 		httpapi.WithWorkers(deps.Workers, httpapi.WorkerOptions{Lease: workerLease}),

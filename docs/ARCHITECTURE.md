@@ -133,6 +133,23 @@ type WorkerRegistry interface {
 type WorkerReaper interface {
     ReapOffline(ctx context.Context, now time.Time, timeout time.Duration) (int, error)
 }
+
+// CacheCompleter 是 JobQueue 的**可选能力**（I-V24.P6，2026-12-01；
+// §9.6：同样走新接口，上面 10 个方法一个字没动）。
+// 把一条**从未被领取**的 pending 行按「复用既有结论」收尾：写 completed +
+// result_uri（指向既有结果），不动 attempts / worker_id / started_at。
+// 为什么要它：网格的 plan_hash 只能由网格决定，缓存命中不许删子 run——
+// 删了同一请求重放的 plan_hash 就会漂，幂等补齐断链（见 ADR 0003）。
+type CacheCompleter interface {
+    CompleteFromCache(ctx context.Context, runID string, reuse ReuseEvidence) (applied bool, err error)
+}
+
+// ReuseIndex 是「按完整求值身份查既有结论」的门（I-V24.P6）。它不是 JobQueue 的
+// 能力，而是**装配方注入**的查询面：实现可以是 run_artifacts × backtest_jobs 的
+// 联表（PG）或同构的内存索引。nil = 不复用（全部重算）。
+type ReuseIndex interface {
+    FindReuse(ctx context.Context, identity EvaluationIdentity) (ReuseLookup, error)
+}
 ```
 
 | 方法 | 今天 | 契约位 | 错误语义（本表冻结） | 版本策略 |

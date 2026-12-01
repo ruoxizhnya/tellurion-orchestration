@@ -101,3 +101,34 @@ tellurion-orchestration ── 写 run.*（队列 / 批次 / 报告 / 三 hash /
 - 表结构 → `docs/db-schema.md`
 - 接口形状 → `docs/api-schema.md`
 - 本文件只讲**流向与顺序**，不重复字段定义。
+
+## 6. 网格搜索：预算硬闸与结果复用（`I-V24.P6`，2026-12-01）
+
+```
+POST /api/runs/grid {base_run_spec, grid, budget, caliber, idempotency_key}
+   │
+   ├─① plan.PlanGrid
+   │    ├─ 展开网格 → 子 run（完整计划；plan_hash 只由网格决定）
+   │    ├─ 逐子查 ReuseIndex.FindReuse（身份 = request_hash × dataset_snapshot_hash × engine_version）
+   │    │    ├─ 有命中 → Reused++（不改计划）
+   │    │    ├─ 同身份多指纹 → Conflicts++（不复用，入队后留证）
+   │    │    └─ 同请求不同口径 → Report.Mismatches（只提示）
+   │    └─ required = planned - reused；required > budget ⇒ **422 budget_exceeded，零计划**
+   │
+   ├─② parents.submit：父行落 `run.parent_jobs` → 逐条入队子 run（`parent:<id>:<index>`）
+   ├─③ 命中项：CacheCompleter.CompleteFromCache（从未被领取的 pending 行 → completed + 既有 result_uri）
+   │        └─ 落 `kind=reuse` 证据（身份 + 来源 run + 结果指纹；同 kind 同载荷不重复写）
+   ├─④ 冲突项：落 `kind=reuse_conflict` 证据（**全部**来源 run + 指纹）
+   └─⑤ SyncSummary：命中的格子当场计入父汇总（其余仍 pending）
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| 超预算 | 提交被拒 | 422 `budget_exceeded` + 判决；**不落父行、不落子 run**（拒绝为止，绝不「先排再报」） |
+| 未声明预算 / 未声明口径 | 请求缺硬闸或身份不可证明 | 400 `invalid_params`，报文点名字段 |
+| 同身份两个不同 `artifact_hash` | 引擎对同一输入不确定 | 本次**不复用**（该格重算、计入 `required`），全部来源落 `kind=reuse_conflict`；不挑一条当答案 |
+| 同请求不同口径 | 声明口径可能写错 | 逐条回 `caliber_mismatches`（声明值 vs 实际值）；不复用。**声明本身无法被 orch 证实**，见 ADR 0003 |
+| 队列不支持 `CacheCompleter` / 未装配证据门 | 命中无处收尾、无从留证 | 入队**之前**报错（fail-closed）；不留下「子 run 都落了却收不了尾」的半截状态 |
+| `CompleteFromCache` 遇到已被领取的行 | 缓存想覆盖一次在飞的执行 | `ErrInvalidTransition`：只有 attempts=0、无 owner、无 started_at 的 pending 行可收尾 |
+| 复用后父汇总滞后 | 父记录看起来一个都没跑完 | 提交路径末尾 `SyncSummary`；命中格子立即计入 `completed` |
+| 证据写失败 | 子 run 已收尾但无复用坐标 | 返回 500（报文点名 run id，与 `evidence_not_stored` 同口径）；重放同一请求由「同 kind 同载荷跳过」补齐，不重复留痕 |

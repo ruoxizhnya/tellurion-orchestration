@@ -46,18 +46,20 @@ func TestAnalyticsRunner(t *testing.T) {
 }
 
 // TestAPIOptions_WireEvidenceAndCorrelation 钉住「装没装」这件事：
-// 证据门恒装（重放与证据读面都在它后面），相关性面只在有上游时多一项。
+// 证据门恒装（重放与证据读面都在它后面），复用门恒装（网格搜索的命中判定），
+// 相关性面只在有上游时多一项。
 func TestAPIOptions_WireEvidenceAndCorrelation(t *testing.T) {
 	deps := Deps{
 		Parents:   queue.NewMemoryParents(),
 		Artifacts: queue.NewMemoryArtifacts(nil),
 		Evidence:  queue.NewMemoryEvidence(nil),
+		Reuse:     queue.NewMemoryReuseIndex(queue.NewMemory(), queue.NewMemoryArtifacts(nil)),
 		Workers:   queue.NewMemoryRegistry(),
 	}
 	without := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, nil)
 	with := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, &stubRunner{})
-	if len(without) != 6 {
-		t.Fatalf("options without analytics = %d, want 6", len(without))
+	if len(without) != 7 {
+		t.Fatalf("options without analytics = %d, want 7", len(without))
 	}
 	if len(with) != len(without)+1 {
 		t.Fatalf("options with analytics = %d, want %d", len(with), len(without)+1)

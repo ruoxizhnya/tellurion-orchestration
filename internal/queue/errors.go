@@ -34,4 +34,8 @@ var (
 	// ErrArtifactConflict 是同 run_id 的留痕身份漂移（三 hash / 指针 / 生效参数
 	// 有任何一项不同）。**不覆盖**：覆盖等于把两次 run 的留痕并成一次。
 	ErrArtifactConflict = errors.New("queue: run artifacts identity conflict")
+	// ErrReuseConflict 是同一求值身份出现了**不一致的结果指纹**（两次 run 同身份
+	// 却给出不同 artifact_hash）。这不是「选哪条」的问题，而是引擎对同身份不具
+	// 确定性——复用必须拒绝，否则缓存会把不确定的结果当成可复现的结论。
+	ErrReuseConflict = errors.New("queue: reuse conflict")
 )

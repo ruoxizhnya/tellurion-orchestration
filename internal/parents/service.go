@@ -12,8 +12,10 @@
 package parents
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -26,18 +28,27 @@ import (
 type Options struct {
 	// Now 返回当前时间（默认 time.Now）。所有时间戳统一取 UTC。
 	Now func() time.Time
+	// Reuse 是网格结果复用的查询门（I-V24.P6）；nil = 不复用，全部重算。
+	Reuse queue.ReuseIndex
+	// Evidence 是证据门。装配了 Reuse 就必须同时装配它：命中与冲突都要落证，
+	// 没有证据门就没有「同值」可言（构造函数直接拒绝半装配）。
+	Evidence queue.EvidenceStore
 }
 
 // Service 是父计划的提交 / 汇总入口。
 type Service struct {
-	store queue.ParentStore
-	jobs  queue.JobQueue
-	now   func() time.Time
+	store    queue.ParentStore
+	jobs     queue.JobQueue
+	reuse    queue.ReuseIndex
+	evidence queue.EvidenceStore
+	now      func() time.Time
 }
 
 // New 构造 service。store / jobs 任一为 nil 直接 panic：每次调用都会 nil deref，
 // 但装配期就能发现的错误不该拖到第一次提交；返回一个可用但会 fail 的 service
 // 没有意义，所以直接要求非 nil。
+//
+// Reuse 与 Evidence 成对：只给复用不给证据，命中就成了一段无主结论。
 func New(store queue.ParentStore, jobs queue.JobQueue, opts ...Options) *Service {
 	if store == nil {
 		panic("parents: ParentStore is required")
@@ -49,11 +60,14 @@ func New(store queue.ParentStore, jobs queue.JobQueue, opts ...Options) *Service
 	if len(opts) > 0 {
 		o = opts[0]
 	}
+	if o.Reuse != nil && o.Evidence == nil {
+		panic("parents: Reuse requires Evidence (cache hits and conflicts must be recorded)")
+	}
 	now := o.Now
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: store, jobs: jobs, now: now}
+	return &Service{store: store, jobs: jobs, reuse: o.Reuse, evidence: o.Evidence, now: now}
 }
 
 // SubmitBatch 展开网格 → 写父记录 → 逐条入队子 run。返回 (parent, created, err)：
@@ -64,7 +78,8 @@ func (s *Service) SubmitBatch(ctx context.Context, idempotencyKey string, req pl
 	if err != nil {
 		return nil, false, err
 	}
-	return s.submit(ctx, idempotencyKey, pp)
+	parent, created, _, err := s.submit(ctx, idempotencyKey, pp)
+	return parent, created, err
 }
 
 // SubmitWalkForward 切窗口 → 写父记录 → 逐条入队子 run（每窗 train / test 两条）。
@@ -76,22 +91,23 @@ func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, 
 	if err != nil {
 		return nil, false, err
 	}
-	return s.submit(ctx, idempotencyKey, pp)
+	parent, created, _, err := s.submit(ctx, idempotencyKey, pp)
+	return parent, created, err
 }
 
-func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.ParentPlan) (*queue.ParentRecord, bool, error) {
+func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.ParentPlan) (*queue.ParentRecord, bool, map[int]*queue.RunRecord, error) {
 	canonical, err := pp.Canonical()
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	hash, err := pp.Hash()
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	counts := pp.PendingCounts()
 	status, err := plan.ResolveStatus(counts)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	rec := &queue.ParentRecord{
 		IdempotencyKey: idempotencyKey,
@@ -103,21 +119,22 @@ func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.Par
 	}
 	parent, created, err := s.store.EnqueueParent(ctx, rec)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if parent.ID == "" {
 		// 空 id 会让 `parent_job_id` 与派生幂等键同时失去身份（不同计划会撞成
 		// `parent::1`）。这是 store 违约，不是调用方请求问题——按内部错误报。
-		return nil, false, fmt.Errorf("parents: ParentStore returned a parent without an id")
+		return nil, false, nil, fmt.Errorf("parents: ParentStore returned a parent without an id")
 	}
 	// 父行先落、再入队子 run：`parent_job_id` 的 FK 要求父行存在。两步不在一个
 	// 事务里（两张表、两个 store），失败时父行保留、子 run 可能只入了一部分——
 	// 恢复口径是「重放同一请求」：父行按 plan_hash 返回原行，子 run 按派生键
 	// 逐条幂等补齐（见 enqueueChildren）。
-	if err := s.enqueueChildren(ctx, parent, pp); err != nil {
-		return nil, false, err
+	children, err := s.enqueueChildren(ctx, parent, pp)
+	if err != nil {
+		return nil, false, nil, err
 	}
-	return parent, created, nil
+	return parent, created, children, nil
 }
 
 // ChildIdempotencyKey 是子 run 幂等键的派生规则（stable；改规则 = MAJOR，
@@ -131,7 +148,8 @@ func ChildIdempotencyKey(parentID string, childIndex int) string {
 	return "parent:" + parentID + ":" + strconv.Itoa(childIndex)
 }
 
-// enqueueChildren 把展开后的子 run 逐条入队（`parent_job_id` 的写入方）。
+// enqueueChildren 把展开后的子 run 逐条入队（`parent_job_id` 的写入方），返回
+// 计划序号 → 行的映射（网格复用要按序号找子 run，顺序由计划决定，不靠猜）。
 //
 // 幂等：键由父记录 id + 计划序号派生（ChildIdempotencyKey）。同一份计划重放
 // （哪怕换了幂等键）都落回同一批子 run；因此「父行已写、子 run 没入完」可以
@@ -140,8 +158,9 @@ func ChildIdempotencyKey(parentID string, childIndex int) string {
 // 顺序：子 run 的 created_at 按计划序号递增 1µs（PG 的时间精度是微秒）。
 // 这不是装饰：ListChildren 的排序键是 created_at → id，同一提交内的行若时间
 // 戳相同，顺序会退化成 id 的字典序，与计划的子 run 顺序不一致。
-func (s *Service) enqueueChildren(ctx context.Context, parent *queue.ParentRecord, pp plan.ParentPlan) error {
+func (s *Service) enqueueChildren(ctx context.Context, parent *queue.ParentRecord, pp plan.ParentPlan) (map[int]*queue.RunRecord, error) {
 	base := s.now().UTC()
+	out := make(map[int]*queue.RunRecord, len(pp.Children))
 	for i, child := range pp.Children {
 		rec := &queue.RunRecord{
 			IdempotencyKey: ChildIdempotencyKey(parent.ID, child.Index),
@@ -149,10 +168,117 @@ func (s *Service) enqueueChildren(ctx context.Context, parent *queue.ParentRecor
 			RequestJSON:    child.Request,
 			CreatedAt:      base.Add(time.Duration(i) * time.Microsecond),
 		}
-		if _, _, err := s.jobs.Enqueue(ctx, rec); err != nil {
-			return fmt.Errorf("parents: enqueue child %d/%d of parent %s: %w",
+		job, _, err := s.jobs.Enqueue(ctx, rec)
+		if err != nil {
+			return nil, fmt.Errorf("parents: enqueue child %d/%d of parent %s: %w",
 				child.Index, len(pp.Children), parent.ID, err)
 		}
+		out[child.Index] = job
+	}
+	return out, nil
+}
+
+// SubmitGrid 提交一次**预算受限的网格搜索**（I-V24.P6）。
+//
+// 与 SubmitBatch 的差别只有两件：预算硬闸（超了整单不排）与结果复用（命中既有
+// 结论的子 run 入队后立刻按结论收尾，并落一条证据）。计划身份仍由整张网格决定，
+// 所以同一请求重放拿回同一个父记录、同一批子 run。
+//
+// 装配前置：复用 / 冲突一旦出现，队列必须支持 `CacheCompleter`、证据门必须装配
+// ——都在入队**之前**校验。否则会留下「父行与子 run 都落了，却收不了尾」的半截
+// 状态，子 run 真去跑一遍，预算与复用同时失守。
+func (s *Service) SubmitGrid(ctx context.Context, idempotencyKey string, req plan.GridPlanRequest) (*queue.ParentRecord, plan.BudgetReport, bool, error) {
+	grid, err := plan.PlanGrid(ctx, req, s.reuse)
+	if err != nil {
+		return nil, budgetReportOf(err), false, err
+	}
+	if len(grid.Reused) > 0 || len(grid.Conflicts) > 0 {
+		if _, ok := s.jobs.(queue.CacheCompleter); !ok {
+			return nil, grid.Report, false,
+				fmt.Errorf("parents: JobQueue %T cannot complete cached runs (queue.CacheCompleter)", s.jobs)
+		}
+	}
+
+	parent, created, children, err := s.submit(ctx, idempotencyKey, grid.Plan)
+	if err != nil {
+		return nil, grid.Report, false, err
+	}
+	if err := s.applyReuse(ctx, children, grid); err != nil {
+		return nil, grid.Report, false, err
+	}
+	if len(grid.Reused) > 0 {
+		// 复用把子 run 直接推到 completed：父汇总要跟着动，否则父记录会停在
+		// 「全部 pending」直到有人来 SyncSummary（读的人会以为一个都没跑完）。
+		if _, err := s.SyncSummary(ctx, parent.ID); err != nil {
+			return nil, grid.Report, false, err
+		}
+	}
+	return parent, grid.Report, created, nil
+}
+
+// budgetReportOf 从超预算错误里取回判决（其余错误返回零值）。
+func budgetReportOf(err error) plan.BudgetReport {
+	var exceeded *plan.BudgetExceededError
+	if errors.As(err, &exceeded) {
+		return exceeded.Report
+	}
+	return plan.BudgetReport{}
+}
+
+// applyReuse 把复用结论落到队列与证据账本。
+//
+//   - 命中：`CompleteFromCache` 把子 run 按既有结果收尾；只有真的发生了迁移
+//     （applied=true）才写 `kind=reuse` 证据——重放时不再重复留痕；
+//   - 冲突：**不复用**（子 run 照常重算），但把全部来源与指纹写成
+//     `kind=reuse_conflict` 证据（这是事后定位不确定性的唯一凭据）。
+func (s *Service) applyReuse(ctx context.Context, children map[int]*queue.RunRecord, grid plan.GridPlan) error {
+	completer, _ := s.jobs.(queue.CacheCompleter)
+	for _, reused := range grid.Reused {
+		row, ok := children[reused.Child.Index]
+		if !ok || row == nil {
+			return fmt.Errorf("parents: reused child %d has no queued run", reused.Child.Index)
+		}
+		applied, err := completer.CompleteFromCache(ctx, row.ID, reused.Evidence)
+		if err != nil {
+			return fmt.Errorf("parents: complete child %d from cache: %w", reused.Child.Index, err)
+		}
+		if !applied {
+			continue
+		}
+		if err := s.ensureEvidence(ctx, row.ID, queue.EvidenceKindReuse, plan.ReuseEvidencePayload(reused.Evidence)); err != nil {
+			return err
+		}
+	}
+	for _, conflict := range grid.Conflicts {
+		row, ok := children[conflict.Child.Index]
+		if !ok || row == nil {
+			return fmt.Errorf("parents: conflicted child %d has no queued run", conflict.Child.Index)
+		}
+		if err := s.ensureEvidence(ctx, row.ID, queue.EvidenceKindReuseConflict, plan.ReuseConflictPayload(conflict.Conflict)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureEvidence 追加一条证据；同一 run 上已有**同 kind 同 canonical 载荷**的行时
+// 跳过（幂等重放不该把同一份留痕写两遍）。
+func (s *Service) ensureEvidence(ctx context.Context, runID string, kind queue.EvidenceKind, payload json.RawMessage) error {
+	canonical, err := queue.Canonicalize(payload)
+	if err != nil {
+		return fmt.Errorf("parents: canonicalize %s evidence for run %s: %w", kind, runID, err)
+	}
+	existing, err := s.evidence.ListEvidence(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("parents: list evidence for run %s: %w", runID, err)
+	}
+	for _, row := range existing {
+		if row.Kind == kind && bytes.Equal(row.Payload, canonical) {
+			return nil
+		}
+	}
+	if _, err := s.evidence.SaveEvidence(ctx, &queue.EvidenceRecord{Kind: kind, RunID: runID, Payload: canonical}); err != nil {
+		return fmt.Errorf("parents: save %s evidence for run %s: %w", kind, runID, err)
 	}
 	return nil
 }

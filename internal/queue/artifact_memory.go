@@ -8,6 +8,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -95,4 +96,19 @@ func (m *MemoryArtifacts) GetArtifact(ctx context.Context, runID string) (*Artif
 	}
 	out := row.Clone()
 	return &out, nil
+}
+
+// snapshot 返回全部留痕的副本（按 run_id 升序）。
+//
+// 只给同包的结果复用索引用：它要按「请求身份 × 口径」筛一遍留痕，单条 Get 做不到。
+// 出库即拷贝，调用方改不到仓内行；排序让同一批数据两次扫描的顺序一致（证据可复现）。
+func (m *MemoryArtifacts) snapshot() []ArtifactRecord {
+	m.mu.Lock()
+	out := make([]ArtifactRecord, 0, len(m.rows))
+	for _, row := range m.rows {
+		out = append(out, row.Clone())
+	}
+	m.mu.Unlock()
+	sort.SliceStable(out, func(a, b int) bool { return out[a].RunID < out[b].RunID })
+	return out
 }

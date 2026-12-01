@@ -38,11 +38,24 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 
 	// 每条都必须可重入（空库一次跑完 + 重复启动不报错）。
-	for _, s := range stmts {
+	//
+	// 两种合法写法：
+	//   - 自带 `IF NOT EXISTS` / `DROP … IF EXISTS`（本身可重入）；
+	//   - `ALTER TABLE … ADD CONSTRAINT`，但**仅当**紧邻上一条是同名的
+	//     `DROP CONSTRAINT IF EXISTS`（PG 不支持 ADD CONSTRAINT IF NOT EXISTS，
+	//     改 CHECK 词表只能靠「先删后加」这一对；单看 ADD 那一条它确实不可重入，
+	//     所以这里按「成对」判，而不是放行所有 ALTER）。
+	for i, s := range stmts {
 		normalized := strings.Join(strings.Fields(s), " ")
-		if !strings.Contains(normalized, "IF NOT EXISTS") {
-			t.Fatalf("statement is not re-runnable: %s", s)
+		if strings.Contains(normalized, "IF NOT EXISTS") || strings.Contains(normalized, "DROP CONSTRAINT IF EXISTS") {
+			continue
 		}
+		if strings.HasPrefix(normalized, "ALTER TABLE ") && strings.Contains(normalized, " ADD CONSTRAINT ") && i > 0 {
+			if strings.Contains(normalizedOf(stmts[i-1]), "DROP CONSTRAINT IF EXISTS") {
+				continue
+			}
+		}
+		t.Fatalf("statement is not re-runnable: %s", s)
 	}
 	// 创建索引的语句也必须带 IF NOT EXISTS（上面已覆盖，这里单列判据防误改）。
 	// 断言到 `ON <table>` 为止：只比索引前缀时，`…_idx_LEG3` 这类改名会假绿。
@@ -80,6 +93,15 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx ON run.evidence_attempts") {
 		t.Fatal("evidence_attempts run_id index is missing")
+	}
+	// I-V24.P6：证据词表要在**库侧**放行复用两种 kind（Go 侧校验不能代替库侧约束，
+	// 否则手写库的记录会绕过门禁）。
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse and reuse_conflict")
+	}
+	// 复用查询的驱动键：按 request_hash 找同一次求值的历史结论。
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS backtest_jobs_request_hash_idx ON run.backtest_jobs") {
+		t.Fatal("backtest_jobs.request_hash index is missing")
 	}
 }
 

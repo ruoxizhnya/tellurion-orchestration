@@ -32,9 +32,11 @@ const MaxBodyBytes = 1 << 20
 // 注册了只会给一个假的 404「run 从未产出」，把「未装配」伪装成「没产出」。
 type Server struct {
 	q           queue.JobQueue
+	parentStore queue.ParentStore
 	psvc        *parents.Service
 	artifacts   queue.ArtifactStore
 	evidence    queue.EvidenceStore
+	reuse       queue.ReuseIndex
 	replays     *replay.Service
 	correlation CorrelationRunner
 	authorizer  Authorizer
@@ -47,16 +49,33 @@ type Server struct {
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
 type Option func(*Server)
 
-// WithParents 装配 `POST/GET /api/runs/parents`。未提供时这两条路由不注册：
-// 没有父表就没法回答，注册了只会给一个假的 404「父记录不存在」。
+// WithParents 装配 `POST/GET /api/runs/parents` 与 `POST /api/runs/grid`。
+// 未提供时这几条路由不注册：没有父表就没法回答，注册了只会给一个假的 404
+// 「父记录不存在」。
 //
 // 父作业的提交会用到两条 port：ParentStore 写 `run.parent_jobs`，JobQueue 写
 // 子 run 的 `parent_job_id`。后者就是构造 Server 时的 q，不另立装配项——否则
 // 两条路径可能指向不同的队列实现。
+//
+// service 在 New 的收尾统一构造（不在这里），因为复用索引与证据门可能在本选项
+// 之后装配：顺序无关，且不会出现「先拿一半装配项构造」的半截 service。
 func WithParents(store queue.ParentStore) Option {
 	return func(s *Server) {
 		if store != nil {
-			s.psvc = parents.New(store, s.q)
+			s.parentStore = store
+		}
+	}
+}
+
+// WithReuseIndex 装配网格搜索的结果复用门（I-V24.P6）。
+//
+// 未提供时 `POST /api/runs/grid` 仍可用，但**全部重算**（预算是硬闸，复用是可选的）。
+// 复用一旦生效，命中与冲突都要落证据，所以它要求同时装配 WithEvidence——缺了
+// 就在装配期 panic，而不是运行到第一次命中才发现无处留证。
+func WithReuseIndex(index queue.ReuseIndex) Option {
+	return func(s *Server) {
+		if index != nil {
+			s.reuse = index
 		}
 	}
 }
@@ -143,6 +162,14 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.correlation != nil && s.evidence == nil {
 		panic("httpapi: WithCorrelation requires WithEvidence")
 	}
+	// 复用索引没有证据门同理：命中与冲突都要留证，否则「同值」只是口头承诺。
+	if s.reuse != nil && s.evidence == nil {
+		panic("httpapi: WithReuseIndex requires WithEvidence")
+	}
+	// 父 service 在装配项全部到位后统一构造：它要用到 q / evidence / reuse。
+	if s.parentStore != nil {
+		s.psvc = parents.New(s.parentStore, s.q, parents.Options{Reuse: s.reuse, Evidence: s.evidence})
+	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
 	s.mux.HandleFunc("GET /api/runs/jobs/{id}", s.guarded(s.get))
@@ -150,6 +177,7 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.psvc != nil {
 		s.mux.HandleFunc("POST /api/runs/parents", s.guarded(s.submitParent))
 		s.mux.HandleFunc("GET /api/runs/parents/{id}", s.guarded(s.getParent))
+		s.mux.HandleFunc("POST /api/runs/grid", s.guarded(s.submitGrid))
 	}
 	if s.replays != nil {
 		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))
@@ -414,6 +442,10 @@ func classify(err error) (int, string) {
 		return http.StatusInternalServerError, "evidence_not_stored"
 	case errors.Is(err, plan.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
+	case errors.Is(err, plan.ErrBudgetExceeded):
+		// 网格提交的 handler 会先接住并带判决；这里兜住其它路径上的同一哨兵，
+		// 不让它退化成 500 `internal`（那会让「超预算」看起来像服务坏了）。
+		return http.StatusUnprocessableEntity, "budget_exceeded"
 	case errors.Is(err, queue.ErrIdempotencyConflict):
 		return http.StatusConflict, "idempotency_conflict"
 	case errors.Is(err, queue.ErrQueueFull):

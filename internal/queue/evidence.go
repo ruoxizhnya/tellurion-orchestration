@@ -33,6 +33,14 @@ const (
 	// EvidenceKindCorrelation 是 P1c 的滚动相关性证据：调用参数 + 上游响应原文
 	// （ORCH-V2-P1C-CORRELATION-EVIDENCE）。本仓**不解释**上游的结论字段。
 	EvidenceKindCorrelation EvidenceKind = "correlation"
+	// EvidenceKindReuse 是网格结果复用（I-V24.P6）：新 run 按既有结论收尾，
+	// 坐标 = 完整求值身份 + 来源 run + 结果指纹。它证明「复用的是同值」，
+	// 不是「看起来一样」（见 docs/adr/0003-grid-budget-and-result-reuse.md）。
+	EvidenceKindReuse EvidenceKind = "reuse"
+	// EvidenceKindReuseConflict 是同身份多指纹的**冲突留证**（I-V24.P6）：
+	// 同一求值身份出现过两个不同 artifact_hash ⇒ 引擎不确定性，本次不复用。
+	// 两个（或更多）来源与指纹全部落账——只报错不留账，事后查不出是哪两次跑的。
+	EvidenceKindReuseConflict EvidenceKind = "reuse_conflict"
 )
 
 // EvidenceRecord 是 `run.run_evidence` 的一行。
@@ -140,9 +148,94 @@ func validateEvidencePayload(kind EvidenceKind, runID, parentRunID string, obj m
 		return validateReplayPayload(runID, parentRunID, obj)
 	case EvidenceKindCorrelation:
 		return validateCorrelationPayload(runID, obj)
+	case EvidenceKindReuse:
+		return validateReusePayload(runID, obj)
+	case EvidenceKindReuseConflict:
+		return validateReuseConflictPayload(obj)
 	default:
 		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, kind)
 	}
+}
+
+// identityObject 是三类复用证据共用的身份形状。
+//
+// 三段都必须非空：缺 dataset / engine 的「身份」命中不了也证明不了，存进来只会让
+// 门禁侧把一条半证据当成已留痕。
+type identityObject struct {
+	RequestHash         string `json:"request_hash"`
+	DatasetSnapshotHash string `json:"dataset_snapshot_hash"`
+	EngineVersion       string `json:"engine_version"`
+}
+
+// identityOf 解出并校验 `identity` 子对象。
+func identityOf(obj map[string]json.RawMessage) (identityObject, error) {
+	raw, ok := obj["identity"]
+	if !ok {
+		return identityObject{}, fmt.Errorf("%w: identity is required", ErrInvalidInput)
+	}
+	var id identityObject
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return identityObject{}, fmt.Errorf("%w: identity must be an object", ErrInvalidInput)
+	}
+	if strings.TrimSpace(id.RequestHash) == "" ||
+		strings.TrimSpace(id.DatasetSnapshotHash) == "" ||
+		strings.TrimSpace(id.EngineVersion) == "" {
+		return identityObject{}, fmt.Errorf("%w: identity requires request_hash / dataset_snapshot_hash / engine_version", ErrInvalidInput)
+	}
+	return id, nil
+}
+
+// validateReusePayload 钉住复用证据：身份 + 来源 run（不能是自己）+ 结果指纹。
+func validateReusePayload(runID string, obj map[string]json.RawMessage) error {
+	if _, err := identityOf(obj); err != nil {
+		return err
+	}
+	if err := requireText(obj, "source_run_id"); err != nil {
+		return err
+	}
+	if got := textValue(obj, "source_run_id"); got == runID {
+		return fmt.Errorf("%w: source_run_id must differ from the reusing run", ErrInvalidInput)
+	}
+	return requireText(obj, "result_hash")
+}
+
+// validateReuseConflictPayload 钉住冲突留证：身份 + **至少两条**不同指纹的来源。
+//
+// 一条来源的「冲突」自相矛盾（冲突定义就是多指纹），所以少于两条直接拒绝。
+func validateReuseConflictPayload(obj map[string]json.RawMessage) error {
+	if _, err := identityOf(obj); err != nil {
+		return err
+	}
+	raw, ok := obj["sources"]
+	if !ok {
+		return fmt.Errorf("%w: sources is required", ErrInvalidInput)
+	}
+	var sources []struct {
+		RunID      string `json:"source_run_id"`
+		ResultHash string `json:"result_hash"`
+	}
+	if err := json.Unmarshal(raw, &sources); err != nil {
+		return fmt.Errorf("%w: sources must be an array of objects", ErrInvalidInput)
+	}
+	if len(sources) < 2 {
+		return fmt.Errorf("%w: reuse conflict requires at least two sources", ErrInvalidInput)
+	}
+	seen := make(map[string]bool, len(sources))
+	distinct := make(map[string]bool, len(sources))
+	for _, s := range sources {
+		if strings.TrimSpace(s.RunID) == "" || strings.TrimSpace(s.ResultHash) == "" {
+			return fmt.Errorf("%w: every source requires source_run_id and result_hash", ErrInvalidInput)
+		}
+		if seen[s.RunID] {
+			return fmt.Errorf("%w: duplicate source_run_id %q", ErrInvalidInput, s.RunID)
+		}
+		seen[s.RunID] = true
+		distinct[s.ResultHash] = true
+	}
+	if len(distinct) < 2 {
+		return fmt.Errorf("%w: reuse conflict requires at least two distinct result hashes", ErrInvalidInput)
+	}
+	return nil
 }
 
 // validateReplayPayload 钉住 P1a② 的全部坐标：三 hash、data_version、数据集身份、
