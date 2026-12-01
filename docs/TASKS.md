@@ -12,6 +12,14 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 
 ## 一、未做 / 挂起 / 外部依赖
 
+#### `ORCH-V27-WFA-SPLIT-SINGLE-SOURCE` ⏸ 挂起（设计项，2026-12-01 立单）
+
+> **来源**：2026-12-01 异步 walk-forward 端到端真跑（父作业 `a634a204…`）发现 orchestration 与 core 各有一份切窗实现，`purge_days>0` 时折边界必然分叉（orchestration 把隔离带全压在测试段前、core 从训练段尾部切 purge），父作业只能 500 `window_lock_mismatch`。已按裁决「以 core 语义为准」对齐 orchestration，并在两仓各加同一份 `testdata/window_parity.json` 对拍基准（`TestWindowParityWithCore` / `TestWindowParityWithOrchestration`）。
+>
+> **为什么仍是设计项**：对拍基准是静态向量，「两份副本必须同批改」靠纪律而不是机制；两边一起改口径时不会自动红。算法是否该只有一份（编排改为调用 core 的算法面端点，或在 contracts 层收敛为共享实现）牵涉 wire 形状、端点鉴权与版本 pin，需单独裁决，不与验证/修复混做。
+>
+> **重开条件**：v2 设计对「切窗算法归属」给出明确裁决（单一实现放哪一侧、编排是否新增出网依赖、是否进 contracts）后另立实施单；在此之前两仓的基准副本必须同批修改，改一侧不改另一侧视为回归。
+
 #### 2026-12-01 v2 实现设计任务单（`V-24` / `V-25` / `V-40`）
 
 > 来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-24 `I-V24.P6`、§V-25 `I-V25.P4`、§V-40 `I-V40.P3`（落点在 orch 的三条）。
