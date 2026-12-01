@@ -85,12 +85,28 @@ func (q *Queue) Enqueue(ctx context.Context, rec *queue.RunRecord) (*queue.RunRe
 			return fmt.Errorf("pgstore: idempotency lookup: %w", scanErr)
 		}
 
-		var pending int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM run.backtest_jobs WHERE status = 'pending'`).Scan(&pending); err != nil {
-			return fmt.Errorf("pgstore: pending depth: %w", err)
-		}
-		if pending >= q.maxDepth {
-			return fmt.Errorf("%w: pending depth reached %d", queue.ErrQueueFull, q.maxDepth)
+		// 深度口径：主车道**不计**影子行（影子另有上限），否则影子排队会把主任务
+		// 挡在 ErrQueueFull 外面——那就是「影子影响主任务资源」。
+		if queue.IsShadowPriority(rec.Priority) {
+			var shadowPending int
+			if err := tx.QueryRow(ctx,
+				`SELECT count(*) FROM run.backtest_jobs WHERE status = 'pending' AND priority = $1`,
+				queue.ShadowPriority).Scan(&shadowPending); err != nil {
+				return fmt.Errorf("pgstore: shadow lane depth: %w", err)
+			}
+			if shadowPending >= q.maxShadow {
+				return fmt.Errorf("%w: shadow lane pending reached %d", queue.ErrShadowLaneFull, q.maxShadow)
+			}
+		} else {
+			var pending int
+			if err := tx.QueryRow(ctx,
+				`SELECT count(*) FROM run.backtest_jobs WHERE status = 'pending' AND priority <> $1`,
+				queue.ShadowPriority).Scan(&pending); err != nil {
+				return fmt.Errorf("pgstore: pending depth: %w", err)
+			}
+			if pending >= q.maxDepth {
+				return fmt.Errorf("%w: pending depth reached %d", queue.ErrQueueFull, q.maxDepth)
+			}
 		}
 
 		// $4 两处都显式 ::text：不写的话 PG 会按 jsonb 列的上下文把参数定型，
@@ -445,9 +461,10 @@ func (q *Queue) List(ctx context.Context, filter queue.ListFilter) ([]*queue.Run
 		WHERE ($1 = '' OR status = $1)
 		  AND ($2 = '' OR result_status = $2)
 		  AND ($3::timestamptz IS NULL OR created_at < $3)
+		  AND ($5::int IS NULL OR priority = $5)
 		ORDER BY created_at DESC, id ASC
 		LIMIT $4`,
-		string(filter.Status), string(filter.ResultStatus), nullableTime(filter.Before), limit)
+		string(filter.Status), string(filter.ResultStatus), nullableTime(filter.Before), limit, nullableIntPtr(filter.Priority))
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: list runs: %w", err)
 	}

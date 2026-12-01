@@ -17,16 +17,7 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 > 来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-24 `I-V24.P6`、§V-25 `I-V25.P4`、§V-40 `I-V40.P3`（落点在 orch 的三条）。
 >
 > - `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）✅ 2026-12-01：原文、施工记录、判据输出与破坏验证在 [`archive/tasks-archive-2026-12.md`](archive/tasks-archive-2026-12.md)。
-> - `ORCH-V2-P2B-SHADOW-JOB`（`I-V25.P4`）⬜ 见下（显式提交才生成影子任务；**不做**自动影子）。
-
-#### ORCH-V2-P2B-SHADOW-JOB ⬜
-
-- **① 目标**：编排面能按**显式提交**生成影子对照任务（候选 run 在基线口径下复跑），落 `kind=shadow` 证据，且**不影响主任务的资源与结果**。
-- **② 上下文**：`tellurion-strategy:internal/asset/baseline.go`（基线身份 `I-V25.P1`）与 `tellurion:pkg/backtest/walkforward/shadow_spec.go`（口径锁 `ShadowSpec`，五项 + hash，`I-V25.P2`）已落地；编排面此前「不立项」是因为**自动**影子属 P2b（需 P2a 通过 + 动态选包 ADR Accepted），机制本身可以先建（机制 vs 开关分离，同 `I-V24.P6` 的处理）。
-- **③ 要求**：`POST /api/runs/shadow` 显式提交 → 入队一条影子 run（保留优先级车道、**不写** `parent_job_id`）+ 落 `kind=shadow` 证据（候选 run / 基线 run 身份 / 口径锁指纹）；影子行不计入任何父汇总、不占主车道深度、不抢主任务领取顺序；失败按 `max_attempts` 重试，耗尽后 `failed` + `error_message` 可查。
-- **④ 约束与非目标**：不自动生成影子；不做 Δ 判定 / 采纳淘汰（归 core / strategy）；不改启动器 / 回测内核；不改 contracts。
-- **⑤ 验收**：`go test ./internal/queue -run TestShadowJob -v`；`go test ./internal/httpapi -run TestSubmitShadowHTTP`；`go test ./internal/pgstore -run TestPGShadowLane`（真库）；收口跑 `go build ./... && go vet ./... && go test ./...`。
-- **⑥ 边界**：落点 `internal/queue`（影子车道 + 证据 kind）、`internal/httpapi`（提交面）、`internal/pgstore`（车道计数 + 证据）。不碰 `plan` 的预算与复用口径。
+> - `ORCH-V2-P2B-SHADOW-JOB`（`I-V25.P4`）✅ 2026-12-01：同上（显式提交才生成影子任务；**不做**自动影子，开关仍关）。
 
 #### 2026-11-30 v2.0 门禁任务单（已收口）
 
@@ -40,7 +31,7 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 
 > `ORCH-CI-GATES` 已 ✅（2026-11-13），原文与施工记录在归档「2026-11-13 收口」节，索引见归档顶部检索表。
 
-**其余无未做 / 挂起 / 外部依赖项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET` 同日收口并移入 2026-12 归档，`ORCH-V2-P2B-SHADOW-JOB` 待做；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
+**其余无未做 / 挂起 / 外部依赖项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET` 与 `ORCH-V2-P2B-SHADOW-JOB` 同日收口并移入 2026-12 归档；`I-V40.P3` 的挂起另立单登记；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
 
 ## 二、跨仓指针（不在本仓，勿双写）
 

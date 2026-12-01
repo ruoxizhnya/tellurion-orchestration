@@ -141,8 +141,14 @@ func (r RunRecord) Clone() RunRecord {
 type ListFilter struct {
 	Status       RunStatus
 	ResultStatus ResultStatus
-	Limit        int
-	Before       time.Time
+	// Priority 是**精确**优先级过滤（nil = 不过滤）。
+	//
+	// 它存在的唯一理由是影子车道：影子任务用保留优先级 `ShadowPriority` 标识，
+	// 要数「影子里还压着多少」只能按优先级点查。不要用它做「范围查询」——排序
+	// 仍是 created_at 降序，与优先级无关。
+	Priority *int
+	Limit    int
+	Before   time.Time
 }
 
 // WorkerStatus 是 worker 生命周期（active → draining → offline）。

@@ -129,6 +129,29 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
   `{parent_job_id, kind, status, plan_hash, total, budget:{…}, idempotent_replay?}`。
 - 复用**不改计划身份**：命中项仍占一个汇总单元（`total` 含它、`children` 含它、`plan_hash` 与缓存状态无关），所以重放同一请求拿回同一父记录。
 
+### 影子任务（显式提交，v2 `I-V25.P4`，2026-12-01）
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/runs/shadow` | 排出一条影子对照任务（候选 run 在基线口径下复跑）+ `kind=shadow` 证据 |
+
+**请求形状**（四组坐标缺一即 400 `invalid_params`；`run_spec` 必须是**已按基线口径锁好**的候选参数，口径由 core 的 `ShadowSpec` 决定，本仓只搬运）：
+
+```json
+{
+  "idempotency_key": "…",
+  "run_spec": { "…候选 RunSpec…": "…" },
+  "baseline": { "run_id": "…", "run_spec_hash": "…" },
+  "shadow_spec_hash": "…",
+  "max_attempts": 3
+}
+```
+
+- 影子 run：`priority = ShadowPriority`（保留低优先级车道）、**无** `parent_job_id`、幂等键加 `shadow:` 前缀 ⇒ 不进任何父汇总、不抢主任务领取顺序、不占主车道深度（见 ADR 0004）。
+- 响应：新建 **202**、幂等重放 **200**，体为 `{run_id, status, priority, shadow_spec_hash, evidence_id, idempotent_replay?}`。
+- 影子车道满 ⇒ **429 `shadow_lane_full`**（只影响影子；主任务照常提交，退避重试即可）。
+- **不做自动影子**：只有这条端点被显式调用才生成影子任务；自动影子属 P2b（需 P2a 通过 + 动态选包 ADR Accepted）。
+
 ### 算力
 
 | 方法 | 路径 | 用途 |
@@ -328,7 +351,8 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 | `provenance_not_found` | 404 | job 终态 `failed` / `cancelled` 且从未写 provenance（如路由拒绝 / 从未跑到写留痕那一步） | 读 job 的 `error`；不重试读取 |
 | `provenance_missing` | 500 | 终态为 `completed` / `invalid` 却查不到 `run_artifacts`（数据完整性破坏） | 告警；**不得**当成功使用 |
 | `rate_limited` | 429 | 同一调用方身份的令牌桶耗尽（默认 50 rps / 突发 200；探针豁免） | 按 `Retry-After` 退避重试；不并发重打 |
-| `queue_full` | 429 | 待领取深度达上限（含父作业逐条入队子 run 时） | 按 `Retry-After` 退避重试；父记录保留，重放同一请求按幂等键补齐；**不 silently 丢弃** |
+| `queue_full` | 429 | 待领取深度达上限（含父作业逐条入队子 run 时）；**不含**影子车道 | 按 `Retry-After` 退避重试；父记录保留，重放同一请求按幂等键补齐；**不 silently 丢弃** |
+| `shadow_lane_full` | 429 | 影子车道待领取达上限（`MaxShadowPending`，默认 64）。**主车道不受影响**，主车道满也不影响影子 | 退避后重试；不要把它当 `queue_full` 处理（主任务没有被挡住） |
 | `budget_exceeded` | 422 | 网格搜索：`required = planned - reused` 超过声明的 `budget.max_evaluations`（硬闸，整单拒绝） | **不要原样重试**：缩网格 / 提预算 / 等既有结论变暖；报文带 `budget` 判决（`required` / `reused` / `conflicted` / `caliber_mismatches`） |
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |

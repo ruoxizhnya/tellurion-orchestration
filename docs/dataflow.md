@@ -132,3 +132,27 @@ POST /api/runs/grid {base_run_spec, grid, budget, caliber, idempotency_key}
 | `CompleteFromCache` 遇到已被领取的行 | 缓存想覆盖一次在飞的执行 | `ErrInvalidTransition`：只有 attempts=0、无 owner、无 started_at 的 pending 行可收尾 |
 | 复用后父汇总滞后 | 父记录看起来一个都没跑完 | 提交路径末尾 `SyncSummary`；命中格子立即计入 `completed` |
 | 证据写失败 | 子 run 已收尾但无复用坐标 | 返回 500（报文点名 run id，与 `evidence_not_stored` 同口径）；重放同一请求由「同 kind 同载荷跳过」补齐，不重复留痕 |
+
+## 7. 影子任务：只显式提交，不干扰主任务（`I-V25.P4`，2026-12-01）
+
+```
+POST /api/runs/shadow {idempotency_key, run_spec, baseline{run_id, run_spec_hash}, shadow_spec_hash}
+   │
+   ├─① queue.ShadowService.Submit
+   │    ├─ 校验四组坐标（候选 run_spec / 基线 run 身份 / 口径锁指纹 / 幂等键）
+   │    ├─ Enqueue(priority=ShadowPriority, parent_job_id="", key="shadow:<key>")
+   │    │    └─ 影子车道满 ⇒ ErrShadowLaneFull（**不占**主车道深度）
+   │    └─ 落 `kind=shadow` 证据（candidate_run_id + baseline_run_id + baseline_run_spec_hash + shadow_spec_hash）
+   │
+   └─② 之后走普通领取：Claim 按 priority DESC ⇒ 主车道还有 pending 时影子不会被领
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| 坐标不全 | 对照无法成立 | 400 `invalid_params`（缺哪项点哪项） |
+| 影子车道满 | 影子排不进去 | 429 `shadow_lane_full`；**主任务不受影响**，退避后重试 |
+| 主车道满 | 主任务排不进去 | 主车道深度不含影子 ⇒ 影子排队**不会**让主任务撞 `ErrQueueFull` |
+| 影子上还挂着父 | 会混进父汇总（结果被污染） | `ShadowService` 检测到 `parent_job_id` 非空即报错（队列不许替调用方塞父） |
+| 同键重放 | 重复留痕 | 幂等键回同一行；证据按「同 kind 同载荷」跳过 |
+| 证据写失败 | 影子已入队但无对照坐标 | 原样上抛 500；重放补齐 |
+| 影子跑失败 | 与主任务一样 | `max_attempts` 重试，耗尽后 `failed` + `error_message`（`attempts_exhausted` 文案），可经 `GET /api/runs/jobs/{id}` 查到——本仓无告警通道，可查即「告警面」 |

@@ -35,7 +35,10 @@ type MemoryOptions struct {
 	// NewID 生成 run id（默认 32 位十六进制随机串）。
 	NewID func() string
 	// MaxQueueDepth 是 pending 行数上限（默认 DefaultMaxQueueDepth）。
+	// **不计影子车道**：影子任务另有自己的上限（MaxShadowPending）。
 	MaxQueueDepth int
+	// MaxShadowPending 是影子车道的 pending 上限（默认 DefaultMaxShadowPending）。
+	MaxShadowPending int
 	// DefaultMaxAttempts 是未指定 max_attempts 时的取值（默认 DefaultMaxAttempts）。
 	DefaultMaxAttempts int
 	// Workers 是 Claim 时用来判 drain 的注册表；nil 表示单机装配、不做 drain 检查。
@@ -50,14 +53,15 @@ type MemoryOptions struct {
 // 并发安全：单锁；所有对外的读写都拷贝出/入（RunRecord.Clone），调用方拿到
 // 的行与库内行不共享底层数组。
 type Memory struct {
-	mu       sync.Mutex
-	jobs     map[string]*RunRecord
-	byKey    map[string]string // idempotency_key → run id
-	now      func() time.Time
-	newID    func() string
-	maxDepth int
-	maxAtt   int
-	workers  WorkerRegistry
+	mu        sync.Mutex
+	jobs      map[string]*RunRecord
+	byKey     map[string]string // idempotency_key → run id
+	now       func() time.Time
+	newID     func() string
+	maxDepth  int
+	maxShadow int
+	maxAtt    int
+	workers   WorkerRegistry
 }
 
 // 编译期断言：Memory 必须满足 JobQueue 的**全部**方法。
@@ -78,13 +82,14 @@ func NewMemory(opts ...MemoryOptions) *Memory {
 		o = opts[0]
 	}
 	m := &Memory{
-		jobs:     make(map[string]*RunRecord),
-		byKey:    make(map[string]string),
-		now:      o.Now,
-		newID:    o.NewID,
-		maxDepth: ResolveQueueDepth(o.MaxQueueDepth),
-		maxAtt:   ResolveMaxAttempts(o.DefaultMaxAttempts, 0),
-		workers:  o.Workers,
+		jobs:      make(map[string]*RunRecord),
+		byKey:     make(map[string]string),
+		now:       o.Now,
+		newID:     o.NewID,
+		maxDepth:  ResolveQueueDepth(o.MaxQueueDepth),
+		maxShadow: ResolveShadowLaneDepth(o.MaxShadowPending),
+		maxAtt:    ResolveMaxAttempts(o.DefaultMaxAttempts, 0),
+		workers:   o.Workers,
 	}
 	if m.now == nil {
 		m.now = time.Now
@@ -167,7 +172,13 @@ func (m *Memory) Enqueue(ctx context.Context, rec *RunRecord) (*RunRecord, bool,
 		out := existing.Clone()
 		return &out, false, nil
 	}
-	if m.pendingLocked() >= m.maxDepth {
+	if IsShadowPriority(rec.Priority) {
+		// 影子车道不占主车道深度（主任务不会因为影子排队而被 ErrQueueFull 挡住），
+		// 但影子自己有自己的上限：否则一个持续提交影子的调用方能把库塞满。
+		if m.shadowPendingLocked() >= m.maxShadow {
+			return nil, false, fmt.Errorf("%w: shadow lane pending reached %d", ErrShadowLaneFull, m.maxShadow)
+		}
+	} else if m.pendingLocked() >= m.maxDepth {
 		return nil, false, fmt.Errorf("%w: pending depth reached %d", ErrQueueFull, m.maxDepth)
 	}
 
@@ -507,6 +518,9 @@ func (m *Memory) List(ctx context.Context, filter ListFilter) ([]*RunRecord, err
 		if filter.ResultStatus != "" && r.ResultStatus != filter.ResultStatus {
 			continue
 		}
+		if filter.Priority != nil && r.Priority != *filter.Priority {
+			continue
+		}
 		if !filter.Before.IsZero() && !r.CreatedAt.Before(filter.Before) {
 			continue
 		}
@@ -627,10 +641,22 @@ func (m *Memory) checkLeaseLocked(row *RunRecord, workerID string) error {
 }
 
 // pendingLocked 统计 pending 行数。调用方必须持锁。
+// pendingLocked 数**主车道**的 pending 行（影子车道另算）。调用方必须已持锁。
 func (m *Memory) pendingLocked() int {
 	n := 0
 	for _, r := range m.jobs {
-		if r.Status == RunPending {
+		if r.Status == RunPending && !IsShadowPriority(r.Priority) {
+			n++
+		}
+	}
+	return n
+}
+
+// shadowPendingLocked 数影子车道的 pending 行。调用方必须已持锁。
+func (m *Memory) shadowPendingLocked() int {
+	n := 0
+	for _, r := range m.jobs {
+		if r.Status == RunPending && IsShadowPriority(r.Priority) {
 			n++
 		}
 	}

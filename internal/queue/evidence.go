@@ -41,6 +41,9 @@ const (
 	// 同一求值身份出现过两个不同 artifact_hash ⇒ 引擎不确定性，本次不复用。
 	// 两个（或更多）来源与指纹全部落账——只报错不留账，事后查不出是哪两次跑的。
 	EvidenceKindReuseConflict EvidenceKind = "reuse_conflict"
+	// EvidenceKindShadow 是影子任务的对照证据（I-V25.P4）：候选（影子）run 身份 +
+	// 基线 run 身份 + 口径锁指纹。本仓只记录坐标，不做 Δ 判定。
+	EvidenceKindShadow EvidenceKind = "shadow"
 )
 
 // EvidenceRecord 是 `run.run_evidence` 的一行。
@@ -152,6 +155,8 @@ func validateEvidencePayload(kind EvidenceKind, runID, parentRunID string, obj m
 		return validateReusePayload(runID, obj)
 	case EvidenceKindReuseConflict:
 		return validateReuseConflictPayload(obj)
+	case EvidenceKindShadow:
+		return validateShadowPayload(runID, obj)
 	default:
 		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, kind)
 	}
@@ -234,6 +239,25 @@ func validateReuseConflictPayload(obj map[string]json.RawMessage) error {
 	}
 	if len(distinct) < 2 {
 		return fmt.Errorf("%w: reuse conflict requires at least two distinct result hashes", ErrInvalidInput)
+	}
+	return nil
+}
+
+// validateShadowPayload 钉住影子证据：影子 run 自身 + 基线身份 + 口径锁指纹。
+//
+// `candidate_run_id` 必须等于证据主体（影子 run），与相关性证据同一条自洽判据。
+// 基线不是「父」：影子任务不挂在父计划下（ADR 0004），所以不用 ParentRunID。
+func validateShadowPayload(runID string, obj map[string]json.RawMessage) error {
+	if err := requireText(obj, "candidate_run_id"); err != nil {
+		return err
+	}
+	if got := textValue(obj, "candidate_run_id"); got != runID {
+		return fmt.Errorf("%w: candidate_run_id %q does not match evidence run_id %q", ErrInvalidInput, got, runID)
+	}
+	for _, key := range []string{"baseline_run_id", "baseline_run_spec_hash", "shadow_spec_hash"} {
+		if err := requireText(obj, key); err != nil {
+			return err
+		}
 	}
 	return nil
 }

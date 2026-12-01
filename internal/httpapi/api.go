@@ -38,6 +38,7 @@ type Server struct {
 	evidence    queue.EvidenceStore
 	reuse       queue.ReuseIndex
 	replays     *replay.Service
+	shadow      *queue.ShadowService
 	correlation CorrelationRunner
 	authorizer  Authorizer
 	limiter     *rateLimiter
@@ -170,6 +171,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.parentStore != nil {
 		s.psvc = parents.New(s.parentStore, s.q, parents.Options{Reuse: s.reuse, Evidence: s.evidence})
 	}
+	// 影子提交面没有证据门就没有「对照」可言：装配了证据就一并可用（显式提交才生成，
+	// 不存在自动影子的开关，所以不需要额外的装配项）。
+	if s.evidence != nil {
+		s.shadow = queue.NewShadowService(s.q, s.evidence)
+	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
 	s.mux.HandleFunc("GET /api/runs/jobs/{id}", s.guarded(s.get))
@@ -178,6 +184,9 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		s.mux.HandleFunc("POST /api/runs/parents", s.guarded(s.submitParent))
 		s.mux.HandleFunc("GET /api/runs/parents/{id}", s.guarded(s.getParent))
 		s.mux.HandleFunc("POST /api/runs/grid", s.guarded(s.submitGrid))
+	}
+	if s.shadow != nil {
+		s.mux.HandleFunc("POST /api/runs/shadow", s.guarded(s.submitShadow))
 	}
 	if s.replays != nil {
 		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))
@@ -450,6 +459,9 @@ func classify(err error) (int, string) {
 		return http.StatusConflict, "idempotency_conflict"
 	case errors.Is(err, queue.ErrQueueFull):
 		return http.StatusTooManyRequests, "queue_full"
+	case errors.Is(err, queue.ErrShadowLaneFull):
+		// 影子车道满只影响影子：主任务不受影响，调用方退避重试即可。
+		return http.StatusTooManyRequests, "shadow_lane_full"
 	case errors.Is(err, queue.ErrInvalidTransition):
 		return http.StatusConflict, "invalid_transition"
 	case errors.Is(err, queue.ErrLeaseLost):

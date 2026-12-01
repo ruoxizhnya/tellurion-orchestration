@@ -228,20 +228,30 @@ var migrations = []string{
 	`CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx
 		ON run.evidence_attempts (run_id, created_at ASC, attempt_id ASC)`,
 
-	// ── 2026-12-01 v2 网格预算/复用（I-V24.P6）━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+	// ── 2026-12-01 v2 证据词表：复用 + 影子（I-V24.P6 / I-V25.P4）━━━━━━━━━━━
 	//
-	// `run.run_evidence.kind` 的词表扩两项：`reuse`（命中既有结论）、
-	// `reuse_conflict`（同身份多指纹的冲突留证）。
-	// 约束是建表时内联的，PG 自动命名 `run_evidence_kind_check`；改词表只能
-	// 先删后加（迁移只前滚，不改上面 CREATE TABLE 的原文）。
+	// 一次扩到现在全部的词表：`reuse`（命中既有结论）、`reuse_conflict`（同身份
+	// 多指纹的冲突留证）、`shadow`（影子对照坐标）。
+	//
+	// **只有这一对**（先是 `reuse` 版再补一对 `shadow` 版是错的）：本仓迁移没有
+	// 版本表、每次启动**整体重放**（docs/db-schema.md §4），所以任何一版较窄的
+	// CHECK 都会在「库里已有更宽词表写进来的行」时把后续启动全部卡死——实测：
+	// 先跑过 `shadow` 版之后，重放 `reuse` 版那一条会在 ADD CONSTRAINT 上
+	// 报 `is violated by some row`，服务再也起不来。词表只能往**最终形态**加，
+	// 不能留中间态。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
 	`ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_check
-		CHECK (kind IN ('replay','correlation','reuse','reuse_conflict'))`,
+		CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow'))`,
 
 	// 复用查询的驱动键：按 canonical RunSpec 的 hash 找「同一次求值」的历史结论。
 	// 没有它，`run_artifacts` 的联表只能全表扫 backtest_jobs。
 	`CREATE INDEX IF NOT EXISTS backtest_jobs_request_hash_idx
 		ON run.backtest_jobs (request_hash)`,
+
+	// 影子车道的点查：`Enqueue` 数影子深度、`List` 按保留优先级筛都走
+	// `(priority, status)`。不建索引的话影子深度检查会退化成全表扫。
+	`CREATE INDEX IF NOT EXISTS backtest_jobs_priority_status_idx
+		ON run.backtest_jobs (priority, status)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

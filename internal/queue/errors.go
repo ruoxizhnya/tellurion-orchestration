@@ -38,4 +38,8 @@ var (
 	// 却给出不同 artifact_hash）。这不是「选哪条」的问题，而是引擎对同身份不具
 	// 确定性——复用必须拒绝，否则缓存会把不确定的结果当成可复现的结论。
 	ErrReuseConflict = errors.New("queue: reuse conflict")
+	// ErrShadowLaneFull 是影子车道的 pending 达上限。**不是** ErrQueueFull：
+	// 主车道深度不含影子行，所以影子满了不影响主任务提交，反之亦然
+	// （docs/adr/0004-shadow-lane-isolation.md）。
+	ErrShadowLaneFull = errors.New("queue: shadow lane full")
 )

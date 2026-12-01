@@ -94,14 +94,24 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx ON run.evidence_attempts") {
 		t.Fatal("evidence_attempts run_id index is missing")
 	}
-	// I-V24.P6：证据词表要在**库侧**放行复用两种 kind（Go 侧校验不能代替库侧约束，
-	// 否则手写库的记录会绕过门禁）。
-	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict'))") {
-		t.Fatal("run_evidence kind allowlist must include reuse and reuse_conflict")
+	// I-V24.P6 / I-V25.P4：证据词表要在**库侧**放行 reuse / reuse_conflict / shadow
+	//（Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow")
+	}
+	// 词表只能有**最终形态**这一版：迁移每启动重放一遍，若还留着更窄的中间态
+	// （比如只到 reuse 的那一版），库里已有 shadow 行时重放会在 ADD CONSTRAINT 上
+	// 报 `is violated by some row`，服务起不来。
+	if n := strings.Count(normalized, "ADD CONSTRAINT run_evidence_kind_check"); n != 1 {
+		t.Fatalf("run_evidence kind CHECK is added %d times, want exactly 1 (narrower intermediate vocabularies break replay)", n)
 	}
 	// 复用查询的驱动键：按 request_hash 找同一次求值的历史结论。
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS backtest_jobs_request_hash_idx ON run.backtest_jobs") {
 		t.Fatal("backtest_jobs.request_hash index is missing")
+	}
+	// 影子车道的点查键（深度检查 + 优先级过滤）。
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS backtest_jobs_priority_status_idx ON run.backtest_jobs") {
+		t.Fatal("backtest_jobs (priority, status) index is missing")
 	}
 }
 

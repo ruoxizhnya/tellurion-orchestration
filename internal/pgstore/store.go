@@ -106,8 +106,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 // Options 是两个 port 实现共享的装配项。零值即默认，默认值的解析与内存实现共用
 // queue.ResolveQueueDepth / ResolveMaxAttempts。
 type Options struct {
-	// MaxQueueDepth 是 pending 深度上限（<=0 = DefaultMaxQueueDepth）。
+	// MaxQueueDepth 是 pending 深度上限（<=0 = DefaultMaxQueueDepth）。**不计影子车道**。
 	MaxQueueDepth int
+	// MaxShadowPending 是影子车道的 pending 上限（<=0 = DefaultMaxShadowPending）。
+	MaxShadowPending int
 	// DefaultMaxAttempts 是未指定 max_attempts 时的取值（<=0 = DefaultMaxAttempts）。
 	DefaultMaxAttempts int
 }
@@ -117,10 +119,11 @@ type Options struct {
 // workers 为 nil 时不校验注册表（单机装配允许不建注册表）；非 nil 时**已注册且
 // 非 active** 的 worker 被拒——与内存实现同一条口径。
 type Queue struct {
-	pool     *pgxpool.Pool
-	maxDepth int
-	maxAtt   int
-	workers  queue.WorkerRegistry
+	pool      *pgxpool.Pool
+	maxDepth  int
+	maxShadow int
+	maxAtt    int
+	workers   queue.WorkerRegistry
 }
 
 // Registry 是 queue.WorkerRegistry 的 PostgreSQL 实现。
@@ -147,10 +150,11 @@ func (s *Store) Queue(reg *Registry, opts Options) *Queue {
 		workers = reg
 	}
 	return &Queue{
-		pool:     s.pool,
-		maxDepth: queue.ResolveQueueDepth(opts.MaxQueueDepth),
-		maxAtt:   opts.DefaultMaxAttempts,
-		workers:  workers,
+		pool:      s.pool,
+		maxDepth:  queue.ResolveQueueDepth(opts.MaxQueueDepth),
+		maxShadow: queue.ResolveShadowLaneDepth(opts.MaxShadowPending),
+		maxAtt:    opts.DefaultMaxAttempts,
+		workers:   workers,
 	}
 }
 
@@ -258,6 +262,17 @@ func nullableInt(n int) any {
 		return nil
 	}
 	return n
+}
+
+// nullableIntPtr 把 nil 指针转成 SQL NULL，非 nil 原样取值。
+//
+// 与 nullableInt 的区别：这里 0 是**有效值**（优先级 0 是常规默认档），不能用
+// 「0 = 未设置」的约定——那会把「筛优先级 0」变成「不筛」。
+func nullableIntPtr(n *int) any {
+	if n == nil {
+		return nil
+	}
+	return *n
 }
 
 func isUniqueViolation(err error) bool {

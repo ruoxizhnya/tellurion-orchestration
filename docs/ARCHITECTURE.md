@@ -150,6 +150,12 @@ type CacheCompleter interface {
 type ReuseIndex interface {
     FindReuse(ctx context.Context, identity EvaluationIdentity) (ReuseLookup, error)
 }
+
+// 影子车道（I-V25.P4，ADR 0004）**不是**新 port：它只选了冻结面的既有语义——
+//   - 保留优先级 ShadowPriority（-1<<20，低于任何常规任务）⇒ Claim 永远排在主任务之后；
+//   - parent_job_id 恒空 ⇒ 结构上进不了任何父汇总；
+//   - Enqueue 的主车道深度不计影子行，影子另有 MaxShadowPending，满则 ErrShadowLaneFull。
+// 因此 Enqueue 多了一个「按保留优先级分流」的分支，方法集与其余语义一字未改。
 ```
 
 | 方法 | 今天 | 契约位 | 错误语义（本表冻结） | 版本策略 |
