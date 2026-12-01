@@ -290,6 +290,48 @@ func TestSubmitParent_WalkForwardWithoutSignerIs503(t *testing.T) {
 	}
 }
 
+// TestSubmitParent_WalkForwardRequiresPurgeEmbargo 钉住「缺隔离带即 400」：
+// 缺键、两项皆 0、任一为负都要在收单前拒，且报文点名 `purge_embargo`。
+//
+// 这三条最容易退化成「按 0 跑」：`purge_embargo` 是结构体指针，少了它 deref 会
+// panic（变 500），而「两项皆 0」在切窗上完全合法（只是没有隔离带）。两者都必须在
+// 契约的 Validate 里被判，不能靠下游走运。
+func TestSubmitParent_WalkForwardRequiresPurgeEmbargo(t *testing.T) {
+	s, jobs, _ := newParentServer(t)
+	days := make([]string, 10)
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := range days {
+		days[i] = start.AddDate(0, 0, i).Format(plan.DateLayout)
+	}
+	daysJSON, err := json.Marshal(days)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := map[string]string{
+		"缺键":    "",
+		"两项皆 0": `,"purge_embargo":{"purge_days":0,"embargo_days":0}`,
+		"purge 为负": `,"purge_embargo":{"purge_days":-1,"embargo_days":2}`,
+	}
+	for name, fragment := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"idempotency_key":"wf-gap","kind":"walkforward","walkforward":{
+				"base_run_spec":%s,
+				"windows":{"train_days":3,"test_days":2,"step_days":2}%s,
+				"trading_days":%s}}`, parentBaseSpec, fragment, daysJSON)
+			code, resp := do(t, s, "POST", "/api/runs/parents", body)
+			if code != http.StatusBadRequest || !contains(resp, "purge_embargo") {
+				t.Fatalf("status = %d body = %s, want 400 且点名 purge_embargo", code, resp)
+			}
+		})
+	}
+
+	// 三次都被拒：不该有半截父作业入队。
+	if kids, err := jobs.ListChildren(t.Context(), "parent-fixed"); err == nil && len(kids) != 0 {
+		t.Fatalf("被拒的提交不该入队，得到 %d 条子 run", len(kids))
+	}
+}
+
 // TestWalkForwardWindowsTriState 钉住 contracts v0.17.0 AD-5 的三态窗口：
 // 省略 = 按默认（250/60/60）；显式 0 = 400 且点名是哪个窗口；正常值 = 逐字段
 // 进到子 run 的 run spec。
