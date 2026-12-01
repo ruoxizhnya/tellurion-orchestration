@@ -30,6 +30,19 @@ const (
 	maxResponseBytes = 1 << 20
 	// backtestPath 是 core 的回测入口（tellurion:cmd/analysis 注册的路径）。
 	backtestPath = "/api/backtest"
+
+	// idempotencyKeyHeader 是 core 的幂等入口（`cmd/analysis/backtest_idempotency.go`）：
+	// 同键 + 同口径 ⇒ 同一个 run；同键 + 不同口径 ⇒ 409 `idempotency_conflict`。
+	idempotencyKeyHeader = "Idempotency-Key"
+	// idempotentReplayHeader 是「本次响应是重放」的标记（core 两条腿都带）。
+	// 同步腿的 body 是冻结契约，只能靠这个头区分「新跑」与「拿到上次结果」。
+	idempotentReplayHeader = "Idempotent-Replay"
+	// idempotencyKeyPrefix 给技能宿主的键一个用途命名空间，与 core 自己的
+	// `core-backtest:<key>` 同一风格：同一个 core 实例还接别的提交方，裸键会互撞。
+	idempotencyKeyPrefix = "skill-job:"
+	// maxIdempotencyKeyLen 是 core 的键长上限（超长 → 400 `invalid_idempotency_key`）。
+	// 本仓的键 = 前缀 10 + 32 位 job id = 42，永远在界内。
+	maxIdempotencyKeyLen = 100
 )
 
 // Options 是客户端的可注入项。
@@ -81,6 +94,16 @@ func New(baseURL string, opts ...Options) (*Client, error) {
 	}, nil
 }
 
+// IdempotencyKeyFor 返回一条技能 job 发给 core 的幂等键。
+//
+// 键的身份是 **job id**，不是调用方声明的 `idempotency_key`：同一个 job 的每一次
+// 重试都是同一件事（行不换、锁定参数不换），而调用方的 key 只是提交面去重用。
+//
+// 前缀 `skill-job:` 与 core 异步腿的 `core-backtest:<key>` 同一风格——core 侧同一
+// 实例还接别的提交方，裸键会互撞；core 对键做的是「同键同口径 = 同一个 run」，
+// 撞键就是两次无关的执行被判成重放。
+func IdempotencyKeyFor(jobID string) string { return idempotencyKeyPrefix + jobID }
+
 // Execute 见 queue.SkillExecutor 的契约注释。
 //
 // 关键一条：`locked_params` 用技能行上的**原字节**注入，不重新编码。重新编码会
@@ -106,6 +129,12 @@ func (c *Client) Execute(ctx context.Context, job queue.SkillJob) (queue.SkillOu
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	// 幂等键：让「重试」不等于「重复建 run」。key 由 job id 派生，重试之间恒定
+	// （见 IdempotencyKeyFor）。行上没有 id 只可能来自被写坏的行，此时不带键——
+	// 与「不带键的旧行为」相比不会更糟，而伪造一个键会把无关执行粘在一起。
+	if key := IdempotencyKeyFor(job.ID); job.ID != "" && len(key) <= maxIdempotencyKeyLen {
+		req.Header.Set(idempotencyKeyHeader, key)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -124,7 +153,12 @@ func (c *Client) Execute(ctx context.Context, job queue.SkillJob) (queue.SkillOu
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return queue.SkillOutcome{}, upstreamFailure(resp.StatusCode, raw)
 	}
-	return parseOutcome(resp.StatusCode, raw)
+	return parseOutcome(resp.StatusCode, raw, isReplay(resp.Header.Get(idempotentReplayHeader)))
+}
+
+// isReplay 解析 core 的重放标记（`Idempotent-Replay: true`）。
+func isReplay(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "true")
 }
 
 // upstreamFailure 把非 2xx 归成执行失败。可重试 = 408 / 429 / 5xx。
@@ -173,7 +207,7 @@ func upstreamCodeAndMessage(status int, raw []byte) (string, string) {
 //
 // 2xx 但没有 id 视为**不可重试**失败：重试可能再造一个 core run，而这条结论又
 // 无法挂到任何 run 上（证据缺一维）。
-func parseOutcome(status int, raw []byte) (queue.SkillOutcome, error) {
+func parseOutcome(status int, raw []byte, replay bool) (queue.SkillOutcome, error) {
 	var body struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
@@ -191,9 +225,9 @@ func parseOutcome(status int, raw []byte) (queue.SkillOutcome, error) {
 	}
 	switch strings.TrimSpace(body.Status) {
 	case "", "completed", "ok":
-		return queue.SkillOutcome{ResultStatus: queue.ResultCompleted, CoreRunID: body.ID}, nil
+		return queue.SkillOutcome{ResultStatus: queue.ResultCompleted, CoreRunID: body.ID, Replayed: replay}, nil
 	case "invalid":
-		return queue.SkillOutcome{ResultStatus: queue.ResultInvalid, CoreRunID: body.ID}, nil
+		return queue.SkillOutcome{ResultStatus: queue.ResultInvalid, CoreRunID: body.ID, Replayed: replay}, nil
 	default:
 		// `failed` 等：对端跑完了但结论是失败。重试同一份输入不会改变结论。
 		return queue.SkillOutcome{}, &queue.SkillExecError{

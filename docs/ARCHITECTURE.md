@@ -477,4 +477,5 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **执行只经 core 的既有 API**：宿主把行上的 `locked_params`（**原字节**）与调用方给的 `backtest` 请求体拼成 core 的 `POST /api/backtest` 请求（`contracts.BacktestRequest` + API 层 `market` / `locked_params`）。contracts 无新增形状，本仓也不镜像 `SkillSpec`。
 - **行即证据**：技能名 / 版本、`locked_params_raw` + hash、`submitted_by`、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code`、`core_run_id`。**不写** `run.run_evidence`：那张表的主体外键指向 `run.backtest_jobs`，技能行不在其中，写证据只能伪造主体。取舍与**重开条件**（等 `run_evidence` 支持 `subject_kind` / `subject_id` 时合并）见 [`adr/0005`](adr/0005-skill-host-execution.md)。
 - **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配）。
-- **已知代价**：core 的 `POST /api/backtest` 不认 `Idempotency-Key`，重试可能重复创建 core run（ADR 0005 记入「代价」）；告警只有进程日志。
+- **幂等**：每次执行都带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试撞上的是重放而不是新建；`Idempotent-Replay: true` 由宿主记日志。残余只在 core 同步腿的内存表跨重启时（ADR 0005「代价」）。
+- **已知代价**：告警只有进程日志（与主队列 `attempts_exhausted` 同处置：可查即告警面）；core 同步腿的幂等表为进程内存，重启后紧接着的那次重试仍可能建出第二个 run（识别面 = 行上 `attempts` + 告警，补齐归属 core）。

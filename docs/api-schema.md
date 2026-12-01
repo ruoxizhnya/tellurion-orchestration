@@ -192,6 +192,10 @@ verified-by: I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `
 | 其余 4xx（含 core 的三种锁定码） | 不可重试：立即 `failed` + `failure_kind=non_retryable`，`error_code` 原样保留 + 告警 |
 | 2xx 但无 `id` | 不可重试 `core_response_invalid`（重试可能再造一个 core run，而结论无处可挂） |
 
+**幂等**（core `c05784a` 起）：宿主每次调用都带 `Idempotency-Key: skill-job:<job_id>`，重试之间恒定。同键同口径 ⇒ core 回**同一个 run**（响应头 `Idempotent-Replay: true`，宿主记日志）；同键不同口径 ⇒ 409 `idempotency_conflict`（本仓按不可重试落 `failed`，码原样保留）。因此「第一次失败、第二次成功」不会变成两条 core run——判据 `go test ./internal/coreskill -run TestHostRetryCreatesSingleCoreRun`。
+
+> 边界：core **同步腿**的幂等表只在进程内存（24h TTL），core 重启 / 多副本时同键仍会再跑一次；本仓的重试窗口由 `max_attempts` + 宿主租约界定，行上的 `attempts` 与告警是这种残余的识别面（ADR 0005「代价」）。
+
 > `CORE_BACKTEST_URL` 未配置时这**两条路由都不注册**（404）——没有执行端就没有任务面。
 
 ### 算力

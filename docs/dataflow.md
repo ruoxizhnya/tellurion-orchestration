@@ -172,6 +172,7 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
    ├─③ 宿主 loop（仅 CORE_BACKTEST_URL 非空时启动，默认 1s 一轮）
    │    ├─ ClaimSkill（FOR UPDATE SKIP LOCKED；外部 JobQueue.Claim 看不见这行）
    │    ├─ coreskill.Execute：{"locked_params":<原字节>,<backtest 去前导 '{'>}
+   │    │    ├─ 头 Idempotency-Key: skill-job:<job_id>（重试之间恒定）
    │    │    └─ POST {CORE_BACKTEST_URL}/api/backtest（core 侧再过自己的锁定闸门）
    │    └─ 分类写回：
    │         ├─ 2xx + id → completed（result_status 取 core 的 status）+ core_run_id
@@ -190,5 +191,5 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
 | 宿主进程崩溃 | 行卡在 running | 租约到期后回收：回 pending（budget-1）或 failed |
 | 2xx 却无 `id` | 结论无法挂到任何 core run | `failed` + `core_response_invalid`（**不重试**：重试可能再造一个 core run） |
 | 未配置 `CORE_BACKTEST_URL` | 没人执行 | 两条路由都不注册（404）+ 不起宿主；回收跳过 |
-| 重试导致 core 重复建 run | core 不认 `Idempotency-Key` | 已知代价，记录在 ADR 0005；行上 `attempts` 与告警可查 |
+| 重试导致 core 重复建 run | 已消除（2026-12-01） | `Idempotency-Key: skill-job:<job_id>` + core 的幂等入口：第二次是重放（`Idempotent-Replay: true`）。残余只在 core **同步腿内存表**跨重启时（ADR 0005「代价」） |
 

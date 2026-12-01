@@ -158,6 +158,12 @@ type SkillOutcome struct {
 	ResultStatus ResultStatus
 	// CoreRunID 是对端 run 的 id——「这次技能执行落在哪个 core run」的答案。
 	CoreRunID string
+	// Replayed 表示 core 明确回了「本次响应是重放」（`Idempotent-Replay: true`）：
+	// 说明**更早的那次尝试**已经建出了这个 run，本次没有再跑一遍。
+	//
+	// 它不是结论的一部分（结果仍是那次 run 的结果），只用于留痕与排障：行上的
+	// `core_run_id` 与上一次尝试相同，就是「重试没有变成重复建 run」的现场。
+	Replayed bool
 }
 
 // Validate 检查执行结论的可落库性。
@@ -343,6 +349,11 @@ func (h *SkillHost) RunOnce(ctx context.Context) (bool, error) {
 			// 执行端「成功」但拿不出 core run id：这条结论不可落库（证据缺一维）。
 			execErr = &SkillExecError{Code: "executor_invalid_outcome", Message: err.Error()}
 		} else {
+			if outcome.Replayed {
+				// 上一次尝试其实已经建出了 run（只是没收到响应），本次是重放：
+				// 记一行日志，排障时能对上「为什么 attempts>0 却只有一个 core run」。
+				log.Printf("skill host: job %s completed from a core replay (run %s)", job.ID, outcome.CoreRunID)
+			}
 			return true, h.store.CompleteSkill(ctx, job.ID, h.worker, outcome)
 		}
 	}

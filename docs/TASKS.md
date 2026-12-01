@@ -44,14 +44,15 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 - 宿主回路 `queue.SkillHost`（领取 → 执行 → 写回）：可重试回 `pending`、耗尽 `failed` + `attempts_exhausted` + 告警；对端明确拒绝立即 `failed` + 原码 + 告警。
 - 执行端 `internal/coreskill`：字节拼接保证 `locked_params` 逐字节下发（不改值、不补默认）；core 的 400 三码原样回传。
 - 任务面 `POST /api/runs/skills`（202/200/400/409）+ `GET /api/runs/skills/{id}`（200/404），与既有 runs 端点同级鉴权 + 限流，提交人落 `submitted_by`。
+- 幂等：每次执行带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试是**重放**而不是重复建 run；判据 `go test ./internal/coreskill -run TestHostRetryCreatesSingleCoreRun`。
 - 装配 fail-closed：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不起宿主、不回收。
 
 **三、剩余（后续切片，另立单时再写判据）**
 
 - 门禁**自动**触发技能（现只有显式提交；自动触发开关仍关，理由同影子任务：谁排的、花谁的钱要可归因）。
 - 参数包执行宿主 `I-V43.P2`（等本单收口后另立单）。
-- **core 幂等入口**：core 的 `POST /api/backtest` 不认 `Idempotency-Key`，重试可能重复创建 core run（ADR 0005「代价」）。补齐需要 contracts / core 提供幂等入口——**归属 core（+ contracts 若新增 header 契约），本仓不代做**；重开条件 = core 的该能力合入且本仓 pin 的版本包含它。
 - 证据表合并：等 `run.run_evidence` 支持 `subject_kind` / `subject_id` 时把技能证据并回一张表（ADR 0005「重开条件」）。
+- **core 同步腿的幂等落库**（`run.idempotency_keys` 唯一键）：本仓已按 core 的幂等入口发键，但同步腿的幂等表仍是 core 进程内存，core 重启后紧接着的那次重试仍可能建出第二个 run——**归属 core**（触发条件见 core `docs/SPEC.md`「幂等入口」），本仓不代做；重开条件 = core 落库且本仓 pin 的版本包含它。
 
 **明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不在本仓补锁定参数默认值。
 
