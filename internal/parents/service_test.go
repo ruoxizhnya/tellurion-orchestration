@@ -16,6 +16,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-contracts/run"
 
+	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
 )
@@ -206,6 +207,87 @@ func (s stubSigner) Sign(_ context.Context, req run.WindowLockRequest) (run.Wind
 		OOSValid:       true,
 		IssuedAt:       "2026-12-01T00:00:00Z",
 	}, nil
+}
+
+// TestSubmitWalkForwardSignsNormalizedMinTrainDays 钉住 2026-12-01 的提交缺陷：
+// 调用方省略 `min_train_days` 时，签发请求里必须是**生效值**（train_days/2），
+// 不能把「未提供」的 0 原样发出去 —— core 对显式 0 按 AD-5 拒收，父作业会在
+// 提交这一步 400，而本地切窗用的是 Normalize 后的值，两边对不上。
+func TestSubmitWalkForwardSignsNormalizedMinTrainDays(t *testing.T) {
+	ctx := context.Background()
+	rec := &captureSigner{}
+	svc := New(queue.NewMemoryParents(), queue.NewMemory(), Options{WindowLock: rec})
+
+	days := make([]time.Time, 200)
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := range days {
+		days[i] = start.AddDate(0, 0, i)
+	}
+	cfg := plan.WindowConfig{TrainDays: 90, TestDays: 30, StepDays: 30, PurgeDays: 1, EmbargoDays: 1}
+	if _, _, err := svc.SubmitWalkForward(ctx, "wf-min-train", json.RawMessage(batchBase), cfg, days); err != nil {
+		t.Fatalf("SubmitWalkForward: %v", err)
+	}
+	params := rec.req.WalkForwardParams
+	if params.MinTrainDays == nil {
+		t.Fatal("签发请求缺 min_train_days（默认值必须在签发前解析）")
+	}
+	if *params.MinTrainDays != 45 {
+		t.Fatalf("签发请求的 min_train_days = %d, want 45（train_days/2 的生效值）", *params.MinTrainDays)
+	}
+	if params.TrainDays == nil || *params.TrainDays != 90 {
+		t.Fatalf("签发请求的 train_days = %v, want 90", params.TrainDays)
+	}
+}
+
+// TestSubmitWalkForwardClassifiesIssuerFailure 钉住签发失败的两档语义：
+// core 4xx（计划被拒）⇒ ErrWindowLockRejected；5xx / 回执不可采信 ⇒
+// ErrWindowLockUnavailable。两者都不能退化成 internal 500。
+func TestSubmitWalkForwardClassifiesIssuerFailure(t *testing.T) {
+	ctx := context.Background()
+	days := wfDays()
+	cfg := plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1, EmbargoDays: 1}
+
+	t.Run("rejected 400", func(t *testing.T) {
+		svc := New(queue.NewMemoryParents(), queue.NewMemory(), Options{
+			WindowLock: errorSigner{err: &corelock.StatusError{StatusCode: 400, Body: "bad_request"}},
+		})
+		if _, _, err := svc.SubmitWalkForward(ctx, "wf-rejected", json.RawMessage(batchBase), cfg, days); !errors.Is(err, ErrWindowLockRejected) {
+			t.Fatalf("err = %v, want ErrWindowLockRejected", err)
+		}
+	})
+
+	t.Run("issuer 500", func(t *testing.T) {
+		svc := New(queue.NewMemoryParents(), queue.NewMemory(), Options{
+			WindowLock: errorSigner{err: &corelock.StatusError{StatusCode: 500, Body: "boom"}},
+		})
+		if _, _, err := svc.SubmitWalkForward(ctx, "wf-500", json.RawMessage(batchBase), cfg, days); !errors.Is(err, ErrWindowLockUnavailable) {
+			t.Fatalf("err = %v, want ErrWindowLockUnavailable", err)
+		}
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		svc := New(queue.NewMemoryParents(), queue.NewMemory(), Options{
+			WindowLock: errorSigner{err: errors.New("dial tcp: connection refused")},
+		})
+		if _, _, err := svc.SubmitWalkForward(ctx, "wf-transport", json.RawMessage(batchBase), cfg, days); !errors.Is(err, ErrWindowLockUnavailable) {
+			t.Fatalf("err = %v, want ErrWindowLockUnavailable", err)
+		}
+	})
+}
+
+type captureSigner struct {
+	req run.WindowLockRequest
+}
+
+func (c *captureSigner) Sign(ctx context.Context, req run.WindowLockRequest) (run.WindowLockResponse, error) {
+	c.req = req
+	return stubSigner{}.Sign(ctx, req)
+}
+
+type errorSigner struct{ err error }
+
+func (e errorSigner) Sign(context.Context, run.WindowLockRequest) (run.WindowLockResponse, error) {
+	return run.WindowLockResponse{}, e.err
 }
 
 func TestApplyBatchSummaryMatchesPlanAggregation(t *testing.T) {

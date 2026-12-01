@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,6 +32,28 @@ const windowLockPath = "/api/walkforward/window-lock"
 // defaultTimeout 覆盖 core 那边「加载日历 + 切窗 + 算 digest」的耗时；
 // 签发不跑回测，所以不需要回测那条腿的长超时。
 const defaultTimeout = 30 * time.Second
+
+// ErrRejected 表示签发方**明确拒收**这份窗计划（HTTP 4xx）。
+//
+// 它与「连不上 / 5xx」必须分开：前者是调用方的参数语义问题（例如 purge 吃掉
+// 训练窗），调用方看得到就能改；后者是依赖不可用，重试或换依赖才有意义。
+// 上层据此分别映射 4xx 与 503，不再一律折成 internal 500。
+var ErrRejected = errors.New("corelock: window-lock request rejected by issuer")
+
+// StatusError 保留签发方的 HTTP 状态码与响应体，供上层按语义分流。
+type StatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("corelock: %s returned %d: %s", windowLockPath, e.StatusCode, e.Body)
+}
+
+// Is 让 4xx 命中 ErrRejected（5xx 不命中，按依赖不可用处理）。
+func (e *StatusError) Is(target error) bool {
+	return target == ErrRejected && e.StatusCode >= 400 && e.StatusCode < 500
+}
 
 // Client 是签发端点的 HTTP 客户端。
 type Client struct {
@@ -84,8 +107,10 @@ func (c *Client) Sign(ctx context.Context, req run.WindowLockRequest) (run.Windo
 		return run.WindowLockResponse{}, fmt.Errorf("corelock: read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return run.WindowLockResponse{}, fmt.Errorf("corelock: %s returned %d: %s",
-			windowLockPath, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return run.WindowLockResponse{}, &StatusError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 
 	var out run.WindowLockResponse

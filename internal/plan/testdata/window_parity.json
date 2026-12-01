@@ -1,0 +1,35 @@
+{
+  "note": "跨仓切窗对拍基准：同一份日历与同一组 (train/test/step/purge/embargo)，orchestration internal/plan.SplitWindows 与 core pkg/backtest/walkforward.buildWindowsWithGap 必须逐折逐字段相同。本文件在两仓各有一份副本（内容逐字节一致）：改动任一侧的切窗口径或本文件，必须同批改两仓的副本，否则对侧用例会红。生成方式：以 core 实现为准（core 是窗锁与证据的裁定方）。",
+  "calendar": [
+    "2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07",
+    "2025-01-08", "2025-01-09", "2025-01-10", "2025-01-13",
+    "2025-01-14", "2025-01-15", "2025-01-16", "2025-01-17",
+    "2025-01-20", "2025-01-21", "2025-01-22", "2025-01-23"
+  ],
+  "cases": [
+    {
+      "name": "purge_gt_zero",
+      "train_days": 5,
+      "test_days": 3,
+      "step_days": 4,
+      "purge_days": 2,
+      "embargo_days": 1,
+      "folds": [
+        {"fold": 1, "train_start": "2025-01-02", "train_end": "2025-01-06", "test_start": "2025-01-10", "test_end": "2025-01-14"},
+        {"fold": 2, "train_start": "2025-01-08", "train_end": "2025-01-10", "test_start": "2025-01-16", "test_end": "2025-01-20"}
+      ]
+    },
+    {
+      "name": "purge_zero",
+      "train_days": 5,
+      "test_days": 3,
+      "step_days": 4,
+      "purge_days": 0,
+      "embargo_days": 2,
+      "folds": [
+        {"fold": 1, "train_start": "2025-01-02", "train_end": "2025-01-08", "test_start": "2025-01-13", "test_end": "2025-01-15"},
+        {"fold": 2, "train_start": "2025-01-08", "train_end": "2025-01-14", "test_start": "2025-01-17", "test_end": "2025-01-21"}
+      ]
+    }
+  ]
+}

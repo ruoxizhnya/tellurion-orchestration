@@ -81,6 +81,11 @@ func (c WindowConfig) Normalize() (WindowConfig, error) {
 	if c.Gap() < 1 {
 		return c, invalidf("purge_days + embargo_days must be >= 1 (没有隔离带的 walk-forward 不能当样本外证据)")
 	}
+	// 与 core 的 buildWindowsWithGap 同一判据：purge 吃掉整个训练窗 ⇒ 没有
+	// 训练样本可拟合，不切窗（core 在这里也是 fail-loud，而不是静默跳过）。
+	if c.PurgeDays >= c.TrainDays {
+		return c, invalidf("purge_days (%d) must be less than train_days (%d)", c.PurgeDays, c.TrainDays)
+	}
 	if c.TrainDays > math.MaxInt-c.TestDays {
 		return c, invalidf("train_days + test_days overflows")
 	}
@@ -89,19 +94,22 @@ func (c WindowConfig) Normalize() (WindowConfig, error) {
 
 // SplitWindows 把交易日切成滚动窗口。
 //
-// 口径（与 core 的 `buildWindowsWithGap` 一致）：
-//   - 只生成**完整**窗口：训练段 TrainDays 个交易日、隔离带 Gap() 个、验证段
-//     TestDays 个；
-//   - 训练段末尾与验证段开头之间**空出 Gap() 个交易日**（purge 从训练段尾部切除、
-//     embargo 再往后让开，两者在切窗上合成同一个间隔）。2026-12-01 前这里是
-//     `testStart := trainEnd + 1`（首尾相接、零隔离带），那种切法产出的 WFA
-//     报告不能当样本外证据 —— 改口径的同时也把这句注释改了，不留下一句与代码
-//     相反的说明；
+// 口径**以 core 的 `buildWindowsWithGap` 为准**（core 是窗锁与证据的裁定方，
+// 编排只负责切出与它逐折相同的窗口，不自立第二套口径）：
+//   - 只生成**完整**窗口：窗口跨度 TrainDays + Gap() + TestDays 个交易日；
+//   - 隔离带是**两段**，不是一段：`purge_days` 从训练段尾部切除（重叠标签的
+//     保护区），`embargo_days` 让验证段再往后空出。所以
+//     `train_end = 窗口起点 + train_days - purge_days - 1`、
+//     `test_start = 窗口起点 + train_days + embargo_days`；
+//     两者合起来的空档仍是 `purge_days + embargo_days` 个交易日。
+//     2026-12-01 之前这里写的是 `test_start = train_end + 1 + (purge+embargo)`，
+//     训练段不裁、隔离带全压在测试段前面 —— 与 core 切出的折在 purge>0 时
+//     必然分叉，父作业只能回 `window_lock_mismatch`；
+//   - `purge_days >= train_days` 直接拒（训练窗被吃光），与 core 同一判据；
 //   - 窗口起点每次前进 StepDays 个交易日，允许窗口之间留空档；
-//   - MinTrainDays 在固定长度窗口下总是成立（训练段恒为 TrainDays）；保留字段
-//     是为了与 wire 契约一致，将来扩成 expanding 窗口时它才是有效判据；
-//   - 末尾不足一个完整窗口的交易日不生成半窗（partial test 会被
-//     「至少一半」的阈值放大成另一种不确定性，契约没有授权它）。
+//   - 训练段实际长度是 `train_days - purge_days`，小于 MinTrainDays 的窗口
+//     跳过（与 core 的 `continue` 一致）；
+//   - 末尾不足一个完整窗口的交易日不生成半窗（契约没有授权 partial test）。
 //
 // 日历必须严格递增（无重复、无乱序）；不满足就是上游违约，fail-loud，
 // 不在这里偷偷排序——排序会掩盖 data 服务的数据缺口。
@@ -124,16 +132,21 @@ func SplitWindows(days []time.Time, cfg WindowConfig) ([]Window, error) {
 	var out []Window
 	for start := 0; start+need <= len(normalized); {
 		trainEnd := start + cfg.TrainDays - 1
-		testStart := trainEnd + 1 + cfg.Gap()
+		trainCut := trainEnd - cfg.PurgeDays
+		testStart := trainEnd + 1 + cfg.EmbargoDays
 		testEnd := testStart + cfg.TestDays - 1
 
-		out = append(out, Window{
-			Index:      len(out) + 1,
-			TrainStart: normalized[start],
-			TrainEnd:   normalized[trainEnd],
-			TestStart:  normalized[testStart],
-			TestEnd:    normalized[testEnd],
-		})
+		// 训练段被 purge 裁短后仍要满足 MinTrainDays；不满足就跳过这一折，
+		// 与 core 的 `continue` 同口径（折号只数真正产出的窗口）。
+		if trainCut-start+1 >= cfg.MinTrainDays {
+			out = append(out, Window{
+				Index:      len(out) + 1,
+				TrainStart: normalized[start],
+				TrainEnd:   normalized[trainCut],
+				TestStart:  normalized[testStart],
+				TestEnd:    normalized[testEnd],
+			})
+		}
 
 		// 先判再进位：step_days 是客户端可控值，直接 `start += step` 在
 		// 接近 math.MaxInt 时会溢出成负数，下一次索引就 panic。

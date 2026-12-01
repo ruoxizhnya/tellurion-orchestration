@@ -23,6 +23,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/ruoxizhnya/tellurion-contracts/run"
 
+	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
 )
@@ -53,12 +54,17 @@ type WindowLockSigner interface {
 	Sign(ctx context.Context, req run.WindowLockRequest) (run.WindowLockResponse, error)
 }
 
-// 窗锁相关的两类失败：装配缺失与「签发方切窗与本地不一致」。
+// 窗锁相关的三类失败：装配缺失、签发方不可用/回执不可采信、以及「签发方切窗与
+// 本地不一致」。
 //
-// 后者是**版本/口径漂移**信号，不是调用方请求问题：core 与编排对同一份日历切出
+// 最后一类是**版本/口径漂移**信号，不是调用方请求问题：core 与编排对同一份日历切出
 // 不同的折，说明两侧切窗实现已经分叉，继续跑只会产出锁不覆盖的结果。
+//
+// ErrWindowLockRejected 是 core 明确拒绝这份计划（4xx）：那是调用方的参数语义问题
+// （例如 purge 吃掉训练窗），必须按 4xx 透传给调用方，不能折成 internal 500。
 var (
-	ErrWindowLockUnavailable = errors.New("parents: window lock signer is not configured (walk-forward requires a core-issued test-window lock)")
+	ErrWindowLockUnavailable = errors.New("parents: window lock is unavailable (signer not configured, issuer unreachable, or the reply is not a usable credential)")
+	ErrWindowLockRejected    = errors.New("parents: core rejected the walk-forward window-lock request")
 	ErrWindowLockMismatch    = errors.New("parents: core-issued window lock does not cover the locally split windows")
 )
 
@@ -125,6 +131,16 @@ func (s *Service) SubmitBatch(ctx context.Context, idempotencyKey string, req pl
 // 证据不可采信。签发是纯函数，重放同一份父作业会得到同一把锁（digest 逐字节一致），
 // 所以幂等重放也会重新签发一次，结果不变。
 func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, base json.RawMessage, cfg plan.WindowConfig, days []time.Time) (*queue.ParentRecord, bool, error) {
+	// 先把「未提供」的默认值解析成生效值，再用**同一份** cfg 做计划、切窗与
+	// 签发：`min_train_days` 省略时是 0，签发端点对显式 0 按 AD-5 拒收；
+	// 若只把 0 交给签发方、自己用 Normalize 后的值切窗，父作业会在提交这一步
+	// 被 core 400 挡住（锁要盖的必须是即将执行的那组参数）。
+	normalized, err := cfg.Normalize()
+	if err != nil {
+		return nil, false, err
+	}
+	cfg = normalized
+
 	pp, err := plan.BuildWalkForwardPlan(base, cfg, days)
 	if err != nil {
 		return nil, false, err
@@ -169,7 +185,13 @@ func (s *Service) lockWindows(ctx context.Context, cfg plan.WindowConfig, window
 	}
 	resp, err := s.lock.Sign(ctx, req)
 	if err != nil {
-		return run.OOSLock{}, fmt.Errorf("parents: request window lock: %w", err)
+		// core 的 4xx 是「这份计划它不收」：按调用方可修的请求错误透传。
+		// 其余（连不上、5xx、回执解不开）是签发不可用，按依赖不可用处理；
+		// 两者都不该退化成 internal 500 —— 那让排查者分不清是谁的错。
+		if errors.Is(err, corelock.ErrRejected) {
+			return run.OOSLock{}, fmt.Errorf("%w: %v", ErrWindowLockRejected, err)
+		}
+		return run.OOSLock{}, fmt.Errorf("%w: %v", ErrWindowLockUnavailable, err)
 	}
 	if err := coversWindows(resp.TestWindowLock, windows); err != nil {
 		return run.OOSLock{}, fmt.Errorf("%w: %v", ErrWindowLockMismatch, err)

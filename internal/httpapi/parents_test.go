@@ -19,6 +19,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-contracts/run"
 
+	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
@@ -244,8 +245,11 @@ func TestSubmitParent_WalkForwardCountsWindowsAndNamesBadDays(t *testing.T) {
 		t.Fatalf("oos_status=%q oos_valid=%v, want locked/true", out.OOSStatus, out.OOSValid)
 	}
 	// 折边界必须与本地切出来的窗口一致（service 内部已对账，这里钉住回给调用方的那份）。
-	if first := out.TestWindowLock.Folds[0]; first.TrainStart != days[0] || first.TestStart != days[4] {
-		t.Fatalf("fold 1 = %+v, want train_start=%s test_start=%s（gap 1 天）", first, days[0], days[4])
+	// train 3 / purge 1 / embargo 0：train_end 被 purge 切到第 2 天（days[1]），
+	// 测试段从 days[3] 起 —— 与 core 的 buildWindowsWithGap 同口径。
+	if first := out.TestWindowLock.Folds[0]; first.TrainStart != days[0] || first.TrainEnd != days[1] || first.TestStart != days[3] {
+		t.Fatalf("fold 1 = %+v, want train %s..%s test_start=%s（purge 从训练尾部切除）",
+			first, days[0], days[1], days[3])
 	}
 
 	// 读面同源（V-27.P3）：`GET /api/runs/parents/{id}` 读的是**父记录里落库的那份**，
@@ -309,6 +313,59 @@ func TestSubmitParent_WalkForwardWithoutSignerIs503(t *testing.T) {
 	}
 }
 
+// TestSubmitParent_WalkForwardIssuerStatusIsPassedThrough 钉住签发失败的分档：
+// core 4xx（计划被拒）⇒ 400 invalid_params；core 5xx ⇒ 503 window_lock_unavailable。
+// 曾经两者都被折成 500 internal —— 调用方看到的永远是「服务内部错误」，
+// 分不清该改参数还是该等依赖恢复。
+func TestSubmitParent_WalkForwardIssuerStatusIsPassedThrough(t *testing.T) {
+	cases := map[string]struct {
+		status int
+		want   int
+		code   string
+	}{
+		"issuer 400": {http.StatusBadRequest, http.StatusBadRequest, "invalid_params"},
+		"issuer 500": {http.StatusInternalServerError, http.StatusServiceUnavailable, "window_lock_unavailable"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := queue.NewMemory(queue.MemoryOptions{Now: func() time.Time { return baseTime }})
+			s := New(m,
+				WithParents(queue.NewMemoryParents(queue.MemoryOptions{
+					Now:   func() time.Time { return baseTime },
+					NewID: func() string { return "parent-fixed" },
+				})),
+				WithWindowLockSigner(failingLockSigner{status: c.status}),
+				WithAuthorizer(allowAllAuthorizer{}))
+
+			days := make([]string, 10)
+			start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+			for i := range days {
+				days[i] = start.AddDate(0, 0, i).Format(plan.DateLayout)
+			}
+			daysJSON, err := json.Marshal(days)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprintf(`{"idempotency_key":"wf-issuer-%d","kind":"walkforward","walkforward":{
+				"base_run_spec":%s,
+				"windows":{"train_days":3,"test_days":2,"step_days":2},
+				"purge_embargo":{"purge_days":1,"embargo_days":0},
+				"trading_days":%s}}`, c.status, parentBaseSpec, daysJSON)
+
+			code, resp := do(t, s, "POST", "/api/runs/parents", body)
+			if code != c.want || !contains(resp, c.code) {
+				t.Fatalf("status = %d body = %s, want %d %s", code, resp, c.want, c.code)
+			}
+		})
+	}
+}
+
+type failingLockSigner struct{ status int }
+
+func (f failingLockSigner) Sign(context.Context, run.WindowLockRequest) (run.WindowLockResponse, error) {
+	return run.WindowLockResponse{}, &corelock.StatusError{StatusCode: f.status, Body: "issuer says no"}
+}
+
 // TestSubmitParent_WalkForwardRequiresPurgeEmbargo 钉住「缺隔离带即 400」：
 // 缺键、两项皆 0、任一为负都要在收单前拒，且报文点名 `purge_embargo`。
 //
@@ -328,8 +385,8 @@ func TestSubmitParent_WalkForwardRequiresPurgeEmbargo(t *testing.T) {
 	}
 
 	cases := map[string]string{
-		"缺键":    "",
-		"两项皆 0": `,"purge_embargo":{"purge_days":0,"embargo_days":0}`,
+		"缺键":       "",
+		"两项皆 0":    `,"purge_embargo":{"purge_days":0,"embargo_days":0}`,
 		"purge 为负": `,"purge_embargo":{"purge_days":-1,"embargo_days":2}`,
 	}
 	for name, fragment := range cases {
@@ -391,7 +448,8 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 		if len(kids) != 4 {
 			t.Fatalf("children = %d, want 4（2 窗 × train/test）", len(kids))
 		}
-		// 默认值的可执行证据：首窗训练段起点 = 第 0 天、终点 = 第 249 天。
+		// 默认值的可执行证据：首窗训练段起点 = 第 0 天、终点 = 第 249 天减去
+		// purge（1 天）⇒ 第 248 天（purge 从训练段尾部切除，与 core 同口径）。
 		var train map[string]json.RawMessage
 		if err := json.Unmarshal(kids[0].RequestJSON, &train); err != nil {
 			t.Fatalf("decode child request: %v", err)
@@ -399,8 +457,8 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 		if got := string(train["start_date"]); got != `"2024-01-02"` {
 			t.Fatalf("first child start_date = %s, want 2024-01-02", got)
 		}
-		if got := string(train["end_date"]); got != `"`+days[249]+`"` {
-			t.Fatalf("first child end_date = %s, want %s（train_days=250）", got, days[249])
+		if got := string(train["end_date"]); got != `"`+days[248]+`"` {
+			t.Fatalf("first child end_date = %s, want %s（train_days=250 先减 purge=1）", got, days[248])
 		}
 	})
 
@@ -444,12 +502,14 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 			t.Fatalf("children = %d, want >= 4", len(kids))
 		}
 
-		// 逐字段：训练段 3 天、隔离带 1 天、验证段 2 天、窗口前进 2 天。
+		// 逐字段：训练段 3 天、隔离带 1 天（purge 从训练尾部切）、验证段 2 天、
+		// 窗口前进 2 天。purge=1 ⇒ train_end 比原训练段末尾早 1 天，
+		// 验证段从 train_days 之后（embargo=0）起。
 		want := [][2]string{
-			{days[0], days[2]}, // 窗 1 train
-			{days[4], days[5]}, // 窗 1 test（train_end=第 2 天，空出第 3 天）
-			{days[2], days[4]}, // 窗 2 train（前进 step_days=2）
-			{days[6], days[7]}, // 窗 2 test
+			{days[0], days[1]}, // 窗 1 train（3 天减 purge 1 天）
+			{days[3], days[4]}, // 窗 1 test
+			{days[2], days[3]}, // 窗 2 train（前进 step_days=2）
+			{days[5], days[6]}, // 窗 2 test
 		}
 		for i, pair := range want {
 			var req map[string]json.RawMessage

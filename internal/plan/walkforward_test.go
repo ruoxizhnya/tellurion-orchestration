@@ -102,15 +102,17 @@ func TestSplitWindowsExactBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SplitWindows: %v", err)
 	}
-	// start=0,2；start=4 时 4+7 > 10，不再生成。每窗 = train 3 + gap 2 + test 2。
+	// start=0,2；start=4 时 4+7 > 10，不再生成。每窗跨度 = train 3 + gap 2 + test 2，
+	// 其中 purge 1 从训练段尾部切除（train_end 比原训练段末尾早 1 天）、embargo 1
+	// 让测试段再往后空 1 天 —— 与 core 的 buildWindowsWithGap 逐折一致。
 	if len(windows) != 2 {
 		t.Fatalf("windows = %d, want 2", len(windows))
 	}
 	want := []struct {
 		trainStart, trainEnd, testStart, testEnd int
 	}{
-		{0, 2, 5, 6},
-		{2, 4, 7, 8},
+		{0, 1, 4, 5},
+		{2, 3, 6, 7},
 	}
 	for i, w := range want {
 		win := windows[i]
@@ -163,6 +165,7 @@ func TestSplitWindowsRejectsBadInput(t *testing.T) {
 		{"zero step", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, PurgeDays: 1}},
 		{"zero gap", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}},
 		{"negative gap", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: -1}},
+		{"purge eats train", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 3}},
 		{"insufficient days", tradingDays(4), wfConfig},
 		{"unsorted calendar", []time.Time{tradingDays(2)[1], tradingDays(2)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1, PurgeDays: 1}},
 		{"duplicate calendar", []time.Time{tradingDays(1)[0], tradingDays(1)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1, PurgeDays: 1}},

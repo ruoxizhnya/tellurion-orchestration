@@ -3,6 +3,7 @@ package corelock_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,5 +95,47 @@ func TestSign_WrapsTransportError(t *testing.T) {
 	_, err := corelock.New(url, "", 0).Sign(context.Background(), lockRequest())
 	if err == nil || !strings.Contains(err.Error(), "window-lock") {
 		t.Fatalf("err = %v, want 指向 window-lock 的传输错误", err)
+	}
+	if errors.Is(err, corelock.ErrRejected) {
+		t.Fatal("传输错误不是「签发方拒收」，不能被当成 4xx")
+	}
+}
+
+// TestSign_ClassifiesHTTPStatus 钉住「4xx 给调用方、5xx 给依赖不可用」的分流：
+// 400 是这份计划签发方不收（调用方改参数就能过），500 是签发方自己坏了。
+// 两者曾经都被折成 internal 500，排查时分不清是谁的错。
+func TestSign_ClassifiesHTTPStatus(t *testing.T) {
+	cases := map[string]struct {
+		status   int
+		rejected bool
+	}{
+		"400": {http.StatusBadRequest, true},
+		"422": {http.StatusUnprocessableEntity, true},
+		"500": {http.StatusInternalServerError, false},
+		"503": {http.StatusServiceUnavailable, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(`{"error":"walk_forward_params.min_train_days 必须是正整数"}`))
+			}))
+			defer srv.Close()
+
+			_, err := corelock.New(srv.URL, "", 0).Sign(context.Background(), lockRequest())
+			if err == nil {
+				t.Fatal("非 200 必须报错")
+			}
+			if got := errors.Is(err, corelock.ErrRejected); got != c.rejected {
+				t.Fatalf("errors.Is(ErrRejected) = %v, want %v（status %d）", got, c.rejected, c.status)
+			}
+			var se *corelock.StatusError
+			if !errors.As(err, &se) || se.StatusCode != c.status {
+				t.Fatalf("err = %v, want *StatusError status=%d", err, c.status)
+			}
+			if !strings.Contains(se.Body, "min_train_days") {
+				t.Fatalf("响应体丢了：%q", se.Body)
+			}
+		})
 	}
 }

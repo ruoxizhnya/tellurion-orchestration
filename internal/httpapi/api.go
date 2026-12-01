@@ -540,6 +540,10 @@ func classify(err error) (int, string) {
 		return http.StatusInternalServerError, "evidence_not_stored"
 	case errors.Is(err, plan.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
+	case errors.Is(err, parents.ErrWindowLockRejected):
+		// core 明确拒收这份窗计划（4xx）：参数语义问题，调用方改了就能过。
+		// 不能折成 500 internal —— 那让人以为服务坏了，实际是自己传的参数不合法。
+		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, parents.ErrWindowLockUnavailable):
 		// 装配缺失（未配 core 签发端点）：不是调用方的请求错，也不能降级成
 		// 「先跑起来、以后再补锁」—— 那会产出不能当样本外证据的报告。
