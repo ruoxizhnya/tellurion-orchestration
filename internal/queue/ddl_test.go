@@ -14,9 +14,9 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatalf("first statement must create the run schema, got %q", stmts[0])
 	}
 
-	// 八张表（docs/db-schema.md §1；parent_jobs 是裁-13 新增，run_evidence 是 v2
-	// 门禁证据新增，evidence_attempts 是 P1C 失败尝试留痕新增）：少一张就是没落地，
-	// 多一张要走 ADR。
+	// 九张表（docs/db-schema.md §1；parent_jobs 是裁-13 新增，run_evidence 是 v2
+	// 门禁证据新增，evidence_attempts 是 P1C 失败尝试留痕新增，skill_jobs 是
+	// I-V40.P3 技能车道新增）：少一张就是没落地，多一张要走 ADR。
 	want := []string{
 		"run.backtest_jobs",
 		"run.run_artifacts",
@@ -26,6 +26,7 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		"run.parent_jobs",
 		"run.run_evidence",
 		"run.evidence_attempts",
+		"run.skill_jobs",
 	}
 	joined := strings.Join(stmts, "\n")
 	for _, table := range want {
@@ -112,6 +113,17 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	// 影子车道的点查键（深度检查 + 优先级过滤）。
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS backtest_jobs_priority_status_idx ON run.backtest_jobs") {
 		t.Fatal("backtest_jobs (priority, status) index is missing")
+	}
+	// I-V40.P3 技能车道：锁定参数必须落在 TEXT 列上。JSONB 会规范化数字文本
+	// （`0.00030` 读回 `0.0003`），「原字节下发」会当场失效。
+	if !strings.Contains(normalized, "locked_params_raw TEXT NOT NULL") {
+		t.Fatal("skill_jobs.locked_params_raw must be TEXT (JSONB normalizes numbers and breaks verbatim dispatch)")
+	}
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS skill_jobs_claim_idx ON run.skill_jobs") {
+		t.Fatal("skill_jobs claim index is missing")
+	}
+	if !strings.Contains(normalized, "CREATE UNIQUE INDEX IF NOT EXISTS skill_jobs_idempotency_key_uidx ON run.skill_jobs") {
+		t.Fatal("skill_jobs idempotency key unique index is missing")
 	}
 }
 

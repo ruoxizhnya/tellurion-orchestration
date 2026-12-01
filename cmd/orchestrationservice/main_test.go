@@ -55,14 +55,21 @@ func TestAPIOptions_WireEvidenceAndCorrelation(t *testing.T) {
 		Evidence:  queue.NewMemoryEvidence(nil),
 		Reuse:     queue.NewMemoryReuseIndex(queue.NewMemory(), queue.NewMemoryArtifacts(nil)),
 		Workers:   queue.NewMemoryRegistry(),
+		Skills:    queue.NewMemorySkills(),
 	}
 	without := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, nil)
 	with := apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, &stubRunner{})
-	if len(without) != 7 {
-		t.Fatalf("options without analytics = %d, want 7", len(without))
+	if len(without) != 8 {
+		t.Fatalf("options without analytics = %d, want 8（含技能运行面）", len(without))
 	}
 	if len(with) != len(without)+1 {
 		t.Fatalf("options with analytics = %d, want %d", len(with), len(without)+1)
+	}
+	// 未装配执行端时装配点会把 Skills 置 nil（见 run()）：任务面随之消失，
+	// 不许留一个「能提交但永远不执行」的入口。
+	deps.Skills = nil
+	if got := len(apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, nil)); got != 7 {
+		t.Fatalf("options without skill store = %d, want 7", got)
 	}
 }
 
@@ -110,7 +117,7 @@ func TestReapOnceMarksStaleWorkersOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reapOnce(ctx, jobs, reg, time.Minute, time.Now().UTC())
+	reapOnce(ctx, jobs, nil, reg, time.Minute, time.Now().UTC())
 
 	list, err := reg.List(ctx)
 	if err != nil {
@@ -131,7 +138,7 @@ func TestReapOnceMarksStaleWorkersOffline(t *testing.T) {
 	if err := reg.Heartbeat(ctx, "w-fresh", time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	reapOnce(ctx, jobs, reg, 0, time.Now().UTC())
+	reapOnce(ctx, jobs, nil, reg, 0, time.Now().UTC())
 	if got := mustRegistryWorker(t, reg, "w-fresh"); got.Status != queue.WorkerActive {
 		t.Fatalf("heartbeat timeout 0 must disable reaping, got %q", got.Status)
 	}

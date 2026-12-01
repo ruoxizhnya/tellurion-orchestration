@@ -2,7 +2,7 @@
 
 > 5 分钟了解本服务：[SERVICE.md](SERVICE.md)
 
-> module: `tellurion-orchestration` ｜ 状态：**已收口（2026-11-11 台账清零）**——X5a/X5c（`JobQueue` + `WorkerRegistry` + `run` schema DDL + PG 实现 + 启动迁移）、X5b（`internal/plan` + `run.parent_jobs` + 父 2 端点 + 子 run 入队）、X0（`run_artifacts` 读写 + `/provenance` + artifact 写端点）、worker 打活面（8 端点）全部已落；全量 R5 16 条路由 service 角色、`/readyz`、失败语义五类见 `docs/runbook.md`。`cmd/dualrun` 已裁决留 core，不在本仓
+> module: `tellurion-orchestration` ｜ 状态：**已收口（2026-11-11 台账清零）**——X5a/X5c（`JobQueue` + `WorkerRegistry` + `run` schema DDL + PG 实现 + 启动迁移）、X5b（`internal/plan` + `run.parent_jobs` + 父 2 端点 + 子 run 入队）、X0（`run_artifacts` 读写 + `/provenance` + artifact 写端点）、worker 打活面（8 端点）、网格预算 / 影子车道 / 技能宿主执行第一切片全部已落；全量 R5 **21 条路由** service 角色、`/readyz`、失败语义见 `docs/runbook.md`。`cmd/dualrun` 已裁决留 core，不在本仓
 
 编排 / worker 服务：job / batch / walkforward 的算力出口，schema `run`。把"批量扫"从 core 进程里搬出来。
 
@@ -16,6 +16,7 @@
 | `internal/testdb/` | PG 腿的 harness：跨测试进程排队 + 每用例前清库 |
 | `internal/httpapi/` | jobs 4 端点的 HTTP 面（X5a 的传输层） |
 | `internal/plan/` | batch 网格展开 / walkforward 窗口切分 / 三值汇总与父状态（X5b） |
+| `internal/coreskill/` | 技能执行的执行端：把技能行上的 `locked_params` 原字节拼进 core 的 `POST /api/backtest`（ADR 0005） |
 | `internal/plansuite/` | 规划 / 汇总共享套件（同跑 batch 与 walkforward） |
 | `cmd/orchestrationservice/` | 进程装配：DSN fail-closed → 启动迁移 → 监听 → 周期租约回收 |
 | `docs/` | 本仓文档：台账 / 边界 / 决策 / 归档 —— 从这里进：`docs/README.md` |

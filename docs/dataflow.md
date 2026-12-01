@@ -156,3 +156,39 @@ POST /api/runs/shadow {idempotency_key, run_spec, baseline{run_id, run_spec_hash
 | 同键重放 | 重复留痕 | 幂等键回同一行；证据按「同 kind 同载荷」跳过 |
 | 证据写失败 | 影子已入队但无对照坐标 | 原样上抛 500；重放补齐 |
 | 影子跑失败 | 与主任务一样 | `max_attempts` 重试，耗尽后 `failed` + `error_message`（`attempts_exhausted` 文案），可经 `GET /api/runs/jobs/{id}` 查到——本仓无告警通道，可查即「告警面」 |
+
+## 8. 技能宿主执行：独立车道 + 原字节下发（`I-V40.P3`，2026-12-01）
+
+```
+POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idempotency_key}
+   │
+   ├─① 鉴权闸放行（service 角色 + 限流）→ 取调用方身份落 submitted_by
+   │
+   ├─② queue.SkillJobStore.EnqueueSkill
+   │    ├─ 只判「locked_params / backtest 是 JSON 对象」（键的语义归 core）
+   │    ├─ locked_params 原字节入 locked_params_raw（TEXT）+ canonical hash
+   │    └─ 同键同载荷 → 原行（200）；同键换参数 → ErrIdempotencyConflict（409）
+   │
+   ├─③ 宿主 loop（仅 CORE_BACKTEST_URL 非空时启动，默认 1s 一轮）
+   │    ├─ ClaimSkill（FOR UPDATE SKIP LOCKED；外部 JobQueue.Claim 看不见这行）
+   │    ├─ coreskill.Execute：{"locked_params":<原字节>,<backtest 去前导 '{'>}
+   │    │    └─ POST {CORE_BACKTEST_URL}/api/backtest（core 侧再过自己的锁定闸门）
+   │    └─ 分类写回：
+   │         ├─ 2xx + id → completed（result_status 取 core 的 status）+ core_run_id
+   │         ├─ 传输层 / 408 / 429 / 5xx → attempts+1；回 pending 或 failed(attempts_exhausted)+告警
+   │         └─ 其余 4xx → failed(non_retryable) + 对端 code 原样保留 + 告警
+   │
+   └─④ 周期回收：租约过期的 running 行 → 回 pending（attempts+1）或 failed(attempts_exhausted)
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| 锁定参数不是对象 | 连「原字节下发」都做不到 | 400 `invalid_params`（入队即拒） |
+| 锁定参数缺键 / 未知键 | 只有 core 知道答案 | 放行入队；core 回 400（`params_unlocked` / `locked_params_invalid`）⇒ 行落 `failed` + 原码 |
+| 锁定值被改过 | core 判 `locked_params_drift` | 同上：不重试、不覆盖码（重试一百次也还是同一个结论） |
+| 对端不可达 / 5xx | 可能是瞬时故障 | 按 `max_attempts` 重试（回 pending），耗尽后 `failed` + 告警 |
+| 宿主进程崩溃 | 行卡在 running | 租约到期后回收：回 pending（budget-1）或 failed |
+| 2xx 却无 `id` | 结论无法挂到任何 core run | `failed` + `core_response_invalid`（**不重试**：重试可能再造一个 core run） |
+| 未配置 `CORE_BACKTEST_URL` | 没人执行 | 两条路由都不注册（404）+ 不起宿主；回收跳过 |
+| 重试导致 core 重复建 run | core 不认 `Idempotency-Key` | 已知代价，记录在 ADR 0005；行上 `attempts` 与告警可查 |
+

@@ -1,12 +1,12 @@
 ---
 status: active
-last-verified: 2026-11-12
-verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
+last-verified: 2026-12-01
+verified-by: I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
 ---
 
 # API Schema — tellurion-orchestration
 
-> **实现状态（2026-10-24，施工 ③/⑥）**：`internal/queue` 已落 `JobQueue` / `WorkerRegistry` 两个 **Go port** + 内存实现 + `run` schema DDL **并已接 PG**（X5a/X5c + 施工 ③）：PG 实现在 `internal/pgstore`，与内存实现跑**同一套**语义用例（`internal/qtest`，每个实现 45 条 = 队列 30 + 注册表 9 + 跨 port 6），启动迁移在 `cmd/orchestrationservice`。`internal/httpapi` 已落**任务 4 端点**（`POST`/`GET list`/`GET {id}`/`DELETE {id}`，§1「任务」表）——端点行为按 §2 的错误码与幂等语义实现，哨兵 → wire code 的映射在 `internal/httpapi/api.go` 的 `classify`。**全量鉴权已落（2026-11-09，`SVC-ORCH-G1`）**：`/api/*` 16 条路由全部 service 角色；`/healthz` / `/readyz` 公开。`auth_unavailable` / `unauthenticated` / `forbidden` 由 `internal/httpapi/policy.go` 统一产生（2026-11-07 G2 ④ 先覆盖 artifact 写端点）。
+> **实现状态（2026-10-24，施工 ③/⑥）**：`internal/queue` 已落 `JobQueue` / `WorkerRegistry` 两个 **Go port** + 内存实现 + `run` schema DDL **并已接 PG**（X5a/X5c + 施工 ③）：PG 实现在 `internal/pgstore`，与内存实现跑**同一套**语义用例（`internal/qtest`，每个实现 45 条 = 队列 30 + 注册表 9 + 跨 port 6），启动迁移在 `cmd/orchestrationservice`。`internal/httpapi` 已落**任务 4 端点**（`POST`/`GET list`/`GET {id}`/`DELETE {id}`，§1「任务」表）——端点行为按 §2 的错误码与幂等语义实现，哨兵 → wire code 的映射在 `internal/httpapi/api.go` 的 `classify`。**全量鉴权已落（2026-11-09，`SVC-ORCH-G1`）**：`/api/*` 全部路由 service 角色（2026-12-01 起 21 条：网格 / 影子 / 技能 2）；`/healthz` / `/readyz` 公开。`auth_unavailable` / `unauthenticated` / `forbidden` 由 `internal/httpapi/policy.go` 统一产生（2026-11-07 G2 ④ 先覆盖 artifact 写端点）。
 > **X5b 父表（2026-10-25 施工 ⑦，裁-13）**：`run.parent_jobs` 与 `run.backtest_jobs.parent_job_id` 已落（内存 + PG 两个 `ParentStore` 实现），`internal/parents` 提供提交（写父表）与汇总（复用 `internal/plan` 写回三值计数）的服务层入口。
 > **X5b 父作业端点（2026-10-25 施工 ⑧）**：`POST /api/runs/parents` 与 `GET /api/runs/parents/{id}` 已实现（`internal/httpapi/parents.go`）——batch / walkforward 共用一套父记录与身份（`plan_hash`），原「每类父各 POST + GET」的 4 个目标端点**不再作为目标契约**（从未实现，无调用方）。**子 run 入队已落（施工 ⑩）**：提交即写 `parent_job_id`；worker 执行已落（2026-11-10 `SVC-ORCH-G3` 真引擎 + 真行情跑通 batch / walkforward）。
 > **X5c worker 打活面（2026-10-25 施工 ⑪）**：注册 / 心跳 / 领取 / 续租 / 上报结论 / 取消确认 + 运维面（列表 / drain）已在 `internal/httpapi/workers.go` 落地。**worker 进程不在本仓**（零 import core 是硬约束）：它跑 core 的引擎，经这组 HTTP 端点领活。子 run 上报结论后，服务端**立即重算并写回父汇总**（`parents.SyncSummary`）——这是 X5b「父汇总真实写回」的入口，不再依赖测试里的 SQL 模拟。
@@ -151,6 +151,48 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 - 响应：新建 **202**、幂等重放 **200**，体为 `{run_id, status, priority, shadow_spec_hash, evidence_id, idempotent_replay?}`。
 - 影子车道满 ⇒ **429 `shadow_lane_full`**（只影响影子；主任务照常提交，退避重试即可）。
 - **不做自动影子**：只有这条端点被显式调用才生成影子任务；自动影子属 P2b（需 P2a 通过 + 动态选包 ADR Accepted）。
+
+### 技能运行（技能宿主执行，v2 `I-V40.P3` 第一切片，2026-12-01）
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/runs/skills` | 排出一条技能运行（技能身份 + 锁定参数 + 回测请求体） |
+| GET | `/api/runs/skills/{id}` | 读一行技能运行的完整证据面 |
+
+> **这是本仓任务面，不是 contracts wire**（与 `POST /api/runs/shadow` 同一先例）。执行侧不新造契约：宿主把行上的锁定参数原字节与调用方给的请求体拼起来，打 core 的 `POST /api/backtest`（`contracts.BacktestRequest` + API 层 `market` / `locked_params`，两者都已存在）。设计取向与取舍见 [`adr/0005`](adr/0005-skill-host-execution.md)。
+
+**请求形状**：
+
+```json
+{
+  "idempotency_key": "…",
+  "skill_name": "grid-search",
+  "skill_version": "1.2.0",
+  "locked_params": { "fill_timing": "next_open", "slippage_rate": 0.001, "commission_rate": 0.0003 },
+  "backtest": { "…core POST /api/backtest 的请求体…": "…" },
+  "max_attempts": 3
+}
+```
+
+- `locked_params` 与 `backtest` 都必须是 **JSON 对象**；`skill_name` / `skill_version` / `idempotency_key` 必填。
+- **本仓只校验「是不是对象」，不校验锁定参数的键**：三键词表与取值范围归 core（`tellurion:cmd/analysis/backtest_locked_params.go` 的 `params_unlocked` / `locked_params_invalid` / `locked_params_drift`）。本仓复制一份词表就多一处会漂移的真相。
+- `locked_params` 按**提交方原字节**存（`locked_params_raw TEXT`）并原样下发；本仓不改值、不补默认键。
+- 响应：新建 **202**、幂等重放 **200**，体为 `{job_id, status, skill_name, skill_version, locked_params_hash, submitted_by, max_attempts, idempotent_replay?}`。
+- 同键但换了锁定参数 / 回测请求 / 技能身份 ⇒ **409 `idempotency_conflict`**（那是另一次执行，不是重放）。
+- 提交人取自鉴权闸放行时的身份（service 凭证的 sub 或用户名），落 `submitted_by`；开放装配归一成 `open-access`（与限流分桶同一个词）。
+
+**读面**（`GET /api/runs/skills/{id}`，未知 id ⇒ 404 `skill_job_not_found`）返回一行的全部证据坐标：`skill_name` / `skill_version`、`locked_params`（原字节）+ `locked_params_hash`、`submitted_by`、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code` / `error_message`、`core_run_id`、三个时间戳。
+
+**执行与失败分类**（宿主 `queue.SkillHost`）：
+
+| 情形 | 结果 |
+|---|---|
+| core 2xx 且带 `id` | `status=completed`，`result_status` 取 core 的 `status`（`invalid` → `invalid`），写 `core_run_id` |
+| 传输层失败 / 408 / 429 / 5xx | 可重试：`attempts+1`；未超 `max_attempts` 回 `pending`，超预算 `failed` + `failure_kind=attempts_exhausted` + 告警 |
+| 其余 4xx（含 core 的三种锁定码） | 不可重试：立即 `failed` + `failure_kind=non_retryable`，`error_code` 原样保留 + 告警 |
+| 2xx 但无 `id` | 不可重试 `core_response_invalid`（重试可能再造一个 core run，而结论无处可挂） |
+
+> `CORE_BACKTEST_URL` 未配置时这**两条路由都不注册**（404）——没有执行端就没有任务面。
 
 ### 算力
 
@@ -414,7 +456,7 @@ verified-by: ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 16 条路由 → `service` 角色）。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 21 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 2）。
 - **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：

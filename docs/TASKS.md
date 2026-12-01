@@ -18,31 +18,42 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 >
 > - `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）✅ 2026-12-01：原文、施工记录、判据输出与破坏验证在 [`archive/tasks-archive-2026-12.md`](archive/tasks-archive-2026-12.md)。
 > - `ORCH-V2-P2B-SHADOW-JOB`（`I-V25.P4`）✅ 2026-12-01：同上（显式提交才生成影子任务；**不做**自动影子，开关仍关）。
-> - `ORCH-V2-P2D-SKILL-EXEC`（`I-V40.P3`）⏸ 挂起 2026-12-01：前置全在别仓，见下节「挂起」。
+> - `ORCH-V2-P2D-SKILL-EXEC`（`I-V40.P3`）🔶 2026-12-01 解除 ⏸、第一切片已落（实测复核见下节；原文 / 施工记录 / 判据输出已移入归档，活跃层只留剩余切片）。
 
-#### `ORCH-V2-P2D-SKILL-EXEC` ⏸ 挂起（`I-V40.P3`，2026-12-01 立单）
+#### `ORCH-V2-P2D-SKILL-EXEC` 🔶 进行中（`I-V40.P3`；2026-12-01 解除 ⏸）
 
-> **设计原文**（`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 表第 3 行）：落点 `orch:internal/queue/worker.go` + core API 执行；失败/降级「宿主失败重试并告警」；证据行 `E-V40-3`（判据「宿主执行带方法版本、失败重试并告警」，现状记为**门禁未建**，建成前不得声称通过）；判据命令 `go test ./internal/queue -run TestSkillExecution -v`。波次 W5，且 `I-V40.P3 → I-V43.P2`（参数包执行宿主）在等它。
+> **设计原文**（`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 表第 3 行）：落点 `orch:internal/queue` + core API 执行；失败/降级「宿主失败重试并告警」；证据行 `E-V40-3`（判据「宿主执行带方法版本、失败重试并告警」）；判据命令 `go test ./internal/queue -run TestSkillExecution -v`。波次 W5，且 `I-V40.P3 → I-V43.P2`（参数包执行宿主）在等它。
+>
+> 第一切片的原文、施工记录、判据输出与破坏验证在 [`archive/tasks-archive-2026-12.md`](archive/tasks-archive-2026-12.md)；设计取向与代价见 [`adr/0005`](adr/0005-skill-host-execution.md)。
 
-**为什么挂起**：本单要排的对象是「技能宿主执行」，它的输入是 `SkillSpec`/`SkillRun`（agent 契约）与 `locked_params`（core 锁定参数），执行对端是 core 的执行 API。**这三样实测都不存在**：
+**一、三条前置的实测复核（2026-12-01，命令与输出照抄）**
 
-1. `tellurion-agent` 无 `pkg/ai/skill`——`SkillSpec` / `SkillRun` 全仓零命中（`I-V40.P1` 未做）；
-2. `tellurion`（core）全仓 0 处 `locked_params` / `LockedParams`，`cmd/analysis` 的回测入口未强制锁定参数（`I-V40.P2` 未做）；
-3. `tellurion-contracts` 0 处 `SkillSpec` / `SkillRun`，技能执行的 wire 不存在——`tellurion-agent:pkg/ai/mcp/server.go` 的注释也自述在等 P1/P2 落地。
+原挂起单（同日立单）写的是「三条前置实测都不存在」。复核后三条的判断全部要改：
 
-在 orch 侧自造这三个契约、再用 mock 上游跑绿灯，就是**造假实现**：判据变绿只证明 mock 的行为，不证明链路上任何真实能力，且会把 `E-V40-3` 从「门禁未建」伪装成「已建成」。故本单不硬做。
+| # | 原判断 | 实测命令 | 实测输出 | 结论 |
+|---|---|---|---|---|
+| 1 | agent 无 `pkg/ai/skill` | `git -C tellurion-agent log --oneline -1 -- pkg/ai/skill`；`go test ./pkg/ai/skill -count=1` | `1ac6aef feat(backtest): I-V40.P2 …`；`ok tellurion-agent/pkg/ai/skill 0.052s` | **已落**：`pkg/ai/skill/{spec,run,host,version}.go`（`SkillSpec` 含锁定参数 / 输入白名单 / 产物 schema / 版本；`Host.Invoke` 只经 `tools.Registry.Execute`、审计 fail-closed；`ai.skill_runs`） |
+| 2 | core 全仓 0 处 `locked_params` | `git -C tellurion log --oneline -1 -- cmd/analysis/backtest_locked_params.go`；`go test ./cmd/analysis -run TestLockedParams -v`；`grep locked_params|LockedParams *.go` | `754cfd9 feat(backtest): CORE-V2-V40 回测入口强制 locked_params…`；12 个 `TestLockedParams_*` 全 `PASS`、`ok tellurion/cmd/analysis 0.086s`；**71 处 / 11 文件** | **已落**：`POST /api/backtest` 强制三键（`fill_timing` / `slippage_rate` / `commission_rate`），三码 `params_unlocked` / `locked_params_invalid` / `locked_params_drift`，实际值单源 `engine.EffectiveCostCaliber()` |
+| 3 | contracts 无技能 wire ⇒ 必须等它 | `grep -i "skill|locked_params" *.go`（`tellurion-contracts`，v0.14.0 `7f85f3e`） | `No matches found` | **仍然没有，但不再阻塞**：执行只经 core 的 `POST /api/backtest`（请求体 = 既有 `contracts.BacktestRequest` + API 层 `market` / `locked_params`），**不需要新 wire**，故不动 contracts（本仓仍 pin v0.11.0，与本单无关） |
 
-**三条前置（缺一不可，全部在别仓，本仓不代做）**：
+**结论**：走「orch 只经 core API 执行技能」分支，**不自造契约、不 mock 上游**；原「三条前置缺一不可」的重开条件已满足。
 
-| # | 前置 | 归属仓 | 判据（在各自仓真跑为绿） |
-|---|---|---|---|
-| 1 | `SkillSpec` / `SkillRun` 契约落 `pkg/ai/skill/spec.go`（`I-V40.P1`） | `tellurion-agent` | `go test ./pkg/ai/skill -run TestSkillSpec -v` |
-| 2 | 回测入口强制 `locked_params` + agent 侧校验（`I-V40.P2`） | `tellurion`（core，`cmd/analysis`）+ `tellurion-agent` | `go test ./cmd/analysis -run TestLockedParams -v` |
-| 3 | 技能执行的 wire（请求/响应 + **方法版本**字段）pin 进 `go.mod` | `tellurion-contracts` → 本仓 | contracts 升版并合入本仓 `go.mod`；`go build ./...` 通过 |
+**二、第一切片（2026-12-01 已落，一条提交）**
 
-**重开条件**：上表 1、2 的判据命令在各自仓真跑为绿，且 3 的 contracts 版本已 pin 进本仓 `go.mod`（走既有 contracts 升版流程）。三者齐备后本单的第一个切片 = 在 `internal/queue/worker.go` 的「领取 → 执行 → 写回」回路上加技能宿主执行分支（携带方法版本、失败按 `max_attempts` 重试、重试耗尽告警），判据 `go test ./internal/queue -run TestSkillExecution -v`。
+- 独立车道 `run.skill_jobs`（技能身份 + `locked_params_raw` 原字节 + 回测请求体 + `submitted_by` + 六态 + `attempts` + `core_run_id`），与 `run.backtest_jobs` 零交集，外部 `Claim` 看不见这些行。
+- 宿主回路 `queue.SkillHost`（领取 → 执行 → 写回）：可重试回 `pending`、耗尽 `failed` + `attempts_exhausted` + 告警；对端明确拒绝立即 `failed` + 原码 + 告警。
+- 执行端 `internal/coreskill`：字节拼接保证 `locked_params` 逐字节下发（不改值、不补默认）；core 的 400 三码原样回传。
+- 任务面 `POST /api/runs/skills`（202/200/400/409）+ `GET /api/runs/skills/{id}`（200/404），与既有 runs 端点同级鉴权 + 限流，提交人落 `submitted_by`。
+- 装配 fail-closed：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不起宿主、不回收。
 
-**明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不以「占位实现 + TODO」充数。
+**三、剩余（后续切片，另立单时再写判据）**
+
+- 门禁**自动**触发技能（现只有显式提交；自动触发开关仍关，理由同影子任务：谁排的、花谁的钱要可归因）。
+- 参数包执行宿主 `I-V43.P2`（等本单收口后另立单）。
+- **core 幂等入口**：core 的 `POST /api/backtest` 不认 `Idempotency-Key`，重试可能重复创建 core run（ADR 0005「代价」）。补齐需要 contracts / core 提供幂等入口——**归属 core（+ contracts 若新增 header 契约），本仓不代做**；重开条件 = core 的该能力合入且本仓 pin 的版本包含它。
+- 证据表合并：等 `run.run_evidence` 支持 `subject_kind` / `subject_id` 时把技能证据并回一张表（ADR 0005「重开条件」）。
+
+**明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不在本仓补锁定参数默认值。
 
 #### 2026-11-30 v2.0 门禁任务单（已收口）
 
@@ -56,7 +67,7 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 
 > `ORCH-CI-GATES` 已 ✅（2026-11-13），原文与施工记录在归档「2026-11-13 收口」节，索引见归档顶部检索表。
 
-**挂起 / 外部依赖只剩一条**（`ORCH-V2-P2D-SKILL-EXEC`，`I-V40.P3`，前置在 agent / core / contracts 三仓，见上节）；**其余无未做项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET` 与 `ORCH-V2-P2B-SHADOW-JOB` 同日收口并移入 2026-12 归档；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
+**挂起 / 外部依赖只剩一条**（`ORCH-V2-P2D-SKILL-EXEC` 的后续切片里，core 幂等入口那一条，见上节「三、剩余」；`I-V40.P3` 本身已解除 ⏸、第一切片已落）；**其余无未做项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET`、`ORCH-V2-P2B-SHADOW-JOB` 与 `ORCH-V2-P2D-SKILL-EXEC` 第一切片同日收口并移入 2026-12 归档；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
 
 ## 二、跨仓指针（不在本仓，勿双写）
 

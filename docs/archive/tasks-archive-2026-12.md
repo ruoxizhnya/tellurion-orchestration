@@ -1,4 +1,4 @@
-# TASKS 归档 — 2026-12
+﻿# TASKS 归档 — 2026-12
 
 > **本文件收 2026-12 收口的任务原文、施工记录、验收输出与破坏验证。** 活跃层（[`../TASKS.md`](../TASKS.md)）只装未做的事。
 > 检索：`grep -n "<任务ID或commit>" docs/archive/tasks-archive-2026-12.md`。
@@ -9,6 +9,7 @@
 |---|---|---|---|---|
 | `ORCH-V2-P1D-GRID-BUDGET` | 网格搜索预算硬闸 + 结果复用（`I-V24.P6`） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/plan -run TestPlateauBudget -v`；[ADR 0003](../adr/0003-grid-budget-and-result-reuse.md) |
 | `ORCH-V2-P2B-SHADOW-JOB` | 影子任务的车道隔离 + 证据（`I-V25.P4`） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/queue -run TestShadowJob -v`；[ADR 0004](../adr/0004-shadow-lane-isolation.md) |
+| `ORCH-V2-P2D-SKILL-EXEC` | 技能宿主执行第一切片（`I-V40.P3`，解除 ⏸） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/queue -run TestSkillExecution -v`；[ADR 0005](../adr/0005-skill-host-execution.md) |
 
 ---
 
@@ -60,3 +61,31 @@
 > - **破坏验证**：在临时目录副本（`%TEMP%\orch-break-verify-v25`，非共享工作树）把 `internal/queue/memory.go` 的 `pendingLocked` 改回「计全部 pending（含影子）」⇒ `TestShadowJob/影子不占主车道深度` 红（`primary enqueue with a shadow pending: queue: queue full: pending depth reached 1`）；还原后同命令 `ok`。副本已删除。
 > - 施工中修掉的两个真缺陷：① **迁移不可重放**——前一单留下的 `reuse` 版 CHECK 词表在库里已有 `shadow` 行时，重放会在 `ADD CONSTRAINT` 上报 `is violated by some row`，服务再也起不来；改为**只有一对** DROP/ADD 且直接用最终五项词表，并在 `ddl_test.go` 加「词表只能加一次」的守卫。② `internal/pgstore/queue.go` 被写成带 UTF-8 BOM 的文件，编译报 `invalid BOM in the middle of the file`；已去 BOM 并把「本仓 Go 文件不带 BOM」当作事实核过（全仓仅此一处）。
 > - 已知欠账（不在本单）：① 影子没有独立配额计量（只有 pending 深度上限），长时间高频影子仍会与主任务争 worker 时间片；② 影子结果与基线的**自动**比对不在编排面（strategy 侧负责），本单只保证坐标可查；③ 影子车道的 `priority` 是保留值，未来若引入多级优先级需重新确认 `-1<<20` 不撞号。
+
+#### ORCH-V2-P2D-SKILL-EXEC 🔶 2026-12-01（解除 ⏸，第一切片落地）
+
+- **① 目标**：在「领取 → 执行 → 写回」回路上加**技能宿主**分支：技能任务排得出来、跑得掉、失败可重试可告警，并且每次执行都留下能独立回答「执行了什么 / 用什么口径 / 谁提交的 / 几次尝试 / 什么终态 / 落在哪个 core run」的证据。
+- **② 上下文**：本单 2026-12-01 曾以「三条前置实测都不存在」挂起。**同日复核后三条全部过期**：`tellurion-agent` 已落 `pkg/ai/skill`（`SkillSpec` 含锁定参数 / 输入白名单 / 产物 schema / 版本，`Host.Invoke` 只经 `tools.Registry.Execute` 且审计 fail-closed；`b67bfc8`/`211903e`/`1ac6aef`）；`tellurion`（core）已在 `POST /api/backtest` 强制 `locked_params` 三键与三码（`754cfd9`）；`tellurion-contracts` 仍然没有技能 wire，但**不需要**——执行只经 core 的既有 API。另有两条架构事实决定了落点：worker 进程在 core（本仓 `internal/queue/worker.go` 只是注册表 / 心跳 / drain），`run.backtest_jobs.request_json` 必须是 `contracts.BacktestRequest`。
+- **③ 要求**：独立车道 `run.skill_jobs`（与 `run.backtest_jobs` 零交集，外部 `Claim` 看不见）；`locked_params` 按**提交方原字节**存（TEXT）并原样下发（不改值、不补默认键）；宿主按「可重试 → attempts+1 / 回 pending / 耗尽 failed+告警」与「不可重试 → 立即 failed + 原码 + 告警」两分类写回；任务面 `POST /api/runs/skills` + `GET /api/runs/skills/{id}` 与既有 runs 端点同级鉴权 + 限流，提交人落 `submitted_by`；`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不起宿主、不做回收（fail-closed）。
+- **④ 约束与非目标**：只改 `tellurion-orchestration`；不改 contracts、不建 `SkillSpec` 镜像、不 mock 上游、不在本仓补锁定参数默认值；不碰 `JobQueue` 的 10 方法冻结面；不做技能的自动触发、不做结果比对、不做技能注册表校验。
+- **⑤ 验收**：`go test ./internal/queue -run TestSkillExecution -v`（成功 + 逐字节一致 / 可重试再成功 / 耗尽 + 告警 / 400 立即失败带码）；`TestSkillValidateDoesNotCheckLockedParamKeys`、`TestSkillJobIsSeparateLane`、`TestSkillJobIdempotency`、`TestReapExpiredSkillJobs`；`go test ./internal/coreskill`（原字节拼接 + 可重试分类 + 无 id 拒绝）；`go test ./internal/httpapi -run "TestSubmitSkillHTTP|TestGetSkillHTTP|TestG2"`；`go test ./internal/pgstore -run TestPGSkill`（真库）；收口跑 `go build ./... && go vet ./... && go test ./...`。
+- **⑥ 边界**：落点 `internal/queue`（`skilljob.go` / `skilljob_memory.go` / `ddl.go`）、`internal/coreskill`（执行端）、`internal/pgstore`（`skilljobs.go` + `testdb` 清表清单）、`internal/httpapi`（`skills.go` + 路由 / 策略 / 路由普查 + `auth.go` 身份入上下文）、`cmd/orchestrationservice`（装配与宿主 loop）。
+
+> **施工记录（2026-12-01，commit 见 `git log --oneline -- docs/archive/tasks-archive-2026-12.md`）**
+>
+> - 新增：`internal/queue/skilljob.go`（`SkillJob` / `SkillJobInput.Validate` / `SkillJobStore` / `SkillExecutor` / `SkillExecError` / `SkillAlarm` / `SkillHost`）、`internal/queue/skilljob_memory.go`（内存实现）、`internal/coreskill/client.go`（`POST /api/backtest`，锁定参数字节拼接）、`internal/pgstore/skilljobs.go`（`FOR UPDATE SKIP LOCKED` 领取 + 写回 + 回收）、`internal/httpapi/skills.go`、[ADR 0005](../adr/0005-skill-host-execution.md)、测试 `internal/queue/skilljob_test.go`、`internal/coreskill/client_test.go`、`internal/httpapi/skills_test.go`、`internal/pgstore/skilljobs_test.go`。
+> - 修改：`internal/queue/ddl.go`（**只追加** `run.skill_jobs` + 幂等键唯一 + 领取索引 + `(status, lease_until)`）、`internal/httpapi/api.go`（`WithSkillJobs` + 两条路由）、`internal/httpapi/policy.go`（两条 service 角色）、`internal/httpapi/g2_test.go`（路由普查加两行）、`internal/httpapi/auth.go`（`principalCtxKey` + `principalOfRequest`，放行身份入上下文）、`cmd/orchestrationservice/main.go`（`Skills` 依赖、`-core-backtest-url` / `-core-token` / `-skill-interval` / `-skill-lease`、宿主 loop、回收扩到技能车道、`logSkillAlarm`、路由总数 19→21）、`cmd/orchestrationservice/main_test.go`（Options 7→8 + `Skills=nil` 时退回 7）、`internal/testdb`（Reset 加第九张表）、`internal/pgstore/pgstore_test.go`（表清单）、`internal/queue/ddl_test.go`（表清单 + TEXT 列 / 索引断言）。
+> - 判据实跑（真库 `postgres://…:5432/tellurion_orchestration_test`）：
+>   - `go test ./internal/queue -run TestSkillExecution -v` → `ok`（4 个子用例全绿：`success_keeps_locked_params_verbatim` / `retryable_failure_returns_to_pending_then_succeeds` / `attempts_exhausted_fails_and_alarms` / `non_retryable_400_fails_immediately_with_code`）；
+>   - `go test ./internal/queue -run "TestSkill|TestReapExpiredSkillJobs"` → `ok`；
+>   - `go test ./internal/coreskill` → `ok`（逐字节拼接 `{"locked_params":<原字节>,…}`；400 三码不可重试；2xx 无 id 拒绝）；
+>   - `go test ./internal/httpapi -run "TestSubmitSkillHTTP|TestGetSkillHTTP"` → `ok`（202 / 200 / 400 / 409 / 200 读面 / 404）；
+>   - `go test ./internal/pgstore -run TestPGSkill` → `ok`（真库：原字节往返、幂等判据、租约回收、非 owner 拒写、主车道不可见）。
+> - 三条前置的复核命令与输出（照抄）：
+>   - `go test ./pkg/ai/skill -count=1`（`tellurion-agent`）→ `ok tellurion-agent/pkg/ai/skill 0.052s`；`git log --oneline -1 -- pkg/ai/skill` → `1ac6aef feat(backtest): I-V40.P2 …`；
+>   - `go test ./cmd/analysis -run TestLockedParams -v`（`tellurion`）→ 12 个 `TestLockedParams_*` 全 `PASS`、`ok tellurion/cmd/analysis 0.086s`；`git log --oneline -1 -- cmd/analysis/backtest_locked_params.go` → `754cfd9 …`；`locked_params|LockedParams` 在 Go 文件里 **71 处 / 11 文件**；
+>   - `tellurion-contracts`（v0.14.0 `7f85f3e`）`grep -i "skill|locked_params" *.go` → `No matches found`（仍然没有，但本单不需要新 wire）。
+> - 全量：`go build ./... && go vet ./... && go test ./... -count=1 -cover` 全绿；覆盖率 `internal/queue 89.5%`、`internal/coreskill 82.3%`、`internal/pgstore 84.5%`、`internal/httpapi 84.3%`、`internal/plan 88.2%`、`internal/parents 71.5%`、`internal/replay 100%`、`cmd/orchestrationservice 39.8%`（`internal/queue` 由 92.1% 降到 89.5%：新增约 700 行含 panic 分支与 loop 退出路径，未覆盖集中在 `NewSkillHost` 的 panic 与 `SkillHost.Run` 的日志分支）。
+> - **破坏验证**：在临时目录副本（`%TEMP%\orch-break-verify-v40`，非共享工作树）把 `internal/queue/skilljob_memory.go` 的入队改成 `LockedParams: []byte("{}")`（模拟「orch 侧丢参数 / 补默认值」）⇒ `TestSkillExecution/success_keeps_locked_params_verbatim` 红：`executor received locked_params = "{}", want "{\"fill_timing\":\"next_open\",\"slippage_rate\":0.00030,\"commission_rate\":0.0001}" (verbatim)`；还原后同命令 `ok`。副本已删除。
+> - 施工中修掉的两个真缺陷：① `claimSkillSQL` 的 `RETURNING` 用了裸列名，而该语句 `UPDATE … FROM (SELECT …) AS c` 里外层 `j` 与子查询 `c` 都有 `id` ⇒ PG 报 `column reference "id" is ambiguous`；改为从 `skillCols` 派生带 `j.` 前缀的列表（一份列名两处派生，防再次漂移）。② `internal/testdb` 的 `Reset` 是固定表清单，漏 `run.skill_jobs` ⇒ 用例之间互相看见对方的行（`created=false`）；已加进 TRUNCATE。
+> - 已知欠账（不在本单）：① core 的 `POST /api/backtest` 不认 `Idempotency-Key`，可重试路径可能重复创建 core run（ADR 0005「代价」，补齐归属 core / contracts）；② 告警只有进程日志（与主队列 `attempts_exhausted` 同一条处置：可查即告警面）；③ 技能证据与 `run.run_evidence` 分家，等 `run_evidence` 支持 `subject_kind` / `subject_id` 时合并（ADR 0005「重开条件」）；④ 门禁自动触发技能未做（显式提交才生成）。

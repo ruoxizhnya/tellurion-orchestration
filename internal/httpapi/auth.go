@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -107,6 +108,21 @@ func (s *Server) guarded(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireAuth(h).ServeHTTP
 }
 
+// principalCtxKey 是「放行时的调用方身份」在请求上下文里的键。
+//
+// 鉴权闸早就算出这个身份（只用来分桶限流）；技能提交要把它落到行上
+// （`submitted_by`）才能回答「谁提交了这次技能运行」。传上下文而不是另加一层
+// 包装类型：所有既有 handler 的签名一个字都不动。
+type principalCtxKey struct{}
+
+// principalOfRequest 返回鉴权放行时的调用方身份；`""` = 开放装配（无身份概念）。
+func principalOfRequest(r *http.Request) string {
+	if v, ok := r.Context().Value(principalCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // requireAuth 是 fail-closed 闸：未装配 Authorizer → 503；无凭证 → 401；角色不足 → 403；
 // 通过鉴权后按调用方身份限流（超限 → 429 `rate_limited` + `Retry-After`）。
 //
@@ -132,7 +148,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 				})
 				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalCtxKey{}, principal)))
 		case errors.Is(err, ErrAuthUnavailable):
 			writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "authentication is not configured", Code: "auth_unavailable"})
 		case errors.Is(err, ErrUnauthenticated):

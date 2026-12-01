@@ -318,7 +318,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 | R2 | **结果本体指针指向哪** | 今天 `backtest_jobs.result JSONB` 存内容；本仓边界禁止存内容；artifact store 归属未定（strategy 仓？core state store？） | 由 core 的 state store / strategy artifact 服务提供内容读取面，本仓只存 `result_uri`；O1 切读时一并落 |
 | R3 | **per-run seed / 策略参数** | `BacktestRequest` 没有 `Seed` 与 `StrategyParams`；seed 是进程级 `Config.Seed`（`pkg/backtest/engine.go:35`），params 只有默认值（`pkg/backtest/provenance.go:226`） | interim：编排配置固定 worker seed、同部署同值，`run_spec_hash` 记生效 seed；per-run 覆写要改冻结的 RunSpec（QT-21 / SPEC 评审），不在 QT-44 擅改 |
 | R4 | **`JobQueue` port 的归属与版本** | contracts 今天 `JobQueue` 零命中；本仓是 S0 占位；core 需要 adapter | S1 迁 contracts（core adapter + 本仓实现 = 两个使用方，满足 ADR-0001 ①）；先在本仓落同名接口，contracts 发布后切 import。`RunStateStore` **不新增**（H5 作废） |
-| R5 | **鉴权与 worker 身份** | ✅ **已落 2026-11-09（`SVC-ORCH-G1`）**：`/api/*` 16 条路由全部 service 角色，worker 注册 / drain 由凭证角色约束；原冲突（C 组端点未实现 / worker_id 可伪造 / 与 QT-50 ④ 未合流）已消除 | 与 QT-50 ④ 同一套 `unauthenticated` / `forbidden`；worker 注册必须带凭证（不能只报一个 id）；`drain` 只能由运维角色调用 |
+| R5 | **鉴权与 worker 身份** | ✅ **已落 2026-11-09（`SVC-ORCH-G1`）**：`/api/*` 全部路由 service 角色（落单时 16 条，2026-12-01 起 21 条：网格 1 + 影子 1 + 技能 2），worker 注册 / drain 由凭证角色约束；原冲突（C 组端点未实现 / worker_id 可伪造 / 与 QT-50 ④ 未合流）已消除 | 与 QT-50 ④ 同一套 `unauthenticated` / `forbidden`；worker 注册必须带凭证（不能只报一个 id）；`drain` 只能由运维角色调用 |
 | R6 | **batch / walkforward 的子 run 关系** | ✅ **已裁 2026-10-25（裁-13）**：建**一张** `run.parent_jobs`（`kind` + `plan_canonical`/`plan_hash` + 三值汇总），子 run 用 `run.backtest_jobs.parent_job_id` 列 + 索引表达；**不**塞 `request_json`（`request_canonical` 锚点已证明 JSONB 不能当身份），**不**建两张实体表（两种父共用一套生命周期，`internal/plansuite` 已钉「不各写一套」）。`batch_runs` / `walk_forward_reports` 降为迁移期旧表、停写。落地见 §9.8 施工 ⑦ |
 | R7 | **队列深度与 `queue_full` 阈值** | 今天无上限（每 job 一个 goroutine）；429 语义在新端点冻结，但阈值是部署配置 | 契约只冻结「达上限 → 429 + `queue_full`」；默认值由部署配置给出（建议 `max_pending = worker 数 × 4`，压测后定），不进契约 |
 | R8 | **`cancelling` 行的租约回收出口**（2026-10-23 施工 ① 新登记；**已裁 2026-10-23 = 选 (a)**；**已落 施工 ④，两个实现同批**） | §9.5 的 `ReapExpired` 只定义了 `running` 的回收：`cancelling` 行的 owner 若崩溃，`AckCancel` 因租约过期拒绝、`ReapExpired` 又不处理它——该行会永久停在中间态 | ✅ 落地形状：`ReapExpired` 的第二类迁移「`cancelling` 且租约过期 → `cancelled`」，**不**计 attempts（它不是重试，是给已作废的结果收尾）。内存侧在 `Memory.ReapExpired` 的分支里；PG 侧是 `reapCancellingSQL` 这条**独立语句**（`reapSQL` 保持原样：两条判据不同形就不合并成一条带 CASE 的 UPDATE）。钉子：`qtest.ReapLandsOrphanedCancellingRow`（两侧同跑），破坏腿见 `docs/TASKS.md` 施工 ④ |
@@ -469,3 +469,12 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **失败留痕**：每次相关性调用失败（传输层 / 非 2xx / 缺 `method_version`）都往 `run.evidence_attempts` 追加一行（`status=failed` + 本仓错误码 + 上游码 + 调用坐标），502 报文带 `attempt_id`，读面 `GET /api/runs/{id}/evidence-attempts`。门禁三态互斥：证据非空 = 做成了；尝试非空 = 做了但失败；皆空 = 没做。**证据表保持纯净**（只有上游返回的行），理由见 ADR 0002 的补记。
 - **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation}`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
 - **边界重申**：是否「同一冻结输入逐位一致」、相关性 `pass` 是否意味着策略去留，都由调用方 / 门禁记录拿证据判断；本仓不比较结果、不下结论（`pass` 仅作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支）。
+
+### 10.2 已落地：技能宿主执行（2026-12-01，`I-V40.P3` 第一切片）
+
+- **分层**（依赖方向仍单向）：`httpapi/skills.go`（任务面）→ `queue/skilljob*.go`（`SkillJobStore` port + `SkillHost` 回路 + 内存实现）→ `pgstore/skilljobs.go`（`run.skill_jobs`）；执行端 `internal/coreskill` 只依赖 `queue` 的 DTO（`queue` 不反向依赖它）。
+- **独立车道**：`run.skill_jobs` 与 `run.backtest_jobs` 同库不同表、各自领取。外部 `JobQueue.Claim` 看不见技能行 —— 冻结的 10 方法集与 `RunRecord` 一个字没动。
+- **执行只经 core 的既有 API**：宿主把行上的 `locked_params`（**原字节**）与调用方给的 `backtest` 请求体拼成 core 的 `POST /api/backtest` 请求（`contracts.BacktestRequest` + API 层 `market` / `locked_params`）。contracts 无新增形状，本仓也不镜像 `SkillSpec`。
+- **行即证据**：技能名 / 版本、`locked_params_raw` + hash、`submitted_by`、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code`、`core_run_id`。**不写** `run.run_evidence`：那张表的主体外键指向 `run.backtest_jobs`，技能行不在其中，写证据只能伪造主体。取舍与**重开条件**（等 `run_evidence` 支持 `subject_kind` / `subject_id` 时合并）见 [`adr/0005`](adr/0005-skill-host-execution.md)。
+- **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配）。
+- **已知代价**：core 的 `POST /api/backtest` 不认 `Idempotency-Key`，重试可能重复创建 core run（ADR 0005 记入「代价」）；告警只有进程日志。

@@ -1,16 +1,20 @@
 // Command orchestrationservice 是编排服务的进程装配（X5 的第一个可运行件）。
 //
-// 今天它做的四件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
+// 今天它做的五件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
-// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 = 19 条 `/api/*`，加
-// `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时）。
+// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 2 = 21 条
+// `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
+// → 技能宿主 loop（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
-//   - 不执行 run：领取后的内核装配属 core / NT 两侧，本仓没有引擎（§5 边界）；
+//   - 不执行回测 run：领取后的内核装配属 core / NT 两侧，本仓没有引擎（§5 边界）；
 //   - 不做 worker 进程本身：worker 在 core（`tellurion:cmd/worker`），本仓只提供
 //     派活 / 打活 HTTP 面；心跳超时回收走可选接口 queue.WorkerReaper（§9.7 R10）。
+//   - 技能宿主不是第二个引擎：它只把技能行上的**锁定参数原字节**与调用方给的
+//     回测请求体拼起来，打 core 的 `POST /api/backtest`（ADR 0005）。未配置
+//     `CORE_BACKTEST_URL` ⇒ 技能行只入队、不执行（fail-closed，不静默假装跑过）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 19 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 21 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -33,6 +37,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 	kithttp "github.com/ruoxizhnya/tellurion-kit/auth/httpadapter"
 
+	"tellurion-orchestration/internal/coreskill"
 	"tellurion-orchestration/internal/correlation"
 	"tellurion-orchestration/internal/httpapi"
 	"tellurion-orchestration/internal/pgstore"
@@ -49,6 +54,7 @@ type Deps struct {
 	Artifacts queue.ArtifactStore
 	Evidence  queue.EvidenceStore
 	Reuse     queue.ReuseIndex
+	Skills    queue.SkillJobStore
 	Store     *pgstore.Store
 }
 
@@ -64,6 +70,7 @@ var (
 	_ queue.ArtifactStore       = (*pgstore.Artifacts)(nil)
 	_ queue.EvidenceStore       = (*pgstore.Evidence)(nil)
 	_ queue.ReuseIndex          = (*pgstore.ReuseIndex)(nil)
+	_ queue.SkillJobStore       = (*pgstore.SkillJobs)(nil)
 )
 
 func main() {
@@ -95,6 +102,14 @@ func run() error {
 			"analytics 基地址（空 = 不装配相关性证据端点，P1c 端点不注册）")
 		analyticsToken = flag.String("analytics-token", os.Getenv("ANALYTICS_SERVICE_TOKEN"),
 			"调用 analytics 的服务凭证（空 = 不带 Authorization，部署未开鉴权时如此）")
+		coreBacktestURL = flag.String("core-backtest-url", os.Getenv("CORE_BACKTEST_URL"),
+			"core 回测入口基地址（空 = 不装配技能提交面、不启动技能宿主——技能行只入队不执行）")
+		coreToken = flag.String("core-token", envFirst("CORE_SERVICE_TOKEN", "SERVICE_TOKEN"),
+			"调用 core 的 service 凭证（空 = 不带 Authorization）")
+		skillEvery = flag.Duration("skill-interval", time.Second,
+			"技能宿主轮询间隔（<=0 取 1s）")
+		skillLease = flag.Duration("skill-lease", queue.DefaultSkillLease,
+			"技能领取的租约时长（宿主必须在到期前写回；过期由回收接手）")
 	)
 	flag.Parse()
 
@@ -145,7 +160,20 @@ func run() error {
 		Artifacts: store.Artifacts(),
 		Evidence:  store.Evidence(),
 		Reuse:     store.ReuseIndex(),
+		Skills:    store.SkillJobs(pgstore.Options{DefaultMaxAttempts: *maxAttempts}),
 		Store:     store,
+	}
+
+	// 技能宿主需要一个真执行端：core 的 `POST /api/backtest`。URL 空 ⇒ 不起宿主、
+	// 也不注册提交面（见 apiOptions）——技能行走不到「看着排上了、其实没人跑」那一步。
+	executor, err := skillExecutor(*coreBacktestURL, *coreToken)
+	if err != nil {
+		return err
+	}
+	if executor == nil {
+		// 没有执行端就**不装任务面**：注册了提交路由等于让人把活排给一个没人跑的
+		// 队列（比 404 更难查）。回收也一并跳过——没有生产者就没有过期行。
+		deps.Skills = nil
 	}
 
 	// 相关性证据端点需要一个真上游：URL 空 ⇒ 不装配（不注册假端点，
@@ -167,7 +195,20 @@ func run() error {
 		}
 	}
 	if *reapEvery > 0 {
-		go reap(ctx, deps.Jobs, reaper, *reapEvery, *heartbeatTO)
+		go reap(ctx, deps.Jobs, deps.Skills, reaper, *reapEvery, *heartbeatTO)
+	}
+
+	// 技能宿主：只有执行端就位才启动（fail-closed）。租约为 0 属于部署错误，
+	// 在监听之前拒绝——带着 0 租约的宿主会每次领取立刻被判过期。
+	if executor != nil {
+		if *skillLease <= 0 {
+			return fmt.Errorf("-skill-lease must be positive, got %s", *skillLease)
+		}
+		host := queue.NewSkillHost(deps.Skills, executor, queue.SkillHostOptions{
+			Lease: *skillLease,
+			Alarm: logSkillAlarm{},
+		})
+		go host.Run(ctx, *skillEvery)
 	}
 
 	// worker 打活面的两条能力断言（X5c）。放在监听之前：带着「以为会按内核
@@ -214,8 +255,8 @@ func run() error {
 		}
 	}()
 
-	log.Printf("orchestrationservice: listening on %s (max_pending=%d, reap=%s, heartbeat_timeout=%s, auth=%t, auth_scope=%s, rate_limit=%g/s burst=%d, analytics=%t)",
-		*addr, *depth, *reapEvery, *heartbeatTO, mode == authModeEnforced, httpapi.AuthStatus, *ratePerSec, *rateBurst, runner != nil)
+	log.Printf("orchestrationservice: listening on %s (max_pending=%d, reap=%s, heartbeat_timeout=%s, auth=%t, auth_scope=%s, rate_limit=%g/s burst=%d, analytics=%t, skill_host=%t)",
+		*addr, *depth, *reapEvery, *heartbeatTO, mode == authModeEnforced, httpapi.AuthStatus, *ratePerSec, *rateBurst, runner != nil, executor != nil)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("listen: %w", err)
 	}
@@ -251,6 +292,32 @@ func analyticsRunner(baseURL, token string) (httpapi.CorrelationRunner, error) {
 	return client, nil
 }
 
+// skillExecutor 按配置构造技能执行端（core 的 `POST /api/backtest`）。
+//
+// URL 空 ⇒ nil：调用方据此**不注册**技能面、不启动宿主。与 analyticsRunner 同一条
+// 理由——注册一个没人执行的任务面，会把「未接通」伪装成「已排上」。
+func skillExecutor(baseURL, token string) (queue.SkillExecutor, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return nil, nil
+	}
+	client, err := coreskill.New(baseURL, coreskill.Options{Token: token})
+	if err != nil {
+		return nil, fmt.Errorf("core backtest: %w", err)
+	}
+	return client, nil
+}
+
+// logSkillAlarm 是生产装配的告警出口：技能执行失败必须留下一条能被人读到的日志
+// （行上的 `error_code` 回答「为什么失败」，这里回答「谁该被叫醒」）。
+type logSkillAlarm struct{}
+
+// Alarm 实现 queue.SkillAlarm。
+func (logSkillAlarm) Alarm(_ context.Context, ev queue.SkillAlarmEvent) error {
+	log.Printf("orchestrationservice: SKILL ALARM job=%s skill=%s@%s kind=%s code=%s attempts=%d/%d submitted_by=%s: %s",
+		ev.JobID, ev.SkillName, ev.SkillVersion, ev.FailureKind, ev.Code, ev.Attempts, ev.MaxAttempts, ev.SubmittedBy, ev.Message)
+	return nil
+}
+
 // apiOptions 组装 HTTP 面的装配项。
 //
 // 抽成纯函数是为了让「证据门接没接、相关性面接没接」成为可测事实：装配漏一项
@@ -265,6 +332,9 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 		httpapi.WithAuthorizer(authorizer),
 		httpapi.WithRateLimit(ratePerSec, rateBurst),
 		httpapi.WithWorkers(deps.Workers, httpapi.WorkerOptions{Lease: workerLease}),
+	}
+	if deps.Skills != nil {
+		opts = append(opts, httpapi.WithSkillJobs(deps.Skills))
 	}
 	if runner != nil {
 		opts = append(opts, httpapi.WithCorrelation(runner))
@@ -436,7 +506,7 @@ func envFirst(names ...string) string {
 // 为什么要有它：worker 崩溃后那一行会一直卡在 running，没有 reaper 就没人再派活；
 // core 侧的旧做法是**启动时**把 running 刷成 failed（CleanupStaleRunning），
 // 多 worker 下等于互相误杀（§9.1 F1），这里按租约过期判定、不按进程生死。
-func reap(ctx context.Context, jobs queue.JobQueue, workers queue.WorkerReaper, every, heartbeatTimeout time.Duration) {
+func reap(ctx context.Context, jobs queue.JobQueue, skills queue.SkillJobStore, workers queue.WorkerReaper, every, heartbeatTimeout time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -444,7 +514,7 @@ func reap(ctx context.Context, jobs queue.JobQueue, workers queue.WorkerReaper, 
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			reapOnce(ctx, jobs, workers, heartbeatTimeout, time.Now().UTC())
+			reapOnce(ctx, jobs, skills, workers, heartbeatTimeout, time.Now().UTC())
 		}
 	}
 }
@@ -452,13 +522,23 @@ func reap(ctx context.Context, jobs queue.JobQueue, workers queue.WorkerReaper, 
 // reapOnce 是一轮回收。抽出来是为了能测：ticker 循环本身没有可断言的行为，
 // 「两个回收都真的被调用」才是。
 //
+// 技能车道的回收与主队列同轮做：它判的同样是「owner 已经不在了」，只是对象换成了
+// `run.skill_jobs`。skills 为 nil（未装配执行端）时跳过——没有生产者就没有过期行。
+//
 // 失败只记日志、不返回错误：下一轮还会再来（这条腿必须可重入）。把它升级成退出
 // 会让一次数据库抖动停掉整个服务。
-func reapOnce(ctx context.Context, jobs queue.JobQueue, workers queue.WorkerReaper, heartbeatTimeout time.Duration, now time.Time) {
+func reapOnce(ctx context.Context, jobs queue.JobQueue, skills queue.SkillJobStore, workers queue.WorkerReaper, heartbeatTimeout time.Duration, now time.Time) {
 	if n, err := jobs.ReapExpired(ctx, now); err != nil {
 		log.Printf("orchestrationservice: reap expired leases: %v", err)
 	} else if n > 0 {
 		log.Printf("orchestrationservice: reaped %d expired leases", n)
+	}
+	if skills != nil {
+		if n, err := skills.ReapExpiredSkills(ctx, now); err != nil {
+			log.Printf("orchestrationservice: reap expired skill leases: %v", err)
+		} else if n > 0 {
+			log.Printf("orchestrationservice: reaped %d expired skill leases", n)
+		}
 	}
 	if workers == nil || heartbeatTimeout <= 0 {
 		return

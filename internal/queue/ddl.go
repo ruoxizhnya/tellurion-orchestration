@@ -252,6 +252,61 @@ var migrations = []string{
 	// `(priority, status)`。不建索引的话影子深度检查会退化成全表扫。
 	`CREATE INDEX IF NOT EXISTS backtest_jobs_priority_status_idx
 		ON run.backtest_jobs (priority, status)`,
+
+	// ── 2026-12-01 技能宿主执行（I-V40.P3 第一切片）━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 技能任务走**独立车道**：`run.backtest_jobs` 的 `request_json` 必须是
+	// `contracts.BacktestRequest`（worker 按它执行），而技能请求是「技能身份 +
+	// 锁定参数 + 对端回测请求体」三件东西；塞进那张表只能伪造一个 run 并绕过
+	// Enqueue 的校验。故另开一张表，`JobQueue.Claim` 永远看不见这些行
+	// （docs/adr/0005-skill-host-execution.md）。
+	//
+	// 行的形状即证据：`skill_name` / `skill_version`（执行了什么）、
+	// `locked_params_raw` + `locked_params_hash`（什么口径，原字节可追）、
+	// `submitted_by`（谁提交的）、`attempts`（几次尝试）、`status` /
+	// `result_status` / `error_code` / `failure_kind`（终态与错误码）、
+	// `core_run_id`（对端落在哪个 run）。
+	//
+	// `locked_params_raw` 是 TEXT 而不是 JSONB：原字节就是下发内容，JSONB 会规范化
+	// 数字文本（`1e-05` 读回 `0.00001`），「原样下发」会当场失效——与
+	// `backtest_jobs.request_canonical` 同一条实测教训。
+	`CREATE TABLE IF NOT EXISTS run.skill_jobs (
+		id                TEXT PRIMARY KEY,
+		idempotency_key   TEXT,
+		skill_name        TEXT NOT NULL,
+		skill_version     TEXT NOT NULL,
+		locked_params_raw TEXT NOT NULL,
+		locked_params_hash CHAR(64) NOT NULL,
+		request_json      JSONB NOT NULL,
+		request_canonical TEXT NOT NULL,
+		request_hash      CHAR(64) NOT NULL,
+		submitted_by      TEXT NOT NULL,
+		status            TEXT NOT NULL DEFAULT 'pending'
+		                  CHECK (status IN ('pending','running','cancelling','completed','failed','cancelled')),
+		result_status     TEXT
+		                  CHECK (result_status IS NULL OR result_status IN ('completed','invalid','failed')),
+		failure_kind      TEXT
+		                  CHECK (failure_kind IS NULL OR failure_kind IN ('non_retryable','attempts_exhausted')),
+		attempts          INT NOT NULL DEFAULT 0,
+		max_attempts      INT NOT NULL DEFAULT 3,
+		worker_id         TEXT,
+		lease_until       TIMESTAMPTZ,
+		core_run_id       TEXT,
+		error_code        TEXT,
+		error_message     TEXT,
+		created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+		started_at        TIMESTAMPTZ,
+		completed_at      TIMESTAMPTZ
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS skill_jobs_idempotency_key_uidx
+		ON run.skill_jobs (idempotency_key) WHERE idempotency_key IS NOT NULL`,
+	// 领取顺序 created_at ASC → id ASC，与内存实现的排序逐键同形。
+	`CREATE INDEX IF NOT EXISTS skill_jobs_claim_idx
+		ON run.skill_jobs (created_at ASC, id ASC)
+		WHERE status = 'pending'`,
+	// 回收（租约过期）与运维读面按 (status, lease_until) 点查。
+	`CREATE INDEX IF NOT EXISTS skill_jobs_status_idx
+		ON run.skill_jobs (status, lease_until)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

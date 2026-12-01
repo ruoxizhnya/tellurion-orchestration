@@ -39,6 +39,7 @@ type Server struct {
 	reuse       queue.ReuseIndex
 	replays     *replay.Service
 	shadow      *queue.ShadowService
+	skills      queue.SkillJobStore
 	correlation CorrelationRunner
 	authorizer  Authorizer
 	limiter     *rateLimiter
@@ -117,6 +118,22 @@ func WithCorrelation(runner CorrelationRunner) Option {
 	}
 }
 
+// WithSkillJobs 装配技能运行面（I-V40.P3）：
+//   - `POST /api/runs/skills`（提交，入队 + 落 `submitted_by`）；
+//   - `GET /api/runs/skills/{id}`（读一行：执行了什么、什么口径、谁提交、几次尝试、
+//     终态与错误码、对端 core run）。
+//
+// 未提供时两条都不注册：没有技能表就答不出「这次技能执行落在哪」，注册只会给
+// 一个假的 404。装配了它**不等于**会执行——执行宿主在进程装配层，且只在
+// `CORE_BACKTEST_URL` 非空时启动（未配置 = 不执行，fail-closed）。
+func WithSkillJobs(store queue.SkillJobStore) Option {
+	return func(s *Server) {
+		if store != nil {
+			s.skills = store
+		}
+	}
+}
+
 // WithRateLimit 覆盖默认限流（每秒 perSecond 个令牌、突发 burst）。
 // perSecond <= 0 或 burst <= 0 ⇒ 关闭限流（仅测试用）。默认值与兄弟仓
 // 一致（50 rps / 突发 200），部署参数见 cmd/orchestrationservice 的
@@ -187,6 +204,12 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	}
 	if s.shadow != nil {
 		s.mux.HandleFunc("POST /api/runs/shadow", s.guarded(s.submitShadow))
+	}
+	if s.skills != nil {
+		// `GET /api/runs/skills/{id}` 比 catch-all `GET /api/runs/{rest...}` 更具体，
+		// 两者可共存（注册期不冲突）。
+		s.mux.HandleFunc("POST /api/runs/skills", s.guarded(s.submitSkill))
+		s.mux.HandleFunc("GET /api/runs/skills/{id}", s.guarded(s.getSkill))
 	}
 	if s.replays != nil {
 		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))
