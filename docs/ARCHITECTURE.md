@@ -452,9 +452,13 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 
 ## 10. v2.0 目标增量（目标，非现状）
 
-> 本节只记**本仓在 v2.0 中会多做什么**，是目标而非现状；现行行为以上文与三份契约为准。v2.0 的唯一目标真相在 `tellurion-docs:docs/design/v2-0-target-architecture.md`，本仓不复制其正文；施工只认 `tellurion:docs/TASKS.md` 的工单，所需 ADR 未 `Accepted` 前不得当成已批准，未触发不建设。（2026-11-30 增补）
+> 本节只记**本仓在 v2.0 中会多做什么**，是目标而非现状；现行行为以上文与三份契约为准。v2.0 的唯一目标真相在 `tellurion-docs:docs/design/v2-0-target-architecture.md`，本仓不复制其正文；施工只认 `tellurion:docs/TASKS.md` 的工单，所需 ADR 未 `Accepted` 前不得当成已批准，未触发不建设。（2026-11-30 首增；2026-12-01 下推补齐「位置 / 契约边界 / 依赖方向 / 验收指向」四要素）
 
+- **位置（v2 目标）**：任务域与算力出口（schema `run` 的唯一 owner），也是**证据账本的归属地**——`run.run_evidence` 只追加，core 只做读取面（方案 B）。v2.0 里本仓承担 5 组 `V-`（V-24 / V-25 / V-32 / V-40 / V-43）的 5 个 `I-` 点，全部是「调度 + 留痕」，没有一个是「解释 + 重算」。
 - **本仓增量**：按门禁调度重放、样本外、影子与前瞻 paper 对照，保留任务与证据坐标。
+- **对外契约边界**：`run.*` schema（`db-schema.md`）与任务面 / 证据面 HTTP（`api-schema.md`）。证据表保持纯净——只有上游返回的行；调用失败另记 `run.evidence_attempts`，不写进证据表（ADR 0002 补记）。v2 目标不新增解释面：`pass` 只作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支。
+- **依赖方向**：上游 `contracts`（`RunSpec` / `ResultSpec` / `JobRecord`）+ `kit`；调 core 引擎派活。被 core / agent 经 HTTP 调。v2 不改变。
+- **验收判据指向**：5 组 `V-` / 5 个 `I-` 点 / 5 条 `E-`，逐条见 §10.3。其中 `E-V40-3` 的**宿主腿**（队列重试 / 告警）在本仓，当前 ⏸。
 - **门禁关联**：P1a（重放证据）、P1c、P2b（影子 → 前瞻 paper 排序）。
 - **不变边界**：不解释结果、不重算权威指标、不做风控裁决；`run` 是任务域，不含订单 / 持仓。
 
@@ -480,3 +484,15 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；配了 `-skill-schedule-file` 但无执行端 ⇒ 拒绝启动。非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配），配了调度文件再起 `SkillScheduler`（`-skill-schedule-tick` / `-skill-schedule-max-pending` 可配）。
 - **幂等**：每次执行都带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试撞上的是重放而不是新建；`Idempotent-Replay: true` 由宿主记日志。残余只在 core 同步腿的内存表跨重启时（ADR 0005「代价」）。
 - **已知代价**：告警只有进程日志（与主队列 `attempts_exhausted` 同处置：可查即告警面）；core 同步腿的幂等表为进程内存，重启后紧接着的那次重试仍可能建出第二个 run（识别面 = 行上 `attempts` + 告警，补齐归属 core）。
+
+### 10.3 本仓承担的 `V-` 与验收判据指向（指针，2026-12-01 下推）
+
+> 只列 **ID 与落点**，不复述判据正文：判据原文 / 失败条件 / 命令以 `tellurion-docs:docs/design/v2-0-implementation-design.md` §3 为准，落地状态以 `tellurion-docs:docs/design/v2-0-landing-rate.md` 为准。`E-` 取自该点 `验收` 列与 §3 矩阵 `绑定 I-` 列的并集。
+
+| V | 本仓 `I-` 点 | 验收 `E-` |
+|---|---|---|
+| V-24 | I-V24.P6 | E-V24-2 |
+| V-25 | I-V25.P4 | E-V25-2 |
+| V-32 | I-V32.P3 | E-V32-2 |
+| V-40 | I-V40.P3 | E-V40-3 |
+| V-43 | I-V43.P5 | E-V43-1 |
