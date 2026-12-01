@@ -51,6 +51,7 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 
 - `run.run_evidence` 追加主体两维 `subject_kind` / `subject_id`（`run` / `skill_job`），`run_id` 改可空；**只前滚、不改原 `CREATE TABLE`**。
 - 迁移守卫式可重放：`ADD COLUMN IF NOT EXISTS` + `DO` 块守卫（`DROP NOT NULL` / 回填 / `ADD CONSTRAINT`）；kind 词表替换为最终形态（含 `skill`，新约束名 `run_evidence_kind_vocab`，老名只 `DROP IF EXISTS`）。
+- **证据词表二次扩（2026-12-01，`ORCH-V2-V25-P2`）**：最终词表补 `shadow_comparison` / `shadow_spec` / `oos`（九值）。守卫从「约束存在即跳过」升级为「读到最终词表才跳过，否则先 `DROP CONSTRAINT IF EXISTS` 再 `ADD`」——原写法下存量库永远停在 6 值词表，写入 `shadow_spec` 被库侧 CHECK 拒（真库实测：`TestPGShadowLane` / `TestPGShadowClaimOrder` 红，且已随 core 上报上线）。判据：`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run TestPGKindVocabularyUpgradesFromLegacy`（把库退回 6 值 → `Migrate` → 九值、存量 `reuse` 行不丢、`shadow_spec` 可写、未知 kind 仍被拒）。
 - 存量行回填 `subject_kind='run'`、`subject_id=run_id`：旧 `ListEvidence(run_id)` 语义不变，旧行仍可读可查。
 - 技能宿主收尾写一条 `kind=skill` 证据（七项坐标；`locked_params_raw` 以字符串承载原字节，hash 必须等于其 canonical sha256）；读面 `GET /api/runs/skills/{id}/evidence` 一次查全，不要求调用方拼表。
 - 判据：`go test ./internal/queue -run "EvidenceSubject|SkillHostWritesMergedEvidence"`、`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run "PGEvidence_Subject"`、`go test ./internal/httpapi -run TestGetSkillEvidenceHTTP`；主体缺失 / 类型与 kind 不匹配 ⇒ `ErrInvalidInput`。

@@ -234,7 +234,9 @@ var migrations = []string{
 	// ── 2026-12-01 v2 证据词表：复用 + 影子 + 技能（I-V24.P6 / I-V25.P4 / ADR 0005）━━━
 	//
 	// 一次扩到最终词表：`reuse`（命中既有结论）、`reuse_conflict`（同身份多指纹的
-	// 冲突留证）、`shadow`（影子对照坐标）、`skill`（技能宿主执行证据，证据表合并）。
+	// 冲突留证）、`shadow`（影子对照坐标）、`shadow_comparison`（对照结论）、
+	// `shadow_spec`（core 上报的口径锁档）、`oos`（样本外结论）、`skill`（技能宿主
+	// 执行证据，证据表合并）。
 	//
 	// **只有这一版**（先 `reuse` 版、再补 `shadow` 版、最后再补 `skill` 版是错的）：
 	// 本仓迁移没有版本表、每次启动**整体重放**（docs/db-schema.md §4），所以任何一版
@@ -246,7 +248,37 @@ var migrations = []string{
 	// 老名字每次启动 `DROP ... IF EXISTS`（CREATE TABLE 的内联 CHECK 与本条早先的
 	// 显式命名都是它）；新名字用守卫 ADD——重放时约束已存在就跳过，不做无谓的
 	// 「删了再加」（那会让每次启动都全表校验一遍）。
+	//
+	// **2026-12-01 补 `shadow_comparison` / `shadow_spec` / `oos`（ORCH-V2-V25-P2）**：
+	// 上面「已存在就跳过」的守卫有个盲区——存量库的约束是 6 值版，`IF NOT EXISTS`
+	// 会直接跳过，于是新 kind 永远写不进来（实测 `TestPGShadowLane` 在真库腿上红）。
+	// 修法不是再加一条 `ADD CONSTRAINT`（会与旧约束打架），而是把守卫从「存在即跳过」
+	// 升级为「**已是最终词表才跳过**」：先读 `pg_get_constraintdef`，缺任一新增值就
+	// 换成最终形态。只前滚、不改原 `CREATE TABLE` 文本，重放时若已是终态则零动作。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
+	// 第一步：存量库若还带着更窄的词表，把它删掉（只在「不是最终词表」时动作，
+	// 终态库零动作，避免每次启动都全表校验）。
+	`DO $$
+	DECLARE
+		have TEXT;
+	BEGIN
+		SELECT pg_get_constraintdef(c.oid) INTO have
+		FROM pg_constraint c
+		WHERE c.conname = 'run_evidence_kind_vocab'
+		  AND c.conrelid = 'run.run_evidence'::regclass;
+
+		IF have IS NOT NULL
+		   AND NOT (
+				position('shadow_comparison' in have) > 0
+				AND position('shadow_spec' in have) > 0
+				AND position('''oos''' in have) > 0
+		   ) THEN
+			-- 更窄的词表收不进新 kind，所以库里不可能存在「超出最终词表」的行，
+			-- 换成更宽的一版不会因存量行而失败（这正是先前只 ADD 不换的盲区）。
+			ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_vocab;
+		END IF;
+	END $$`,
+	// 第二步：约束缺位才 ADD（终态库与刚删过的存量库在这里各走一次）。
 	`DO $$
 	BEGIN
 		IF NOT EXISTS (
@@ -255,7 +287,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
-				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','skill'));
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill'));
 		END IF;
 	END $$`,
 
