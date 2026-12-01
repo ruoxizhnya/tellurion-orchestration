@@ -471,3 +471,92 @@ func getParentBody(t *testing.T, s *Server, id string) parentView {
 	}
 	return out
 }
+
+// TestReport_ShadowSpecEvidence 钉住 V-25.P2 的运输段：core worker 完成上报时
+// 带来的锁档落成 `kind=shadow_spec` 证据（影子收单的唯一指纹来源）。
+//
+// 三条判据：
+//   - 合格锁档 ⇒ 证据入账，指纹可被收单按 baseline.run_id 读到；
+//   - 同载荷重放 ⇒ 不追加第二行（worker 重试是常态）；
+//   - 不合格锁档（未接入却带 cap / 缺项）⇒ 400，且 run **不进入终态**。
+func TestReport_ShadowSpecEvidence(t *testing.T) {
+	newServer := func(t *testing.T) (*Server, *queue.MemoryEvidence, *queue.Memory) {
+		t.Helper()
+		clock := baseTime
+		now := func() time.Time { return clock }
+		reg := queue.NewMemoryRegistry(queue.RegistryOptions{Now: now})
+		jobs := queue.NewMemory(queue.MemoryOptions{Now: now, Workers: reg})
+		ev := queue.NewMemoryEvidence(jobs)
+		s := New(jobs, WithWorkers(reg), WithEvidence(ev), WithAuthorizer(allowAllAuthorizer{}))
+		registerWorker(t, s, "w1", `[]`)
+		return s, ev, jobs
+	}
+
+	validSpec := `{"time_window":"2021-01-04~2023-12-29","universe":"index=000300.SH;pool=",` +
+		`"cost":"model=linear;slippage=0.0005;fees={}",` +
+		`"matching":"fill_timing=next_open;price_limit=ashare_10pct;t_plus=t+1;lot=100",` +
+		`"turnover":{"state":"not_attached"},"hash":"sha256:spec"}`
+
+	t.Run("合格锁档入账且重放不追加", func(t *testing.T) {
+		s, ev, _ := newServer(t)
+		id := submitJob(t, s, "shadow-spec-1", runSpecA)
+		claim(t, s, "w1")
+
+		body := `{"worker_id":"w1","status":"completed","result_status":"completed","result_uri":"backtest://x","shadow_spec":` + validSpec + `}`
+		code, resp := do(t, s, "POST", "/api/runs/jobs/"+id+"/result", body)
+		if code != 200 {
+			t.Fatalf("report: %d %s", code, resp)
+		}
+		rows, err := ev.ListEvidence(t.Context(), id)
+		if err != nil {
+			t.Fatalf("list evidence: %v", err)
+		}
+		if len(rows) != 1 || rows[0].Kind != queue.EvidenceKindShadowSpec {
+			t.Fatalf("evidence = %+v, want one kind=shadow_spec row", rows)
+		}
+
+		// worker 重试同一上报：终态 + 同载荷幂等，证据只该有一条。
+		if code, resp := do(t, s, "POST", "/api/runs/jobs/"+id+"/result", body); code != 200 {
+			t.Fatalf("replay report: %d %s", code, resp)
+		}
+		rows, err = ev.ListEvidence(t.Context(), id)
+		if err != nil {
+			t.Fatalf("list evidence after replay: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("evidence rows = %d, want 1（重放不得重复留证）", len(rows))
+		}
+	})
+
+	t.Run("未接入却带上限 400 且 run 不终态", func(t *testing.T) {
+		s, ev, _ := newServer(t)
+		id := submitJob(t, s, "shadow-spec-bad", runSpecA)
+		claim(t, s, "w1")
+
+		bad := `{"time_window":"2021-01-04~2023-12-29","universe":"index=000300.SH;pool=",` +
+			`"cost":"model=linear;slippage=0.0005;fees={}",` +
+			`"matching":"fill_timing=next_open;price_limit=ashare_10pct;t_plus=t+1;lot=100",` +
+			`"turnover":{"state":"not_attached","cap":0.3},"hash":"sha256:spec"}`
+		body := `{"worker_id":"w1","status":"completed","result_status":"completed","result_uri":"backtest://x","shadow_spec":` + bad + `}`
+		doWant(t, s, "POST", "/api/runs/jobs/"+id+"/result", body, 400, "invalid_params")
+
+		rows, err := ev.ListEvidence(t.Context(), id)
+		if err != nil {
+			t.Fatalf("list evidence: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("evidence = %+v, want none（不合格锁档不得入账）", rows)
+		}
+		var view jobView
+		code, jobBody := do(t, s, "GET", "/api/runs/jobs/"+id, "")
+		if code != 200 {
+			t.Fatalf("get job: %d %s", code, jobBody)
+		}
+		if err := json.Unmarshal([]byte(jobBody), &view); err != nil {
+			t.Fatalf("job view: %v", err)
+		}
+		if view.ResultStatus != nil {
+			t.Fatalf("result_status = %v, want nil（锁档不合格时不得写终态）", *view.ResultStatus)
+		}
+	})
+}

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ruoxizhnya/tellurion-contracts/evidence"
+	"github.com/ruoxizhnya/tellurion-contracts/shadow"
 )
 
 // EvidenceKind 是证据的种类（一种 kind 一套必填坐标）。
@@ -57,6 +58,14 @@ const (
 	// 与 `kind=shadow` 分开的原因：一个是「排了影子」，一个是「比完且有结论」。
 	// 合成一条会让闸门把「排过队」当成「对照做完了」（旧载荷正是这个形状）。
 	EvidenceKindShadowComparison EvidenceKind = "shadow_comparison"
+	// EvidenceKindShadowSpec 是 core worker 完成上报时带来的**口径锁档**（V-25.P2）：
+	// 五项口径（时间窗/标的池/成本/撮合/换手）+ 指纹，由 core 用**实际生效值**产出。
+	//
+	// 它是 `kind=shadow` 里 `shadow_spec_hash` 的**唯一来源**：影子收单按
+	// `baseline.run_id` 读本证据搬运指纹，不再接受调用方自报的 hash（那等于让
+	// 调用方自称「口径相同」）。证据账本归编排侧（ADR-045 D8），收单因此不需要
+	// 引 core 的依赖。
+	EvidenceKindShadowSpec EvidenceKind = "shadow_spec"
 	// EvidenceKindOOS 是样本外结论证据（I-V24 / I-V43.P1 的上游，B1）：
 	// 报告坐标与内容指纹 + 完成标志 + 通过标志 + 折数 + 隔离带与窗口参数。
 	//
@@ -262,6 +271,8 @@ func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage
 		return validateShadowPayload(rec.RunID, obj)
 	case EvidenceKindShadowComparison:
 		return validateShadowComparisonPayload(rec.RunID, rec.Payload)
+	case EvidenceKindShadowSpec:
+		return validateShadowSpecPayload(obj)
 	case EvidenceKindOOS:
 		return validateOOSPayload(rec.RunID, rec.Payload)
 	case EvidenceKindSkill:
@@ -367,6 +378,55 @@ func validateShadowPayload(runID string, obj map[string]json.RawMessage) error {
 		if err := requireText(obj, key); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateShadowSpecPayload 钉住 core worker 上报的口径锁档（V-25.P2）。
+//
+// 载荷形状 = `tellurion-contracts/shadow.Spec`（core 与 analytics 引同一份，
+// 本仓不复制第二套键名）。判据只有「够不够格当搬运源」：
+//   - 五项渲染串与指纹必须齐备 —— 缺哪一项，事后都无法复算「同口径」；
+//   - 换手项必须是显式两态之一：`attached` 带正有限上限、`not_attached` 不带值。
+//     零值 / 自相矛盾一律拒绝：把「未接入」当成「没有值」正是这条证据要消灭的歧义。
+//
+// 本仓**不**复算指纹：算法归 contracts，重算一遍就是第二套实现。
+func validateShadowSpecPayload(obj map[string]json.RawMessage) error {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return fmt.Errorf("%w: shadow_spec 编码失败：%v", ErrInvalidInput, err)
+	}
+	var spec shadow.Spec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return fmt.Errorf("%w: shadow_spec 与契约形状不符：%v", ErrInvalidInput, err)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"time_window", spec.TimeWindow},
+		{"universe", spec.Universe},
+		{"cost", spec.Cost},
+		{"matching", spec.Matching},
+		{"hash", spec.Hash},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%w: shadow_spec.%s is required", ErrInvalidInput, field.name)
+		}
+	}
+	switch spec.Turnover.State {
+	case shadow.TurnoverAttached:
+		if spec.Turnover.Cap == nil {
+			return fmt.Errorf("%w: shadow_spec.turnover 声明为 attached 但没有 cap —— 未给出不等于「不限」", ErrInvalidInput)
+		}
+		cap := *spec.Turnover.Cap
+		if math.IsNaN(cap) || math.IsInf(cap, 0) || cap <= 0 {
+			return fmt.Errorf("%w: shadow_spec.turnover.cap 必须为正有限值，得到 %v —— 0 / 负数都不是「不限」", ErrInvalidInput, cap)
+		}
+	case shadow.TurnoverNotAttached:
+		if spec.Turnover.Cap != nil {
+			return fmt.Errorf("%w: shadow_spec.turnover 同时声明了 not_attached 与 cap %v —— 自相矛盾", ErrInvalidInput, *spec.Turnover.Cap)
+		}
+	default:
+		return fmt.Errorf("%w: shadow_spec.turnover.state 必须显式声明 %q 或 %q，得到 %q",
+			ErrInvalidInput, shadow.TurnoverAttached, shadow.TurnoverNotAttached, string(spec.Turnover.State))
 	}
 	return nil
 }

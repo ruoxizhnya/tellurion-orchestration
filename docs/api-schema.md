@@ -141,17 +141,19 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 |---|---|---|
 | POST | `/api/runs/shadow` | 排出一条影子对照任务（候选 run 在基线口径下复跑）+ `kind=shadow` 证据 |
 
-**请求形状**（四组坐标缺一即 400 `invalid_params`；`run_spec` 必须是**已按基线口径锁好**的候选参数，口径由 core 的 `ShadowSpec` 决定，本仓只搬运）：
+**请求形状**（三组坐标缺一即 400 `invalid_params`；`run_spec` 必须是**已按基线口径锁好**的候选参数，口径由 core 的 `shadow.Spec` 决定，本仓只搬运）：
 
 ```json
 {
   "idempotency_key": "…",
   "run_spec": { "…候选 RunSpec…": "…" },
   "baseline": { "run_id": "…", "run_spec_hash": "…" },
-  "shadow_spec_hash": "…",
   "max_attempts": 3
 }
 ```
+
+- **没有 `shadow_spec_hash`**（V-25.P2，2026-12-01）：口径指纹由 core 在基线 run 完成时用**实际生效值**产出，随 `POST /api/runs/jobs/{id}/result` 的 `shadow_spec` 落成 `kind=shadow_spec` 证据；收单按 `baseline.run_id` 读该证据搬运。请求体再带 `shadow_spec_hash` 会被 `DisallowUnknownFields` 判 **400** —— 调用方自报口径正是本项要消灭的口子。
+- 基线**没有** `kind=shadow_spec` 证据 ⇒ 400 `invalid_params`，报文点名基线 run 与缺失的 kind（不退回 `baseline.run_spec_hash`，也不允许「没有就空着」）。
 
 - 影子 run：`priority = ShadowPriority`（保留低优先级车道）、**无** `parent_job_id`、幂等键加 `shadow:` 前缀 ⇒ 不进任何父汇总、不抢主任务领取顺序、不占主车道深度（见 ADR 0004）。
 - 响应：新建 **202**、幂等重放 **200**，体为 `{run_id, status, priority, shadow_spec_hash, evidence_id, idempotent_replay?}`。
@@ -233,9 +235,11 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 // → 200 {"job": null}   无活（不是 404）
 
 // POST /api/runs/jobs/{id}/result
-{"worker_id":"…","status":"completed","result_status":"completed|invalid","result_uri":"backtest:…"}
+{"worker_id":"…","status":"completed","result_status":"completed|invalid","result_uri":"backtest:…","shadow_spec":{…}}
 {"worker_id":"…","status":"failed","result_status":"failed","error":"engine boom"}
 ```
+
+- **`shadow_spec`（V-25.P2，2026-12-01，加字段 = MINOR）**：core worker 在 run 启动时用**实际生效值**锁出的五项口径（`tellurion-contracts/shadow.Spec`：时间窗 / 标的池 / 成本 / 撮合 / 换手 + 指纹）。合格即落一条 `kind=shadow_spec` 证据（同 kind 同载荷幂等，worker 重试不追加）；不合格（缺项、未表态、`not_attached` 还带 cap、`attached` 无正有限 cap）⇒ 400 `invalid_params` 且**不写终态**。缺省 = 该内核不产锁档（非回测内核），不影响完成结论。
 
 - **`kernels` 空数组归一成 NULL**：空数组在 PG 的 `= ANY('{}')` 里是「什么都不能干」，而「未声明能力」的语义是**不过滤**。空名字（`""`）→ 400 `invalid_params`。
 - **领取只认已注册的 worker**（未知 → 404 `worker_not_found`）；`draining` / `offline` → 409 `worker_draining`。

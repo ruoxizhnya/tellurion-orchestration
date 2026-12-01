@@ -24,12 +24,12 @@ func TestPGShadowLane(t *testing.T) {
 	opts := pgstore.Options{MaxQueueDepth: 1, MaxShadowPending: 1}
 	q := store.Queue(nil, opts)
 	svc := queue.NewShadowService(q, store.Evidence())
+	baselineID := seedPGBaseline(t, store, q)
 
 	req := queue.ShadowRequest{
 		IdempotencyKey: "pg-shadow-1",
 		RunSpec:        json.RawMessage(`{"strategy":"momentum","lookback":20}`),
-		Baseline:       queue.ShadowBaseline{RunID: "baseline-run", RunSpecHash: "sha256:baseline"},
-		ShadowSpecHash: "sha256:shadow-spec",
+		Baseline:       queue.ShadowBaseline{RunID: baselineID, RunSpecHash: "sha256:baseline"},
 	}
 	result, err := svc.Submit(ctx, req)
 	if err != nil {
@@ -81,12 +81,12 @@ func TestPGShadowClaimOrder(t *testing.T) {
 	ctx := t.Context()
 	q := store.Queue(nil, pgstore.Options{})
 	svc := queue.NewShadowService(q, store.Evidence())
+	baselineID := seedPGBaseline(t, store, q)
 
 	if _, err := svc.Submit(ctx, queue.ShadowRequest{
 		IdempotencyKey: "pg-shadow-order",
 		RunSpec:        json.RawMessage(`{"strategy":"momentum"}`),
-		Baseline:       queue.ShadowBaseline{RunID: "baseline-run", RunSpecHash: "sha256:baseline"},
-		ShadowSpecHash: "sha256:shadow-spec",
+		Baseline:       queue.ShadowBaseline{RunID: baselineID, RunSpecHash: "sha256:baseline"},
 	}); err != nil {
 		t.Fatalf("Submit shadow: %v", err)
 	}
@@ -101,4 +101,36 @@ func TestPGShadowClaimOrder(t *testing.T) {
 	if claimed.ID != primary.ID {
 		t.Fatalf("claimed %s (priority %d), want the primary run %s", claimed.ID, claimed.Priority, primary.ID)
 	}
+}
+
+// seedPGBaseline 种一条**已收尾且带 `kind=shadow_spec` 证据**的基线 run。
+//
+// 口径指纹只能由 core 用实际生效值产出（V-25.P2）：收单按 baseline.run_id 读这条
+// 证据搬运，所以 PG 腿也必须有它，否则只会测到「缺证据被拒」那一条。
+func seedPGBaseline(t *testing.T, store *pgstore.Store, q queue.JobQueue) string {
+	t.Helper()
+	ctx := t.Context()
+	baseline, _, err := q.Enqueue(ctx, &queue.RunRecord{
+		IdempotencyKey: "pg-baseline",
+		RequestJSON:    json.RawMessage(`{"strategy":"momentum"}`),
+	})
+	if err != nil {
+		t.Fatalf("seed baseline run: %v", err)
+	}
+	if _, err := store.Evidence().SaveEvidence(ctx, &queue.EvidenceRecord{
+		Kind:  queue.EvidenceKindShadowSpec,
+		RunID: baseline.ID,
+		Payload: json.RawMessage(`{"time_window":"2021-01-04~2023-12-29","universe":"index=000300.SH;pool=",` +
+			`"cost":"model=linear;slippage=0.0005;fees={}","matching":"fill_timing=next_open;price_limit=ashare_10pct;t_plus=t+1;lot=100",` +
+			`"turnover":{"state":"not_attached"},"hash":"sha256:shadow-spec"}`),
+	}); err != nil {
+		t.Fatalf("seed baseline shadow_spec evidence: %v", err)
+	}
+	if _, err := q.Claim(ctx, "seed-worker", time.Minute); err != nil {
+		t.Fatalf("claim baseline: %v", err)
+	}
+	if err := q.Complete(ctx, baseline.ID, "seed-worker", string(queue.ResultCompleted), "backtest:"+baseline.ID); err != nil {
+		t.Fatalf("complete baseline: %v", err)
+	}
+	return baseline.ID
 }

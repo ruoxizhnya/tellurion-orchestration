@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ruoxizhnya/tellurion-contracts/shadow"
 )
 
 const (
@@ -59,18 +61,19 @@ type ShadowBaseline struct {
 
 // ShadowRequest 是一次影子任务的提交输入。
 //
-// RunSpec 是**已按基线口径锁好**的候选执行参数（口径由 core 的 `ShadowSpec` 决定，
-// 编排面只搬运，不解释）；`ShadowSpecHash` 是那套口径的指纹，用于事后核对
-// 「影子与基线是不是同一把尺子」。
+// RunSpec 是**已按基线口径锁好**的候选执行参数；口径指纹**不在请求体里**：
+// 它由 core 在基线 run 完成时用实际生效值产出，落成 `kind=shadow_spec` 证据，
+// 收单按 `baseline.run_id` 读出来搬运（V-25.P2）。调用方自报 hash 会让「同口径」
+// 变成调用方的一句声明，那不是证据。
 type ShadowRequest struct {
 	IdempotencyKey string
 	RunSpec        json.RawMessage
 	Baseline       ShadowBaseline
-	ShadowSpecHash string
 	MaxAttempts    int
 }
 
-// Validate 检查影子提交的自洽性。四项坐标缺一不可——缺哪一项，事后的对照都无法成立。
+// Validate 检查影子提交的自洽性。坐标缺一不可——缺哪一项，事后的对照都无法成立。
+// 口径指纹不在这里判：它来自基线证据（见 Submit），不来自请求体。
 func (r ShadowRequest) Validate() error {
 	key := strings.TrimSpace(r.IdempotencyKey)
 	if key == "" {
@@ -89,16 +92,15 @@ func (r ShadowRequest) Validate() error {
 	if strings.TrimSpace(r.Baseline.RunSpecHash) == "" {
 		return fmt.Errorf("%w: baseline.run_spec_hash is required", ErrInvalidInput)
 	}
-	if strings.TrimSpace(r.ShadowSpecHash) == "" {
-		return fmt.Errorf("%w: shadow_spec_hash is required", ErrInvalidInput)
-	}
 	return nil
 }
 
-// ShadowRun 是一次影子提交的结果：队列里的行 + 落下的证据。
+// ShadowRun 是一次影子提交的结果：队列里的行 + 落下的证据 + 搬运来的口径指纹。
 type ShadowRun struct {
 	Record   *RunRecord
 	Evidence *EvidenceRecord
+	// ShadowSpecHash 是基线 run 的 `kind=shadow_spec` 证据里的口径指纹（原样搬运）。
+	ShadowSpecHash string
 	// Replayed 表示这次提交命中了既有幂等键（行与证据都已存在）。
 	Replayed bool
 }
@@ -154,6 +156,13 @@ func (s *ShadowService) Submit(ctx context.Context, req ShadowRequest) (ShadowRu
 		return ShadowRun{}, err
 	}
 
+	// 口径指纹只能来自基线 run 的证据（core 用实际生效值产出）。缺证据 ⇒ 拒绝，
+	// 而不是退回「调用方说什么就是什么」：那会把假红换成假绿。
+	specHash, err := s.baselineShadowSpecHash(ctx, req.Baseline.RunID)
+	if err != nil {
+		return ShadowRun{}, err
+	}
+
 	row, created, err := s.jobs.Enqueue(ctx, &RunRecord{
 		IdempotencyKey: shadowIdempotencyPrefix + strings.TrimSpace(req.IdempotencyKey),
 		RequestJSON:    req.RunSpec,
@@ -169,21 +178,52 @@ func (s *ShadowService) Submit(ctx context.Context, req ShadowRequest) (ShadowRu
 		return ShadowRun{}, fmt.Errorf("queue: shadow run %s unexpectedly carries parent_job_id %q", row.ID, row.ParentJobID)
 	}
 
-	payload := shadowEvidencePayload(row.ID, req)
+	payload := shadowEvidencePayload(row.ID, req, specHash)
 	evidence, err := s.ensureEvidence(ctx, row.ID, payload)
 	if err != nil {
 		return ShadowRun{}, err
 	}
-	return ShadowRun{Record: row, Evidence: evidence, Replayed: !created}, nil
+	return ShadowRun{Record: row, Evidence: evidence, ShadowSpecHash: specHash, Replayed: !created}, nil
+}
+
+// baselineShadowSpecHash 从基线 run 的 `kind=shadow_spec` 证据里读口径指纹。
+//
+// 多条时取最后一条（证据表只追加，写入顺序即时间顺序）：基线若被重跑，最新的
+// 锁档才是这次对照的口径。没有证据时错误里点名 run 与 kind —— 执行侧要能直接
+// 判断「是基线没跑完（worker 没上报锁档）」还是「拿错了 run」。
+func (s *ShadowService) baselineShadowSpecHash(ctx context.Context, baselineRunID string) (string, error) {
+	rows, err := s.evidence.ListEvidence(ctx, strings.TrimSpace(baselineRunID))
+	if err != nil {
+		return "", fmt.Errorf("queue: list evidence for baseline run %s: %w", baselineRunID, err)
+	}
+	var latest *EvidenceRecord
+	for _, row := range rows {
+		if row.Kind == EvidenceKindShadowSpec {
+			latest = row
+		}
+	}
+	if latest == nil {
+		return "", fmt.Errorf("%w: baseline run %q has no kind=%s evidence —— 口径指纹只能由 core 用实际生效值产出（worker 完成上报时带入），收单不接受调用方自报",
+			ErrInvalidInput, baselineRunID, EvidenceKindShadowSpec)
+	}
+	var spec shadow.Spec
+	if err := json.Unmarshal(latest.Payload, &spec); err != nil {
+		return "", fmt.Errorf("%w: baseline run %q 的 shadow_spec 证据不可解码：%v", ErrInvalidInput, baselineRunID, err)
+	}
+	if strings.TrimSpace(spec.Hash) == "" {
+		return "", fmt.Errorf("%w: baseline run %q 的 shadow_spec 证据没有指纹", ErrInvalidInput, baselineRunID)
+	}
+	return spec.Hash, nil
 }
 
 // shadowEvidencePayload 折出影子证据的载荷（字段名与 `kind=shadow` 的校验一致）。
-func shadowEvidencePayload(runID string, req ShadowRequest) json.RawMessage {
+// 口径指纹是**搬运值**（来自基线证据），不是调用方输入。
+func shadowEvidencePayload(runID string, req ShadowRequest, specHash string) json.RawMessage {
 	raw, err := json.Marshal(map[string]string{
 		"candidate_run_id":       runID,
 		"baseline_run_id":        req.Baseline.RunID,
 		"baseline_run_spec_hash": req.Baseline.RunSpecHash,
-		"shadow_spec_hash":       strings.TrimSpace(req.ShadowSpecHash),
+		"shadow_spec_hash":       strings.TrimSpace(specHash),
 	})
 	if err != nil {
 		panic(fmt.Sprintf("queue: marshal shadow evidence: %v", err))

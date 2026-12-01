@@ -26,9 +26,13 @@ import (
 //	  "idempotency_key": "...",
 //	  "run_spec": {已按基线口径锁好的候选 RunSpec},
 //	  "baseline": {"run_id": "...", "run_spec_hash": "..."},
-//	  "shadow_spec_hash": "...",
 //	  "max_attempts": 3
 //	}
+//
+// **没有 `shadow_spec_hash`**（V-25.P2）：口径指纹由 core 在基线 run 完成时用
+// 实际生效值产出、落成 `kind=shadow_spec` 证据，收单按 `baseline.run_id` 读出
+// 搬运。调用方自带 hash 会被 `decodeBody` 的 DisallowUnknownFields 判 400 ——
+// 那正是「自称口径相同」的口子，不接受。
 type shadowSubmitRequest struct {
 	IdempotencyKey string          `json:"idempotency_key"`
 	RunSpec        json.RawMessage `json:"run_spec"`
@@ -36,8 +40,7 @@ type shadowSubmitRequest struct {
 		RunID       string `json:"run_id"`
 		RunSpecHash string `json:"run_spec_hash"`
 	} `json:"baseline"`
-	ShadowSpecHash string `json:"shadow_spec_hash"`
-	MaxAttempts    int    `json:"max_attempts,omitempty"`
+	MaxAttempts int `json:"max_attempts,omitempty"`
 }
 
 // shadowSubmitBody 是 202 新建 / 200 幂等重放的响应体：影子 run 身份 + 证据 id。
@@ -64,8 +67,7 @@ func (s *Server) submitShadow(w http.ResponseWriter, r *http.Request) {
 			RunID:       req.Baseline.RunID,
 			RunSpecHash: req.Baseline.RunSpecHash,
 		},
-		ShadowSpecHash: req.ShadowSpecHash,
-		MaxAttempts:    req.MaxAttempts,
+		MaxAttempts: req.MaxAttempts,
 	})
 	if err != nil {
 		if errors.Is(err, queue.ErrShadowLaneFull) {
@@ -84,7 +86,7 @@ func (s *Server) submitShadow(w http.ResponseWriter, r *http.Request) {
 		RunID:            result.Record.ID,
 		Status:           string(result.Record.Status),
 		Priority:         result.Record.Priority,
-		ShadowSpecHash:   req.ShadowSpecHash,
+		ShadowSpecHash:   result.ShadowSpecHash,
 		EvidenceID:       result.Evidence.EvidenceID,
 		IdempotentReplay: result.Replayed,
 	})

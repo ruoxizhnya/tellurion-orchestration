@@ -136,13 +136,15 @@ POST /api/runs/grid {base_run_spec, grid, budget, caliber, idempotency_key}
 ## 7. 影子任务：只显式提交，不干扰主任务（`I-V25.P4`，2026-12-01）
 
 ```
-POST /api/runs/shadow {idempotency_key, run_spec, baseline{run_id, run_spec_hash}, shadow_spec_hash}
+POST /api/runs/shadow {idempotency_key, run_spec, baseline{run_id, run_spec_hash}}
    │
    ├─① queue.ShadowService.Submit
-   │    ├─ 校验四组坐标（候选 run_spec / 基线 run 身份 / 口径锁指纹 / 幂等键）
+   │    ├─ 按 baseline.run_id 读 `kind=shadow_spec` 证据（core 用实际生效值产出）
+   │    │    └─ 缺证据 ⇒ ErrInvalidInput（点名基线 run + kind；不收调用方自报 hash）
+   │    ├─ 校验坐标（候选 run_spec / 基线 run 身份 / 幂等键）
    │    ├─ Enqueue(priority=ShadowPriority, parent_job_id="", key="shadow:<key>")
    │    │    └─ 影子车道满 ⇒ ErrShadowLaneFull（**不占**主车道深度）
-   │    └─ 落 `kind=shadow` 证据（candidate_run_id + baseline_run_id + baseline_run_spec_hash + shadow_spec_hash）
+   │    └─ 落 `kind=shadow` 证据（candidate_run_id + baseline_run_id + baseline_run_spec_hash + shadow_spec_hash[搬运]）
    │
    └─② 之后走普通领取：Claim 按 priority DESC ⇒ 主车道还有 pending 时影子不会被领
 ```

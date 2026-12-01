@@ -10,6 +10,7 @@ package httpapi
 // 领活与回报。端点只认 worker_id 这一个身份（鉴权按裁-15 缓做）。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,6 +124,10 @@ type reportRequest struct {
 	ResultStatus string `json:"result_status"`
 	ResultURI    string `json:"result_uri"`
 	Error        string `json:"error"`
+	// ShadowSpec 是 core 在 run 启动时用**实际生效值**锁出的口径锁档（V-25.P2）。
+	// 上报即入账一条 `kind=shadow_spec` 证据；影子对照收单按 baseline.run_id 读它
+	// 搬运指纹。缺省 = 该内核不产锁档（非回测内核），不影响完成结论。
+	ShadowSpec json.RawMessage `json:"shadow_spec,omitempty"`
 }
 
 // registerWorker 见 docs/api-schema.md §1「算力」：重复注册幂等。
@@ -327,6 +332,16 @@ func (s *Server) reportResult(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Status {
 	case string(queue.RunCompleted):
+		// 先落锁档证据、再写终态：一条「completed 但没有口径指纹」的基线会让
+		// 之后的影子收单查无凭据。证据写失败就整次上报失败（worker 会重试，
+		// 幂等键保证不追加第二行）。
+		if len(bytes.TrimSpace(req.ShadowSpec)) > 0 {
+			if _, _, err := queue.RecordReportEvidence(r.Context(), s.evidence, runID,
+				queue.EvidenceKindShadowSpec, req.ShadowSpec); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
 		if err := s.q.Complete(r.Context(), runID, req.WorkerID, req.ResultStatus, req.ResultURI); err != nil {
 			writeError(w, err)
 			return
