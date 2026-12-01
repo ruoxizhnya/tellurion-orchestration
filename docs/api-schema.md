@@ -298,7 +298,7 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 | GET | `/api/runs/{id}/evidence-attempts` | **失败尝试只读面**：按 run_id 取回「做了校验但上游失败」的留痕（200；证据表保持纯净） |
 | POST | `/api/runs/jobs/{id}/shadow-comparison` | **影子对照结论入账**（B1，2026-12-01；`kind=shadow_comparison`：201 新建 / 200 幂等 / 400 半成品） |
 | POST | `/api/runs/jobs/{id}/oos-evidence` | **样本外结论入账**（B1，2026-12-01；`kind=oos`：201 / 200 / 400，`completed=false` 拒） |
-| GET | `/api/runs/{id}/evidence-pack` | **证据包三态读面**（B2，2026-12-01）：逐类 `present` / `absent` / `unavailable`；任一类读不到 ⇒ **503 `evidence_unavailable`** |
+| GET | `/api/runs/{id}/evidence-pack` | **证据包三态读面**（B2，2026-12-01）：逐类 `present` / `absent` / `unavailable`；任一类读不到 ⇒ **503 `evidence_unavailable`**。B4 起 `present` 带结论本体（`shadow` / `oos`）与版本绑定；结论缺字段 ⇒ 该类 `unavailable` 并点名 |
 
 **`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
 
@@ -384,24 +384,34 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 - `run.run_evidence` 里**查不到任何非上游返回的行**：传输层失败（没有上游原文）只出现在本端点；4xx 的原文也只进日志与尝试码，不写证据。
 - 未知 run → 404 `job_not_found`；没失败过 → 200 + 空数组；未装配证据门 → 本子资源不注册（404）。
 
-**`GET /api/runs/{id}/evidence-pack` 响应形状（三态，B2）**：
+**`GET /api/runs/{id}/evidence-pack` 响应形状（三态 + 结论，B2/B4）**：
 
 ```json
 {
   "run_id": "…",
   "items": [
     { "class": "shadow_comparison", "status": "present",
-      "ref": "analytics://shadow-reports/reg-1", "hash": "…64 hex…" },
+      "ref": "analytics://shadow-reports/reg-1", "hash": "…64 hex…",
+      "shadow": { "candidate_run_id": "…", "baseline_run_id": "…",
+                  "candidate_version_hash": "…", "baseline_version_hash": "…",
+                  "report_ref": "analytics://shadow-reports/reg-1", "report_hash": "…",
+                  "basis": "out_of_sample", "complete": true,
+                  "metrics_total": 5, "metrics_failed": 1, "…": "…" } },
     { "class": "oos_conclusion", "status": "absent",
       "reason": "账本中该 run 没有这一类证据" }
   ]
 }
 ```
 
-- **三态互斥**（形状由 `tellurion-contracts/evidence.Pack` 钉住）：`present` 必带 `ref`
+- **三态互斥**（形状由 `tellurion-contracts v0.19.0 evidence.Pack` 钉住）：`present` 必带 `ref`
   （`scheme://`）+ `hash`；`absent` / `unavailable` **不得**带 `ref`/`hash`，且必须带
   `reason`。`absent` = 查询成功、确实没有；`unavailable` = 这次读不到（账本失败 / 行存在
-  但坐标残缺）。
+  但坐标或**结论**残缺）。
+- **B4：`present` 必须带结论本体**（`shadow` / `oos`），且结论的 `report_ref`/`report_hash`
+  与条目 `ref`/`hash` 一致、过 `Validate(run_id)`。只有坐标的条目不成立 —— 闸门要
+  `complete` / `basis` / `metrics_total` / `metrics_failed` / `passed` 与版本绑定才能判
+  「做完且通过」。行存在但结论缺字段 ⇒ `unavailable` 并点名缺哪项（例如
+  `candidate_version_hash`），**不补默认值**。
 - **任一 `unavailable` ⇒ 整个请求 503**（`code=evidence_unavailable`），响应体仍带全部
   `items` + `error` 点名读不到的类。**禁止** 200 + 空数组表示「没有」：`items` 恒非空，
   不在包里的类 = 本仓账本不拥有（`strategy_identity` / `v1_elements` 归 core 合并，B3）。

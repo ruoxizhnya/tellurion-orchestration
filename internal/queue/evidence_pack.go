@@ -7,6 +7,10 @@ package queue
 //   - `absent`：查询成功，但账本里没有这一类行（换谁来读也没有）；
 //   - `unavailable`：这次读不到 —— 账本本身失败，或行存在但坐标残缺。
 //
+// 命题三（B4，2026-12-01）：`present` 必须带结论本体。只有坐标的证据喂不动闸门 ——
+// `ref` 说「报告在哪」，`complete` / `basis` / `metrics_*` / `passed` / 版本绑定才说
+// 「做完没有、几条没过、通过没有、是哪一版策略」。缺字段的行降级成 `unavailable` 并点名。
+//
 // 三条纪律：
 //  1. **不许用 200 + 空数组表示「没有」**：包恒为每一类给出条目（`Pack.Validate` 拒空）；
 //  2. `absent` 与 `unavailable` 不得互借：前者意味着「补做也没用」，后者意味着「重试
@@ -59,7 +63,7 @@ func BuildEvidencePack(ctx context.Context, store EvidenceStore, runID string) e
 		return pack
 	}
 	for _, class := range EvidencePackClasses {
-		pack.Items = append(pack.Items, packItemOf(class.Class, latestEvidenceOf(rows, class.Kind)))
+		pack.Items = append(pack.Items, packItemOf(class.Class, latestEvidenceOf(rows, class.Kind), runID))
 	}
 	return pack
 }
@@ -78,7 +82,12 @@ func latestEvidenceOf(rows []*EvidenceRecord, kind EvidenceKind) *EvidenceRecord
 }
 
 // packItemOf 把一行证据折成三态条目。
-func packItemOf(class evidence.Class, row *EvidenceRecord) evidence.PackItem {
+//
+// B4（2026-12-01）起 present 必须带**结论本体**：只有 ref/hash 的证据喂不动闸门
+// （闸门要 complete / basis / metrics / passed / 版本绑定）。解不出结论、或缺字段
+// 的行一律降级成 `unavailable` 并点名缺哪项 —— 不降级成 absent（行确实存在），
+// 也不补默认值（补了就等于替账本断言「做完了/通过了」）。
+func packItemOf(class evidence.Class, row *EvidenceRecord, runID string) evidence.PackItem {
 	if row == nil {
 		return evidence.PackItem{
 			Class:  class,
@@ -86,36 +95,56 @@ func packItemOf(class evidence.Class, row *EvidenceRecord) evidence.PackItem {
 			Reason: "账本中该 run 没有这一类证据",
 		}
 	}
-	ref, hash, err := reportCoordinateOf(row.Payload)
+	item, err := conclusionItemOf(class, row.Payload, runID)
 	if err != nil {
 		return evidence.PackItem{
 			Class:  class,
 			Status: evidence.StatusUnavailable,
-			Reason: "账本行存在但报告坐标不可读：" + err.Error(),
+			Reason: "账本行存在但结论不可读：" + err.Error(),
 		}
 	}
-	return evidence.PackItem{Class: class, Status: evidence.StatusPresent, Ref: ref, Hash: hash}
+	return item
 }
 
-// reportCoordinateOf 从证据载荷里取出报告坐标与内容指纹。
+// conclusionItemOf 把账本载荷解码成「坐标 + 结论本体」。
 //
-// 只认 `scheme://` 的坐标：裸字符串在写入侧已被拒，这里再判一次是因为历史行可能
-// 早于那条校验 —— 读面宁可报 unavailable，也不把一个字符串当成可寻址证据。
-func reportCoordinateOf(payload json.RawMessage) (string, string, error) {
-	var raw struct {
-		ReportRef  string `json:"report_ref"`
-		ReportHash string `json:"report_hash"`
+// 校验用契约的 `ValidateConclusion(runID)`：报告坐标与结论必须自洽，而且
+// 结论里的候选 run 必须就是本行主体 —— 拿别人的结论配自己的坐标是最容易混过去的伪造。
+func conclusionItemOf(class evidence.Class, payload json.RawMessage, runID string) (evidence.PackItem, error) {
+	switch class {
+	case evidence.ClassShadowComparison:
+		var shadow evidence.ShadowComparisonPayload
+		if err := json.Unmarshal(payload, &shadow); err != nil {
+			return evidence.PackItem{}, fmt.Errorf("payload 不是合法 JSON：%v", err)
+		}
+		item := evidence.PackItem{
+			Class:  class,
+			Status: evidence.StatusPresent,
+			Ref:    strings.TrimSpace(shadow.ReportRef),
+			Hash:   strings.TrimSpace(shadow.ReportHash),
+			Shadow: &shadow,
+		}
+		if err := item.ValidateConclusion(runID); err != nil {
+			return evidence.PackItem{}, err
+		}
+		return item, nil
+	case evidence.ClassOOSConclusion:
+		var oos evidence.OOSPayload
+		if err := json.Unmarshal(payload, &oos); err != nil {
+			return evidence.PackItem{}, fmt.Errorf("payload 不是合法 JSON：%v", err)
+		}
+		item := evidence.PackItem{
+			Class:  class,
+			Status: evidence.StatusPresent,
+			Ref:    strings.TrimSpace(oos.ReportRef),
+			Hash:   strings.TrimSpace(oos.ReportHash),
+			OOS:    &oos,
+		}
+		if err := item.ValidateConclusion(runID); err != nil {
+			return evidence.PackItem{}, err
+		}
+		return item, nil
+	default:
+		return evidence.PackItem{}, fmt.Errorf("class %s 不归本账本所有", class)
 	}
-	if err := json.Unmarshal(payload, &raw); err != nil {
-		return "", "", fmt.Errorf("payload 不是合法 JSON：%v", err)
-	}
-	ref := strings.TrimSpace(raw.ReportRef)
-	hash := strings.TrimSpace(raw.ReportHash)
-	if ref == "" || hash == "" {
-		return "", "", fmt.Errorf("缺 report_ref 或 report_hash")
-	}
-	if !strings.Contains(ref, "://") {
-		return "", "", fmt.Errorf("report_ref 不是可寻址坐标：%q", raw.ReportRef)
-	}
-	return ref, hash, nil
 }

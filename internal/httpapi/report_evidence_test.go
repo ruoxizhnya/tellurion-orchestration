@@ -25,13 +25,16 @@ func newEvidenceServer(t *testing.T) (*Server, *queue.Memory) {
 
 func shadowComparisonBody(complete bool) string {
 	return `{"baseline_run_id":"run-baseline","baseline_run_spec_hash":"sha256:base",` +
-		`"shadow_spec_hash":"sha256:spec","report_ref":"analytics://shadow-reports/reg-1",` +
+		`"shadow_spec_hash":"sha256:spec","candidate_version_hash":"sha256:candidate-version",` +
+		`"baseline_version_hash":"sha256:baseline-version",` +
+		`"report_ref":"analytics://shadow-reports/reg-1",` +
 		`"report_hash":"` + repeatHex('a') + `","basis":"out_of_sample","complete":` + boolText(complete) +
 		`,"metrics_total":5,"metrics_failed":1}`
 }
 
 func oosBody(completed bool) string {
-	return `{"report_ref":"core://walkforward/report-1","report_hash":"` + repeatHex('b') +
+	return `{"candidate_version_hash":"sha256:candidate-version","basis":"out_of_sample",` +
+		`"report_ref":"core://walkforward/report-1","report_hash":"` + repeatHex('b') +
 		`","completed":` + boolText(completed) + `,"passed":false,"windows":8,` +
 		`"isolation_gap_days":8,"train_days":250,"test_days":60,"step_days":60}`
 }

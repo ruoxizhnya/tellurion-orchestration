@@ -26,6 +26,8 @@ func validShadowComparisonRecord() evidence.ShadowComparisonPayload {
 		BaselineRunID:       "run-baseline",
 		BaselineRunSpecHash: "sha256:baseline",
 		ShadowSpecHash:      "sha256:shadow-spec",
+		CandidateVersionHash: "sha256:candidate-version",
+		BaselineVersionHash:  "sha256:baseline-version",
 		ReportRef:           "analytics://shadow-reports/reg-1",
 		ReportHash:          strings.Repeat("a", 64),
 		Basis:               evidence.BasisOutOfSample,
@@ -37,16 +39,18 @@ func validShadowComparisonRecord() evidence.ShadowComparisonPayload {
 
 func validOOSRecord() evidence.OOSPayload {
 	return evidence.OOSPayload{
-		CandidateRunID:   "run-candidate",
-		ReportRef:        "core://walkforward/report-1",
-		ReportHash:       strings.Repeat("b", 64),
-		Completed:        true,
-		Passed:           false,
-		Windows:          8,
-		IsolationGapDays: 8,
-		TrainDays:        250,
-		TestDays:         60,
-		StepDays:         60,
+		CandidateRunID:       "run-candidate",
+		CandidateVersionHash: "sha256:candidate-version",
+		Basis:                evidence.BasisOutOfSample,
+		ReportRef:            "core://walkforward/report-1",
+		ReportHash:           strings.Repeat("b", 64),
+		Completed:            true,
+		Passed:               false,
+		Windows:              8,
+		IsolationGapDays:     8,
+		TrainDays:            250,
+		TestDays:             60,
+		StepDays:             60,
 	}
 }
 
@@ -106,6 +110,8 @@ func TestRecordReportEvidence_RejectsIncompleteShadowComparison(t *testing.T) {
 		{"metrics_total=0", func(r *evidence.ShadowComparisonPayload) { r.MetricsTotal = 0 }, "metrics_total"},
 		{"metrics_failed 越界", func(r *evidence.ShadowComparisonPayload) { r.MetricsFailed = 6 }, "metrics_failed"},
 		{"basis 词表外", func(r *evidence.ShadowComparisonPayload) { r.Basis = "mixed" }, "basis"},
+		{"缺候选版本", func(r *evidence.ShadowComparisonPayload) { r.CandidateVersionHash = "" }, "candidate_version_hash"},
+		{"缺基线版本", func(r *evidence.ShadowComparisonPayload) { r.BaselineVersionHash = "" }, "baseline_version_hash"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,6 +157,9 @@ func TestRecordReportEvidence_OOS(t *testing.T) {
 		{"折数为 0", func(r *evidence.OOSPayload) { r.Windows = 0 }, "windows"},
 		{"缺报告指纹", func(r *evidence.OOSPayload) { r.ReportHash = "" }, "report_hash"},
 		{"裸 ref", func(r *evidence.OOSPayload) { r.ReportRef = "walkforward/report-1" }, "可寻址坐标"},
+		{"缺候选版本", func(r *evidence.OOSPayload) { r.CandidateVersionHash = "" }, "candidate_version_hash"},
+		{"缺口径", func(r *evidence.OOSPayload) { r.Basis = "" }, "basis"},
+		{"口径词表外", func(r *evidence.OOSPayload) { r.Basis = "mixed" }, "basis"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

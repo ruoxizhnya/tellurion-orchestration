@@ -106,25 +106,96 @@ func TestEvidencePack_AbsentIsAbsentNotUnavailable(t *testing.T) {
 	}
 }
 
-func TestEvidencePack_PresentCarriesCoordinates(t *testing.T) {
-	store := stubEvidenceStore{rows: []*queue.EvidenceRecord{
-		{Kind: queue.EvidenceKindShadowComparison, Payload: json.RawMessage(`{"candidate_run_id":"run-1","report_ref":"analytics://shadow-reports/reg-1","report_hash":"` + repeatHex('a') + `"}`)},
-		{Kind: queue.EvidenceKindOOS, Payload: json.RawMessage(`{"candidate_run_id":"run-1","report_ref":"core://walkforward/report-1","report_hash":"` + repeatHex('b') + `"}`)},
-	}}
-	s, runID := newPackServer(t, store)
+func TestEvidencePack_PresentCarriesConclusions(t *testing.T) {
+	// 先占两个槽位：store 是值拷贝，但底层数组共享，拿到 runID 后再填行。
+	rows := make([]*queue.EvidenceRecord, 2)
+	s, runID := newPackServer(t, stubEvidenceStore{rows: rows})
+
+	shadow := evidence.ShadowComparisonPayload{
+		CandidateRunID:       runID,
+		BaselineRunID:        "run-0",
+		BaselineRunSpecHash:  "sha256:base",
+		ShadowSpecHash:       "sha256:spec",
+		CandidateVersionHash: "sha256:v1",
+		BaselineVersionHash:  "sha256:v0",
+		ReportRef:            "analytics://shadow-reports/reg-1",
+		ReportHash:           repeatHex('a'),
+		Basis:                evidence.BasisOutOfSample,
+		Complete:             true,
+		MetricsTotal:         5,
+		MetricsFailed:        0,
+	}
+	oos := evidence.OOSPayload{
+		CandidateRunID:       runID,
+		CandidateVersionHash: "sha256:v1",
+		Basis:                evidence.BasisOutOfSample,
+		ReportRef:            "core://walkforward/report-1",
+		ReportHash:           repeatHex('b'),
+		Completed:            true,
+		Passed:               true,
+		Windows:              8,
+		IsolationGapDays:     8,
+		TrainDays:            250,
+		TestDays:             60,
+		StepDays:             60,
+	}
+	rows[0] = &queue.EvidenceRecord{Kind: queue.EvidenceKindShadowComparison, Payload: marshalPayload(t, shadow)}
+	rows[1] = &queue.EvidenceRecord{Kind: queue.EvidenceKindOOS, Payload: marshalPayload(t, oos)}
+
 	code, pack, body := getPack(t, s, runID)
 	if code != 200 {
 		t.Fatalf("有证据时 status = %d, want 200（body %s）", code, body)
 	}
 	items := itemsByClass(pack)
-	if got := items[evidence.ClassShadowComparison]; got.Status != evidence.StatusPresent ||
-		got.Ref != "analytics://shadow-reports/reg-1" || got.Hash != repeatHex('a') {
-		t.Fatalf("影子对照应 present 且带坐标：%+v", got)
+	gotShadow := items[evidence.ClassShadowComparison]
+	if gotShadow.Status != evidence.StatusPresent || gotShadow.Ref != shadow.ReportRef || gotShadow.Hash != shadow.ReportHash {
+		t.Fatalf("影子对照应 present 且带坐标：%+v", gotShadow)
 	}
-	if got := items[evidence.ClassOOSConclusion]; got.Status != evidence.StatusPresent ||
-		got.Ref != "core://walkforward/report-1" || got.Hash != repeatHex('b') {
-		t.Fatalf("样本外结论应 present 且带坐标：%+v", got)
+	if gotShadow.Shadow == nil || !gotShadow.Shadow.Complete ||
+		gotShadow.Shadow.MetricsTotal != 5 || gotShadow.Shadow.CandidateVersionHash != "sha256:v1" {
+		t.Fatalf("present 必须带结论本体（B4）：%+v", gotShadow.Shadow)
 	}
+	gotOOS := items[evidence.ClassOOSConclusion]
+	if gotOOS.Status != evidence.StatusPresent || gotOOS.OOS == nil || !gotOOS.OOS.Passed ||
+		gotOOS.OOS.Basis != evidence.BasisOutOfSample {
+		t.Fatalf("OOS present 必须带通过结论与口径：%+v", gotOOS)
+	}
+}
+
+// TestEvidencePack_LegacyRowWithoutConclusionIsUnavailable 钉住 B4 的读侧降级：
+// 行存在但结论字段缺（例如 B4 之前写入的历史行）⇒ unavailable 并点名缺哪项，
+// 不得报 present（只有坐标喂不动闸门），也不得报 absent（行确实存在）。
+func TestEvidencePack_LegacyRowWithoutConclusionIsUnavailable(t *testing.T) {
+	rows := make([]*queue.EvidenceRecord, 1)
+	s, runID := newPackServer(t, stubEvidenceStore{rows: rows})
+	// B4 之前的行形状：坐标与旧字段都在，只缺 B4 新增的版本绑定。
+	rows[0] = &queue.EvidenceRecord{Kind: queue.EvidenceKindShadowComparison, Payload: json.RawMessage(
+		`{"candidate_run_id":"` + runID + `","baseline_run_id":"run-0",` +
+			`"baseline_run_spec_hash":"sha256:base","shadow_spec_hash":"sha256:spec",` +
+			`"report_ref":"analytics://shadow-reports/reg-1","report_hash":"` + repeatHex('a') + `",` +
+			`"basis":"out_of_sample","complete":true,"metrics_total":5,"metrics_failed":0}`)}
+
+	code, pack, body := getPack(t, s, runID)
+	if code != 503 {
+		t.Fatalf("结论残缺时 status = %d, want 503（body %s）", code, body)
+	}
+	items := itemsByClass(pack)
+	got := items[evidence.ClassShadowComparison]
+	if got.Status != evidence.StatusUnavailable {
+		t.Fatalf("结论残缺应 unavailable，实际 %+v", got)
+	}
+	if !strings.Contains(got.Reason, "candidate_version_hash") {
+		t.Fatalf("降级必须点名缺哪项，实际 %q", got.Reason)
+	}
+}
+
+func marshalPayload(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return raw
 }
 
 func TestEvidencePack_LedgerDownIs503NotAbsent(t *testing.T) {
