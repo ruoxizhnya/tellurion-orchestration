@@ -86,6 +86,12 @@ func (s *Server) runSubresource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.serveEvidenceAttempts(w, r, runID)
+	case "evidence-pack":
+		if s.evidence == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.serveEvidencePack(w, r, runID)
 	default:
 		http.NotFound(w, r)
 	}
