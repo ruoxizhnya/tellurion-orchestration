@@ -18,6 +18,31 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 >
 > - `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）✅ 2026-12-01：原文、施工记录、判据输出与破坏验证在 [`archive/tasks-archive-2026-12.md`](archive/tasks-archive-2026-12.md)。
 > - `ORCH-V2-P2B-SHADOW-JOB`（`I-V25.P4`）✅ 2026-12-01：同上（显式提交才生成影子任务；**不做**自动影子，开关仍关）。
+> - `ORCH-V2-P2D-SKILL-EXEC`（`I-V40.P3`）⏸ 挂起 2026-12-01：前置全在别仓，见下节「挂起」。
+
+#### `ORCH-V2-P2D-SKILL-EXEC` ⏸ 挂起（`I-V40.P3`，2026-12-01 立单）
+
+> **设计原文**（`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 表第 3 行）：落点 `orch:internal/queue/worker.go` + core API 执行；失败/降级「宿主失败重试并告警」；证据行 `E-V40-3`（判据「宿主执行带方法版本、失败重试并告警」，现状记为**门禁未建**，建成前不得声称通过）；判据命令 `go test ./internal/queue -run TestSkillExecution -v`。波次 W5，且 `I-V40.P3 → I-V43.P2`（参数包执行宿主）在等它。
+
+**为什么挂起**：本单要排的对象是「技能宿主执行」，它的输入是 `SkillSpec`/`SkillRun`（agent 契约）与 `locked_params`（core 锁定参数），执行对端是 core 的执行 API。**这三样实测都不存在**：
+
+1. `tellurion-agent` 无 `pkg/ai/skill`——`SkillSpec` / `SkillRun` 全仓零命中（`I-V40.P1` 未做）；
+2. `tellurion`（core）全仓 0 处 `locked_params` / `LockedParams`，`cmd/analysis` 的回测入口未强制锁定参数（`I-V40.P2` 未做）；
+3. `tellurion-contracts` 0 处 `SkillSpec` / `SkillRun`，技能执行的 wire 不存在——`tellurion-agent:pkg/ai/mcp/server.go` 的注释也自述在等 P1/P2 落地。
+
+在 orch 侧自造这三个契约、再用 mock 上游跑绿灯，就是**造假实现**：判据变绿只证明 mock 的行为，不证明链路上任何真实能力，且会把 `E-V40-3` 从「门禁未建」伪装成「已建成」。故本单不硬做。
+
+**三条前置（缺一不可，全部在别仓，本仓不代做）**：
+
+| # | 前置 | 归属仓 | 判据（在各自仓真跑为绿） |
+|---|---|---|---|
+| 1 | `SkillSpec` / `SkillRun` 契约落 `pkg/ai/skill/spec.go`（`I-V40.P1`） | `tellurion-agent` | `go test ./pkg/ai/skill -run TestSkillSpec -v` |
+| 2 | 回测入口强制 `locked_params` + agent 侧校验（`I-V40.P2`） | `tellurion`（core，`cmd/analysis`）+ `tellurion-agent` | `go test ./cmd/analysis -run TestLockedParams -v` |
+| 3 | 技能执行的 wire（请求/响应 + **方法版本**字段）pin 进 `go.mod` | `tellurion-contracts` → 本仓 | contracts 升版并合入本仓 `go.mod`；`go build ./...` 通过 |
+
+**重开条件**：上表 1、2 的判据命令在各自仓真跑为绿，且 3 的 contracts 版本已 pin 进本仓 `go.mod`（走既有 contracts 升版流程）。三者齐备后本单的第一个切片 = 在 `internal/queue/worker.go` 的「领取 → 执行 → 写回」回路上加技能宿主执行分支（携带方法版本、失败按 `max_attempts` 重试、重试耗尽告警），判据 `go test ./internal/queue -run TestSkillExecution -v`。
+
+**明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不以「占位实现 + TODO」充数。
 
 #### 2026-11-30 v2.0 门禁任务单（已收口）
 
@@ -31,7 +56,7 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 
 > `ORCH-CI-GATES` 已 ✅（2026-11-13），原文与施工记录在归档「2026-11-13 收口」节，索引见归档顶部检索表。
 
-**其余无未做 / 挂起 / 外部依赖项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET` 与 `ORCH-V2-P2B-SHADOW-JOB` 同日收口并移入 2026-12 归档；`I-V40.P3` 的挂起另立单登记；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
+**挂起 / 外部依赖只剩一条**（`ORCH-V2-P2D-SKILL-EXEC`，`I-V40.P3`，前置在 agent / core / contracts 三仓，见上节）；**其余无未做项**（截至 2026-12-01：`ORCH-V2-P1D-GRID-BUDGET` 与 `ORCH-V2-P2B-SHADOW-JOB` 同日收口并移入 2026-12 归档；此前 ORCH-V2 的 P1A / P1C、`X-CI-RACE-STATICCHECK`、ORCH-RATELIMIT、`ORCH-CI-GATES` 均已收口归档）。已收口单的正文与施工记录全部在归档文件里；新增工作一律另立单。
 
 ## 二、跨仓指针（不在本仓，勿双写）
 
