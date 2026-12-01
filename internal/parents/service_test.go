@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ruoxizhnya/tellurion-contracts/run"
+
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
 )
@@ -86,17 +88,107 @@ func TestSubmitBatchWritesParentOnSubmit(t *testing.T) {
 func TestSubmitWalkForwardCountsWindowsNotLegs(t *testing.T) {
 	ctx := context.Background()
 	store := queue.NewMemoryParents()
-	svc := New(store, queue.NewMemory())
+	svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{}})
 
-	parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1",
-		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}, wfDays())
+	parent, created, lock, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}, wfDays())
 	if err != nil || !created {
 		t.Fatalf("SubmitWalkForward: created=%v err=%v", created, err)
 	}
-	// 10 个交易日、train3+test2、步长 2 ⇒ 3 个完整窗口（6 条子 run）。
+	// 10 个交易日、train 3 + gap 1 + test 2、步长 2 ⇒ 3 个完整窗口（6 条子 run）。
 	if parent.Kind != queue.ParentWalkForward || parent.Total != 3 {
 		t.Fatalf("parent = %+v, want walkforward/3 units", parent)
 	}
+	// 锁随提交一起回来：折数必须等于窗口数（对账已在 service 里做过一次，
+	// 这里钉住「回给调用方的锁与父作业是同一份计划」）。
+	if len(lock.Folds) != parent.Total {
+		t.Fatalf("lock folds = %d, want %d（每窗一折）", len(lock.Folds), parent.Total)
+	}
+	if lock.Digest == "" {
+		t.Fatal("lock digest 不能为空（空 digest 的回执不是凭证）")
+	}
+}
+
+// TestSubmitWalkForwardFailClosed 钉住签发失败时**什么都不落**：
+// 没装配签发门 ⇒ ErrWindowLockUnavailable；签发的折与本地不一致 ⇒ ErrWindowLockMismatch。
+// 两种情况下父行与子 run 都不该出现——半个父作业比一次干净失败难查得多。
+func TestSubmitWalkForwardFailClosed(t *testing.T) {
+	ctx := context.Background()
+	cfg := plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}
+
+	t.Run("unavailable", func(t *testing.T) {
+		store := queue.NewMemoryParents()
+		svc := New(store, queue.NewMemory())
+		parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+			json.RawMessage(batchBase), cfg, wfDays())
+		if !errors.Is(err, ErrWindowLockUnavailable) {
+			t.Fatalf("err = %v, want ErrWindowLockUnavailable", err)
+		}
+		if parent != nil || created {
+			t.Fatalf("签发失败不得返回父记录（parent=%v created=%v）", parent, created)
+		}
+	})
+
+	t.Run("mismatch", func(t *testing.T) {
+		store := queue.NewMemoryParents()
+		svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{shiftFold: true}})
+		parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+			json.RawMessage(batchBase), cfg, wfDays())
+		if !errors.Is(err, ErrWindowLockMismatch) {
+			t.Fatalf("err = %v, want ErrWindowLockMismatch", err)
+		}
+		if parent != nil || created {
+			t.Fatalf("对账失败不得返回父记录（parent=%v created=%v）", parent, created)
+		}
+	})
+}
+
+// stubSigner 模拟 core 的签发端点：用**同一份 plan.SplitWindows** 切窗并返回折，
+// 所以正常路径必对齐；`shiftFold` 用来模拟两侧实现分叉。
+type stubSigner struct {
+	shiftFold bool
+}
+
+func (s stubSigner) Sign(_ context.Context, req run.WindowLockRequest) (run.WindowLockResponse, error) {
+	days := make([]time.Time, len(req.TradingDays))
+	for i, raw := range req.TradingDays {
+		d, err := time.Parse(plan.DateLayout, raw)
+		if err != nil {
+			return run.WindowLockResponse{}, err
+		}
+		days[i] = d
+	}
+	cfg := plan.WindowConfig{
+		TrainDays:    *req.WalkForwardParams.TrainDays,
+		TestDays:     *req.WalkForwardParams.TestDays,
+		StepDays:     *req.WalkForwardParams.StepDays,
+		MinTrainDays: *req.WalkForwardParams.MinTrainDays,
+		PurgeDays:    req.PurgeEmbargo.PurgeDays,
+		EmbargoDays:  req.PurgeEmbargo.EmbargoDays,
+	}
+	windows, err := plan.SplitWindows(days, cfg)
+	if err != nil {
+		return run.WindowLockResponse{}, err
+	}
+	folds := make([]run.LockedFold, len(windows))
+	for i, w := range windows {
+		folds[i] = run.LockedFold{
+			Fold:       w.Index,
+			TrainStart: w.TrainStart.Format(plan.DateLayout),
+			TrainEnd:   w.TrainEnd.Format(plan.DateLayout),
+			TestStart:  w.TestStart.Format(plan.DateLayout),
+			TestEnd:    w.TestEnd.Format(plan.DateLayout),
+		}
+	}
+	if s.shiftFold && len(folds) > 0 {
+		folds[0].TestEnd = folds[0].TestStart
+	}
+	return run.WindowLockResponse{
+		TestWindowLock: run.OOSLock{Folds: folds, Digest: "stub-digest"},
+		OOSStatus:      "locked",
+		OOSValid:       true,
+		IssuedAt:       "2026-12-01T00:00:00Z",
+	}, nil
 }
 
 func TestApplyBatchSummaryMatchesPlanAggregation(t *testing.T) {
@@ -145,9 +237,9 @@ func TestApplyBatchSummaryMatchesPlanAggregation(t *testing.T) {
 func TestApplyWalkForwardSummaryMatchesPlanAggregation(t *testing.T) {
 	ctx := context.Background()
 	store := queue.NewMemoryParents()
-	svc := New(store, queue.NewMemory())
-	parent, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
-		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}, wfDays())
+	svc := New(store, queue.NewMemory(), Options{WindowLock: stubSigner{}})
+	parent, _, _, err := svc.SubmitWalkForward(ctx, "wf-key-1",
+		json.RawMessage(batchBase), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}, wfDays())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,10 +356,10 @@ func TestSubmitWalkForwardEnqueuesTrainAndTestLegs(t *testing.T) {
 	ctx := context.Background()
 	store := queue.NewMemoryParents()
 	jobs := queue.NewMemory()
-	svc := New(store, jobs)
+	svc := New(store, jobs, Options{WindowLock: stubSigner{}})
 
-	cfg := plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}
-	parent, created, err := svc.SubmitWalkForward(ctx, "wf-key-1", json.RawMessage(batchBase), cfg, wfDays())
+	cfg := plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1}
+	parent, created, _, err := svc.SubmitWalkForward(ctx, "wf-key-1", json.RawMessage(batchBase), cfg, wfDays())
 	if err != nil || !created {
 		t.Fatalf("SubmitWalkForward: created=%v err=%v", created, err)
 	}

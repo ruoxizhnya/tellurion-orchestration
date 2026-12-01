@@ -20,6 +20,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	"github.com/ruoxizhnya/tellurion-contracts/run"
+
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
 )
@@ -33,7 +36,31 @@ type Options struct {
 	// Evidence 是证据门。装配了 Reuse 就必须同时装配它：命中与冲突都要落证，
 	// 没有证据门就没有「同值」可言（构造函数直接拒绝半装配）。
 	Evidence queue.EvidenceStore
+	// WindowLock 是测试窗锁的签发门（V-27.P3）：walk-forward 父作业在入队前必须
+	// 拿到 core 签发的窗锁。nil = 未装配 ⇒ walk-forward 提交 fail-closed
+	// （`ErrWindowLockUnavailable`），批量不受影响。
+	//
+	// 为什么要强制：没有锁的滚动前向报告不能当样本外证据。允许「没装就跳过签发」，
+	// 等于允许一条静默产出不可采信证据的路径 —— 那正是这轮要堵的缺口。
+	WindowLock WindowLockSigner
 }
+
+// WindowLockSigner 是 core 算法面端点（`POST /api/walkforward/window-lock`）的接口。
+//
+// 只收「签发或复判成功」的回执；失败由实现返回 error，service 不吞、不降级。
+// 生产实现是 `internal/corelock.Client`，测试用桩。
+type WindowLockSigner interface {
+	Sign(ctx context.Context, req run.WindowLockRequest) (run.WindowLockResponse, error)
+}
+
+// 窗锁相关的两类失败：装配缺失与「签发方切窗与本地不一致」。
+//
+// 后者是**版本/口径漂移**信号，不是调用方请求问题：core 与编排对同一份日历切出
+// 不同的折，说明两侧切窗实现已经分叉，继续跑只会产出锁不覆盖的结果。
+var (
+	ErrWindowLockUnavailable = errors.New("parents: window lock signer is not configured (walk-forward requires a core-issued test-window lock)")
+	ErrWindowLockMismatch    = errors.New("parents: core-issued window lock does not cover the locally split windows")
+)
 
 // Service 是父计划的提交 / 汇总入口。
 type Service struct {
@@ -41,6 +68,7 @@ type Service struct {
 	jobs     queue.JobQueue
 	reuse    queue.ReuseIndex
 	evidence queue.EvidenceStore
+	lock     WindowLockSigner
 	now      func() time.Time
 }
 
@@ -67,7 +95,7 @@ func New(store queue.ParentStore, jobs queue.JobQueue, opts ...Options) *Service
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: store, jobs: jobs, reuse: o.Reuse, evidence: o.Evidence, now: now}
+	return &Service{store: store, jobs: jobs, reuse: o.Reuse, evidence: o.Evidence, lock: o.WindowLock, now: now}
 }
 
 // SubmitBatch 展开网格 → 写父记录 → 逐条入队子 run。返回 (parent, created, err)：
@@ -82,17 +110,100 @@ func (s *Service) SubmitBatch(ctx context.Context, idempotencyKey string, req pl
 	return parent, created, err
 }
 
-// SubmitWalkForward 切窗口 → 写父记录 → 逐条入队子 run（每窗 train / test 两条）。
+// SubmitWalkForward 切窗口 → **取 core 签发的窗锁** → 写父记录 → 逐条入队子 run
+// （每窗 train / test 两条）。
 //
 // days 是交易日历，由调用方提供（core QT-67 的只读端点可作来源）；本仓不自己
 // 造日历，也不直连 `market.*`。
-func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, base json.RawMessage, cfg plan.WindowConfig, days []time.Time) (*queue.ParentRecord, bool, error) {
+//
+// 返回的锁是 core 对「本次生效参数 + 隔离带 + 这份日历」的签发结果，调用方应原样
+// 交给读的人，**不要自己填 `oos_valid`**：那是由签发方写入的判据。
+//
+// 顺序是刻意的：**先签发、再落库入队**。反过来的话，签发失败会留下一个「父行与
+// 子 run 都在、却没有任何锁覆盖它们」的父作业，读的人只能看到 running，跑完才发现
+// 证据不可采信。签发是纯函数，重放同一份父作业会得到同一把锁（digest 逐字节一致），
+// 所以幂等重放也会重新签发一次，结果不变。
+func (s *Service) SubmitWalkForward(ctx context.Context, idempotencyKey string, base json.RawMessage, cfg plan.WindowConfig, days []time.Time) (*queue.ParentRecord, bool, run.OOSLock, error) {
 	pp, err := plan.BuildWalkForwardPlan(base, cfg, days)
 	if err != nil {
-		return nil, false, err
+		return nil, false, run.OOSLock{}, err
+	}
+	// 与 pp 用同一份输入再切一次，专门用来与签发方对账（不重新解析请求、
+	// 不另算一遍默认值）：两次不一致就是 plan 包自己漂了，那也该在这里炸出来。
+	windows, err := plan.SplitWindows(days, cfg)
+	if err != nil {
+		return nil, false, run.OOSLock{}, err
+	}
+	lock, err := s.lockWindows(ctx, cfg, windows, days)
+	if err != nil {
+		return nil, false, run.OOSLock{}, err
 	}
 	parent, created, _, err := s.submit(ctx, idempotencyKey, pp)
-	return parent, created, err
+	return parent, created, lock, err
+}
+
+// lockWindows 调签发方拿锁，并**逐折对照本地切出来的窗口**。
+//
+// 对账为什么不可省：core 与我们各有一份切窗实现（它 `buildWindowsWithGap`、
+// 我们 `SplitWindows`）。两份实现今天同口径，但没有任何机制保证永远同口径；
+// 只要有一天分叉，「锁覆盖 A 折、我们跑了 B 折」就会静默成立 —— 报告上的
+// `locked` 印章与真相无关。对账把它变成一次响亮的失败。
+//
+// 发给签发方的是**解析后的生效值**（不是原始 `*int`）：锁要盖的正是即将执行的
+// 那组参数，nil 与显式默认值在切窗上等价、指纹也应等价。
+func (s *Service) lockWindows(ctx context.Context, cfg plan.WindowConfig, windows []plan.Window, days []time.Time) (run.OOSLock, error) {
+	if s.lock == nil {
+		return run.OOSLock{}, ErrWindowLockUnavailable
+	}
+	trainDays, testDays, stepDays, minTrainDays := cfg.TrainDays, cfg.TestDays, cfg.StepDays, cfg.MinTrainDays
+	req := run.WindowLockRequest{
+		TradingDays: formatDays(days),
+		WalkForwardParams: domain.WalkForwardParams{
+			TrainDays:    &trainDays,
+			TestDays:     &testDays,
+			StepDays:     &stepDays,
+			MinTrainDays: &minTrainDays,
+		},
+		PurgeEmbargo: &run.PurgeEmbargoSpec{PurgeDays: cfg.PurgeDays, EmbargoDays: cfg.EmbargoDays},
+	}
+	resp, err := s.lock.Sign(ctx, req)
+	if err != nil {
+		return run.OOSLock{}, fmt.Errorf("parents: request window lock: %w", err)
+	}
+	if err := coversWindows(resp.TestWindowLock, windows); err != nil {
+		return run.OOSLock{}, fmt.Errorf("%w: %v", ErrWindowLockMismatch, err)
+	}
+	return resp.TestWindowLock, nil
+}
+
+// coversWindows 判断签发回来的折是否与本地窗口逐折一致（折号、四个边界日期）。
+func coversWindows(lock run.OOSLock, windows []plan.Window) error {
+	if len(lock.Folds) != len(windows) {
+		return fmt.Errorf("signed %d folds, locally split %d windows", len(lock.Folds), len(windows))
+	}
+	for i, w := range windows {
+		got := lock.Folds[i]
+		want := run.LockedFold{
+			Fold:       w.Index,
+			TrainStart: w.TrainStart.Format(plan.DateLayout),
+			TrainEnd:   w.TrainEnd.Format(plan.DateLayout),
+			TestStart:  w.TestStart.Format(plan.DateLayout),
+			TestEnd:    w.TestEnd.Format(plan.DateLayout),
+		}
+		if got != want {
+			return fmt.Errorf("fold %d: signed %+v, locally %+v", i+1, got, want)
+		}
+	}
+	return nil
+}
+
+// formatDays 把日历转成 wire 形状（`YYYY-MM-DD`，与 `plan.DateLayout` 同形）。
+func formatDays(days []time.Time) []string {
+	out := make([]string, len(days))
+	for i, d := range days {
+		out[i] = d.Format(plan.DateLayout)
+	}
+	return out
 }
 
 func (s *Service) submit(ctx context.Context, idempotencyKey string, pp plan.ParentPlan) (*queue.ParentRecord, bool, map[int]*queue.RunRecord, error) {

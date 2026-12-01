@@ -67,12 +67,17 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
   "walkforward": {
     "base_run_spec": { "…完整 RunSpec…": "…" },
     "windows": { "train_days": 60, "test_days": 20, "step_days": 20, "min_train_days": 30 },
+    "purge_embargo": { "purge_days": 5, "embargo_days": 3 },
     "trading_days": ["2024-01-02", "2024-01-03", "…"]
   }
 }
 ```
 
 - `trading_days` **由调用方传入**（`YYYY-MM-DD`，严格递增）：本仓不自造交易日历，日历属 data 服务的只读 port（`dataflow.md`）；缺省 / 非法日期 → `invalid_params` 并点名到 `walkforward.trading_days[i]`。
+- **`purge_embargo` 必填（V-27.P2 / `contracts v0.24.0`，2026-12-01）**：训练段与验证段之间的泄漏隔离带，单位是**交易日**。两项都是必填数值、任一为负或**合计 `< 1`** ⇒ 400 `invalid_params`（点名 `walk_forward.purge_embargo`）。
+  - 切窗上它是一段真实的空档：`test_start = train_end + (purge_days + embargo_days) + 1`，不再「首尾相接」。
+  - 没有「合理默认」可以代填：`0` 的含义就是「没有隔离带」，而这样的滚动前向报告**不能当样本外证据**。判据 `go test ./internal/plan -run TestSplitWindows`。
+- **收单即签发（V-27.P3）**：提交前本仓调 core 的算法面端点 `POST /api/walkforward/window-lock`（不跑回测，只签计划），拿回测试窗锁，并**逐折对照本地切出来的窗口**；两者不一致 ⇒ 500 `window_lock_mismatch`（两侧切窗实现分叉，不是调用方的问题）。未配置 core 基地址（`CORE_BACKTEST_URL`）⇒ 503 `window_lock_unavailable`，**不会**先排上再说。签发失败时父记录与子 run 都不落，重放同一请求即可。
 - **提交即入队（施工 ⑩）**：父记录落库后，逐条把子 run 写进 `run.backtest_jobs` 并填 `parent_job_id`（batch = 每个网格点一条；walkforward = 每窗 `train` / `test` 各一条）。子 run 幂等键 = `parent:<parent_job_id>:<child_index>`（**stable**；改规则 = MAJOR），同一份计划重放（哪怕换幂等键）派生出同一批键。父记录与子 run 不在一个事务里：子 run 入队中途失败（如 429 `queue_full`）时父记录保留，**重放同一请求**按幂等键补齐即可，不会产生重复子 run。
 - **父汇总真实写回（施工 ⑪）**：worker 每次经 `POST /api/runs/jobs/{id}/result` 或 `cancel-ack` 把一条子 run 写到终态，服务端就按计划顺序重算子 run 结论并写回 `run.parent_jobs`（`parents.SyncSummary`）。`summary` 里的 `Tasks`（batch）/ `Windows`（walkforward）顺序 = 计划顺序；没有 score 时 `rank=0`（本仓不解析结果内容，不猜分数）。子 run 齐全才写：少一条即报错，漏报不会被当成完成。
 - **窗口字段三态（`contracts v0.17.0` AD-5，2026-12-01）**：`train_days` / `test_days` / `step_days` / `min_train_days` 是**可选**字段——
@@ -83,7 +88,9 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
   - 网格（`POST /api/runs/grid`）与影子（`POST /api/runs/shadow`）**不接受窗口参数**（它们只吃单条 run spec），故无此三态。
 - 网格空 / 取值非标量 / 展开超过 100 / 窗口参数非法 / 区间不足 → `invalid_params`，报文点名字段（`grid`、`walk_forward.train_days`…）。
 - 响应：新建 **202**，幂等重放 **200**，体为
-  `{parent_job_id, kind, status, plan_hash, total, counts:{completed,invalid,failed,pending,settled}, idempotent_replay?}`。
+  `{parent_job_id, kind, status, plan_hash, total, counts:{completed,invalid,failed,pending,settled}, idempotent_replay?}`；
+  walkforward 另带 `{test_window_lock:{walk_forward_params, purge_embargo, folds[], digest}, oos_status:"locked", oos_valid:true}` ——
+  锁与判据**一起下发**：判据由 core 写入（本仓不自评 `oos_valid`），锁用来复核判据盖在哪组折上。batch 无此三项（键整段省略）。
 
 **`GET /api/runs/parents/{id}` 响应形状**：
 

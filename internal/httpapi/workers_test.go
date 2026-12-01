@@ -23,7 +23,7 @@ func newWorkerServer(t *testing.T) (*Server, *queue.Memory, *queue.MemoryRegistr
 	reg := queue.NewMemoryRegistry(queue.RegistryOptions{Now: now})
 	jobs := queue.NewMemory(queue.MemoryOptions{Now: now, Workers: reg})
 	parents := queue.NewMemoryParents(queue.MemoryOptions{Now: now})
-	s := New(jobs, WithParents(parents), WithWorkers(reg), WithAuthorizer(allowAllAuthorizer{}))
+	s := New(jobs, WithParents(parents), WithWindowLockSigner(stubLockSigner{}), WithWorkers(reg), WithAuthorizer(allowAllAuthorizer{}))
 	return s, jobs, reg, &clock
 }
 
@@ -451,6 +451,7 @@ func submitWalkForwardParent(t *testing.T, s *Server, key string) string {
 	body := fmt.Sprintf(`{"idempotency_key":%q,"kind":"walkforward","walkforward":{
 		"base_run_spec":%s,
 		"windows":{"train_days":3,"test_days":2,"step_days":2},
+		"purge_embargo":{"purge_days":1,"embargo_days":0},
 		"trading_days":%s}}`, key, parentBaseSpec, raw)
 	code, resp := do(t, s, "POST", "/api/runs/parents", body)
 	if code != 202 {

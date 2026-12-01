@@ -9,12 +9,15 @@ package httpapi
 //   - GET 给出逐子状态（子 run 的 K9 结论），不是把父状态复制 N 遍。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
 	"testing"
 	"time"
+
+	"github.com/ruoxizhnya/tellurion-contracts/run"
 
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
@@ -30,7 +33,68 @@ func newParentServer(t *testing.T) (*Server, *queue.Memory, *queue.MemoryParents
 		Now:   func() time.Time { return baseTime },
 		NewID: func() string { return "parent-fixed" },
 	})
-	return New(m, WithParents(store), WithAuthorizer(allowAllAuthorizer{})), m, store
+	// 窗锁签发门装的是桩（真实现打 core，测试不该出网）：桩用 plan.SplitWindows
+	// 切同一份输入，所以「签发方折 = 本地折」，走的就是生产上必须成立的那条路径。
+	return New(m, WithParents(store), WithWindowLockSigner(stubLockSigner{}), WithAuthorizer(allowAllAuthorizer{})), m, store
+}
+
+// stubLockSigner 是 core 签发端点的桩：按请求里的日历 + 参数 + 隔离带用
+// `plan.SplitWindows` 切窗并返回折。`shift` 非 0 时把第一折的 test_end 挪走，
+// 用来验证「签发方与本地不一致」那条 fail-closed 路径。
+type stubLockSigner struct {
+	shift int
+}
+
+func (s stubLockSigner) Sign(_ context.Context, req run.WindowLockRequest) (run.WindowLockResponse, error) {
+	days := make([]time.Time, len(req.TradingDays))
+	for i, raw := range req.TradingDays {
+		d, err := time.Parse(plan.DateLayout, raw)
+		if err != nil {
+			return run.WindowLockResponse{}, err
+		}
+		days[i] = d
+	}
+	params := req.WalkForwardParams
+	cfg := plan.DefaultWindowConfig()
+	for _, f := range []struct {
+		src *int
+		dst *int
+	}{
+		{params.TrainDays, &cfg.TrainDays},
+		{params.TestDays, &cfg.TestDays},
+		{params.StepDays, &cfg.StepDays},
+		{params.MinTrainDays, &cfg.MinTrainDays},
+	} {
+		if f.src != nil {
+			*f.dst = *f.src
+		}
+	}
+	cfg.PurgeDays = req.PurgeEmbargo.PurgeDays
+	cfg.EmbargoDays = req.PurgeEmbargo.EmbargoDays
+
+	windows, err := plan.SplitWindows(days, cfg)
+	if err != nil {
+		return run.WindowLockResponse{}, err
+	}
+	folds := make([]run.LockedFold, len(windows))
+	for i, w := range windows {
+		folds[i] = run.LockedFold{
+			Fold:       w.Index,
+			TrainStart: w.TrainStart.Format(plan.DateLayout),
+			TrainEnd:   w.TrainEnd.Format(plan.DateLayout),
+			TestStart:  w.TestStart.Format(plan.DateLayout),
+			TestEnd:    w.TestEnd.Format(plan.DateLayout),
+		}
+	}
+	if s.shift != 0 && len(folds) > 0 {
+		folds[0].TestEnd = folds[0].TestStart
+	}
+	return run.WindowLockResponse{
+		TestWindowLock: run.OOSLock{Folds: folds, Digest: "stub-digest"},
+		OOSStatus:      "locked",
+		OOSValid:       true,
+		IssuedAt:       "2026-12-01T00:00:00Z",
+	}, nil
 }
 
 func batchParentBody(key string) string {
@@ -151,6 +215,7 @@ func TestSubmitParent_WalkForwardCountsWindowsAndNamesBadDays(t *testing.T) {
 	body := fmt.Sprintf(`{"idempotency_key":"wf-1","kind":"walkforward","walkforward":{
 		"base_run_spec":%s,
 		"windows":{"train_days":3,"test_days":2,"step_days":2},
+		"purge_embargo":{"purge_days":1,"embargo_days":0},
 		"trading_days":%s}}`, parentBaseSpec, daysJSON)
 
 	code, resp := do(t, s, "POST", "/api/runs/parents", body)
@@ -166,13 +231,62 @@ func TestSubmitParent_WalkForwardCountsWindowsAndNamesBadDays(t *testing.T) {
 		t.Fatalf("children = %d / %v, want 6", len(kids), err)
 	}
 
+	// 收单即签发（V-27.P3）：回执必须带上 core 签发的锁**和**它的判据。
+	// 只给锁不给判据，读的人会自己从 digest 猜「算不算锁定」；只给判据不给锁，
+	// 没人能复核这份判据是对哪组折盖的章。
+	if out.TestWindowLock == nil || len(out.TestWindowLock.Folds) != 3 {
+		t.Fatalf("回执缺窗锁或折数不对: %+v", out.TestWindowLock)
+	}
+	if out.TestWindowLock.Digest == "" {
+		t.Fatal("回执的锁必须带 digest")
+	}
+	if out.OOSStatus != "locked" || !out.OOSValid {
+		t.Fatalf("oos_status=%q oos_valid=%v, want locked/true", out.OOSStatus, out.OOSValid)
+	}
+	// 折边界必须与本地切出来的窗口一致（service 内部已对账，这里钉住回给调用方的那份）。
+	if first := out.TestWindowLock.Folds[0]; first.TrainStart != days[0] || first.TestStart != days[4] {
+		t.Fatalf("fold 1 = %+v, want train_start=%s test_start=%s（gap 1 天）", first, days[0], days[4])
+	}
+
 	bad := fmt.Sprintf(`{"idempotency_key":"wf-2","kind":"walkforward","walkforward":{
 		"base_run_spec":%s,
 		"windows":{"train_days":3,"test_days":2,"step_days":2},
+		"purge_embargo":{"purge_days":1,"embargo_days":0},
 		"trading_days":["2024-01-02","02/01/2024"]}}`, parentBaseSpec)
 	code, resp = do(t, s, "POST", "/api/runs/parents", bad)
 	if code != http.StatusBadRequest || !contains(resp, "walkforward.trading_days[1]") {
 		t.Fatalf("bad trading day: status = %d body = %s", code, resp)
+	}
+}
+
+// TestSubmitParent_WalkForwardWithoutSignerIs503 钉住「没装签发门就别收单」：
+// 未配置 core 基地址时 walk-forward 提交 503，而不是「先排上、以后补锁」——
+// 那会产出不能当样本外证据的报告，而调用方从 202 上看不出任何异常。
+func TestSubmitParent_WalkForwardWithoutSignerIs503(t *testing.T) {
+	m := queue.NewMemory(queue.MemoryOptions{Now: func() time.Time { return baseTime }})
+	s := New(m, WithParents(queue.NewMemoryParents(queue.MemoryOptions{
+		Now:   func() time.Time { return baseTime },
+		NewID: func() string { return "parent-fixed" },
+	})), WithAuthorizer(allowAllAuthorizer{}))
+
+	days := make([]string, 10)
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := range days {
+		days[i] = start.AddDate(0, 0, i).Format(plan.DateLayout)
+	}
+	daysJSON, err := json.Marshal(days)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"idempotency_key":"wf-nosigner","kind":"walkforward","walkforward":{
+		"base_run_spec":%s,
+		"windows":{"train_days":3,"test_days":2,"step_days":2},
+		"purge_embargo":{"purge_days":1,"embargo_days":0},
+		"trading_days":%s}}`, parentBaseSpec, daysJSON)
+
+	code, resp := do(t, s, "POST", "/api/runs/parents", body)
+	if code != http.StatusServiceUnavailable || !contains(resp, "window_lock_unavailable") {
+		t.Fatalf("status = %d body = %s, want 503 window_lock_unavailable", code, resp)
 	}
 }
 
@@ -199,7 +313,7 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 	t.Run("省略窗口按默认跑", func(t *testing.T) {
 		s, jobs, _ := newParentServer(t)
 		body := fmt.Sprintf(`{"idempotency_key":"wf-default","kind":"walkforward","walkforward":{
-			"base_run_spec":%s,"trading_days":%s}}`, parentBaseSpec, daysJSON)
+			"base_run_spec":%s,"purge_embargo":{"purge_days":1,"embargo_days":0},"trading_days":%s}}`, parentBaseSpec, daysJSON)
 		code, resp := do(t, s, "POST", "/api/runs/parents", body)
 		if code != http.StatusAccepted {
 			t.Fatalf("status = %d, want 202（省略窗口按默认 250/60/60）: %s", code, resp)
@@ -238,7 +352,7 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 			{"min_train_days", `{"min_train_days":0}`},
 		} {
 			body := fmt.Sprintf(`{"idempotency_key":"wf-zero-%s","kind":"walkforward","walkforward":{
-				"base_run_spec":%s,"windows":%s,"trading_days":%s}}`, tc.field, parentBaseSpec, tc.body, daysJSON)
+				"base_run_spec":%s,"windows":%s,"purge_embargo":{"purge_days":1,"embargo_days":0},"trading_days":%s}}`, tc.field, parentBaseSpec, tc.body, daysJSON)
 			code, resp := do(t, s, "POST", "/api/runs/parents", body)
 			if code != http.StatusBadRequest {
 				t.Fatalf("%s=0: status = %d, want 400 (body %s)", tc.field, code, resp)
@@ -254,6 +368,7 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 		body := fmt.Sprintf(`{"idempotency_key":"wf-explicit","kind":"walkforward","walkforward":{
 			"base_run_spec":%s,
 			"windows":{"train_days":3,"test_days":2,"step_days":2,"min_train_days":2},
+			"purge_embargo":{"purge_days":1,"embargo_days":0},
 			"trading_days":%s}}`, parentBaseSpec, daysJSON)
 		code, resp := do(t, s, "POST", "/api/runs/parents", body)
 		if code != http.StatusAccepted {
@@ -268,12 +383,12 @@ func TestWalkForwardWindowsTriState(t *testing.T) {
 			t.Fatalf("children = %d, want >= 4", len(kids))
 		}
 
-		// 逐字段：训练段 3 天、验证段 2 天、窗口前进 2 天。
+		// 逐字段：训练段 3 天、隔离带 1 天、验证段 2 天、窗口前进 2 天。
 		want := [][2]string{
 			{days[0], days[2]}, // 窗 1 train
-			{days[3], days[4]}, // 窗 1 test
+			{days[4], days[5]}, // 窗 1 test（train_end=第 2 天，空出第 3 天）
 			{days[2], days[4]}, // 窗 2 train（前进 step_days=2）
-			{days[5], days[6]}, // 窗 2 test
+			{days[6], days[7]}, // 窗 2 test
 		}
 		for i, pair := range want {
 			var req map[string]json.RawMessage

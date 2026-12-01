@@ -25,7 +25,9 @@ const walkForwardBase = `{
 	"strategy_params": {"lookback": 20}
 }`
 
-var wfConfig = plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}
+// wfConfig 带 2 个交易日的隔离带（purge 1 + embargo 1）：V-27.P2 起切窗必须留 gap，
+// 不带隔离带的配置连 Normalize 都过不去（见 TestSplitWindowsRejectsBadInput/zero gap）。
+var wfConfig = plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: 1, EmbargoDays: 1}
 
 // tradingDays 造一段连续「交易日」（本包不判断节假日：日历由 data 服务给）。
 func tradingDays(n int) []time.Time {
@@ -100,16 +102,15 @@ func TestSplitWindowsExactBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SplitWindows: %v", err)
 	}
-	// start=0,2,4；start=6 时 6+5 > 10，不再生成。
-	if len(windows) != 3 {
-		t.Fatalf("windows = %d, want 3", len(windows))
+	// start=0,2；start=4 时 4+7 > 10，不再生成。每窗 = train 3 + gap 2 + test 2。
+	if len(windows) != 2 {
+		t.Fatalf("windows = %d, want 2", len(windows))
 	}
 	want := []struct {
 		trainStart, trainEnd, testStart, testEnd int
 	}{
-		{0, 2, 3, 4},
-		{2, 4, 5, 6},
-		{4, 6, 7, 8},
+		{0, 2, 5, 6},
+		{2, 4, 7, 8},
 	}
 	for i, w := range want {
 		win := windows[i]
@@ -126,14 +127,14 @@ func TestSplitWindowsExactBoundaries(t *testing.T) {
 }
 
 func TestSplitWindowsMinTrainDefaultsToHalf(t *testing.T) {
-	cfg, err := (plan.WindowConfig{TrainDays: 4, TestDays: 2, StepDays: 2}).Normalize()
+	cfg, err := (plan.WindowConfig{TrainDays: 4, TestDays: 2, StepDays: 2, PurgeDays: 1}).Normalize()
 	if err != nil {
 		t.Fatalf("Normalize: %v", err)
 	}
 	if cfg.MinTrainDays != 2 {
 		t.Fatalf("MinTrainDays = %d, want 2（train_days/2）", cfg.MinTrainDays)
 	}
-	if _, err := (plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, MinTrainDays: 4}).Normalize(); !errors.Is(err, plan.ErrInvalidRequest) {
+	if _, err := (plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, MinTrainDays: 4, PurgeDays: 1}).Normalize(); !errors.Is(err, plan.ErrInvalidRequest) {
 		t.Fatalf("min_train_days > train_days = %v, want ErrInvalidRequest", err)
 	}
 }
@@ -143,6 +144,7 @@ func TestSplitWindowsHugeStepDoesNotOverflow(t *testing.T) {
 		TrainDays: 3,
 		TestDays:  2,
 		StepDays:  math.MaxInt,
+		PurgeDays: 1,
 	})
 	if err != nil {
 		t.Fatalf("SplitWindows: %v", err)
@@ -158,10 +160,12 @@ func TestSplitWindowsRejectsBadInput(t *testing.T) {
 		days []time.Time
 		cfg  plan.WindowConfig
 	}{
-		{"zero step", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2}},
+		{"zero step", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, PurgeDays: 1}},
+		{"zero gap", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2}},
+		{"negative gap", tradingDays(10), plan.WindowConfig{TrainDays: 3, TestDays: 2, StepDays: 2, PurgeDays: -1}},
 		{"insufficient days", tradingDays(4), wfConfig},
-		{"unsorted calendar", []time.Time{tradingDays(2)[1], tradingDays(2)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1}},
-		{"duplicate calendar", []time.Time{tradingDays(1)[0], tradingDays(1)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1}},
+		{"unsorted calendar", []time.Time{tradingDays(2)[1], tradingDays(2)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1, PurgeDays: 1}},
+		{"duplicate calendar", []time.Time{tradingDays(1)[0], tradingDays(1)[0]}, plan.WindowConfig{TrainDays: 1, TestDays: 1, StepDays: 1, PurgeDays: 1}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -177,8 +181,8 @@ func TestExpandWalkForwardDerivesDatesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExpandWalkForward: %v", err)
 	}
-	if len(children) != 6 {
-		t.Fatalf("children = %d, want 6（3 窗 × 2 段）", len(children))
+	if len(children) != 4 {
+		t.Fatalf("children = %d, want 4（2 窗 × 2 段）", len(children))
 	}
 	base := specMap(t, json.RawMessage(walkForwardBase))
 	for i, child := range children {
@@ -316,7 +320,7 @@ func TestResolveStatusRejectsEmptyPlan(t *testing.T) {
 }
 
 func TestWindowConfigDoesNotMutateCaller(t *testing.T) {
-	cfg := plan.WindowConfig{TrainDays: 4, TestDays: 2, StepDays: 2}
+	cfg := plan.WindowConfig{TrainDays: 4, TestDays: 2, StepDays: 2, PurgeDays: 1}
 	if _, err := plan.SplitWindows(tradingDays(10), cfg); err != nil {
 		t.Fatalf("SplitWindows: %v", err)
 	}

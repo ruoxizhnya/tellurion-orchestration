@@ -11,15 +11,29 @@ import (
 //
 // 三个长度都是**交易日数**，不是自然日：日历由 data 服务的只读 port 提供
 // （本仓不直连 `market.*`，也不自己造日历）。
+//
+// `PurgeDays` / `EmbargoDays` 是训练段与测试段之间的泄漏隔离带（V-27.P2，
+// 2026-12-01 起**必填且合计 ≥1**）：`PurgeDays` 从训练段尾部切除（重叠标签的
+// 保护区），`EmbargoDays` 让测试段再往后空出。没有隔离带的滚动前向报告不能当
+// 样本外证据，所以这里不接受「没配」也不接受「两项皆 0」。
 type WindowConfig struct {
 	TrainDays    int
 	TestDays     int
 	StepDays     int
 	MinTrainDays int
+	PurgeDays    int
+	EmbargoDays  int
 }
+
+// Gap 返回训练末尾与测试开头之间必须空出的交易日总数。
+func (c WindowConfig) Gap() int { return c.PurgeDays + c.EmbargoDays }
 
 // DefaultWindowConfig 是「窗口字段未提供」时的生效参数：训练 250 / 验证 60 /
 // 步长 60 个交易日（MinTrainDays 留 0，由 Normalize 补成 TrainDays/2 = 125）。
+//
+// **隔离带不在默认值里**：它没有「合理的默认」——`0` 表示「没有隔离带」，而
+// 没有隔离带的 WFA 报告不能当样本外证据。默认值只能来自调用方显式给出的
+// `purge_embargo`，`Normalize` 对合计 0 一律拒。
 //
 // 这些数值不是本仓发明的：`tellurion-contracts v0.17.0` 的 AD-5 裁决写明
 // 「`nil` = 未提供 ⇒ 引擎按默认（250/60/60），显式 `0` / 负数 ⇒ 400」，而窗口
@@ -55,6 +69,18 @@ func (c WindowConfig) Normalize() (WindowConfig, error) {
 	if c.MinTrainDays > c.TrainDays {
 		return c, invalidf("min_train_days (%d) exceeds train_days (%d)", c.MinTrainDays, c.TrainDays)
 	}
+	if c.PurgeDays < 0 {
+		return c, invalidf("purge_days must not be negative")
+	}
+	if c.EmbargoDays < 0 {
+		return c, invalidf("embargo_days must not be negative")
+	}
+	// 隔离带合计 0 = 没有隔离带。这不是「没填」的问题：父作业载荷已由契约的
+	// `ParentWalkForwardRequest.Validate` 强制必填，能走到这里还是 0 说明调用方
+	// 显式传了 0/0 —— 静默按 0 切窗正是历史缺陷（折间 gap=0 却自称样本外）。
+	if c.Gap() < 1 {
+		return c, invalidf("purge_days + embargo_days must be >= 1 (没有隔离带的 walk-forward 不能当样本外证据)")
+	}
 	if c.TrainDays > math.MaxInt-c.TestDays {
 		return c, invalidf("train_days + test_days overflows")
 	}
@@ -63,10 +89,15 @@ func (c WindowConfig) Normalize() (WindowConfig, error) {
 
 // SplitWindows 把交易日切成滚动窗口。
 //
-// 口径（与 core 的实际行为一致，而不是它注释里的 expanding 设想）：
-//   - 只生成**完整**窗口：训练段 TrainDays 个交易日、验证段 TestDays 个；
+// 口径（与 core 的 `buildWindowsWithGap` 一致）：
+//   - 只生成**完整**窗口：训练段 TrainDays 个交易日、隔离带 Gap() 个、验证段
+//     TestDays 个；
+//   - 训练段末尾与验证段开头之间**空出 Gap() 个交易日**（purge 从训练段尾部切除、
+//     embargo 再往后让开，两者在切窗上合成同一个间隔）。2026-12-01 前这里是
+//     `testStart := trainEnd + 1`（首尾相接、零隔离带），那种切法产出的 WFA
+//     报告不能当样本外证据 —— 改口径的同时也把这句注释改了，不留下一句与代码
+//     相反的说明；
 //   - 窗口起点每次前进 StepDays 个交易日，允许窗口之间留空档；
-//   - 训练段与验证段首尾相接、不重叠；
 //   - MinTrainDays 在固定长度窗口下总是成立（训练段恒为 TrainDays）；保留字段
 //     是为了与 wire 契约一致，将来扩成 expanding 窗口时它才是有效判据；
 //   - 末尾不足一个完整窗口的交易日不生成半窗（partial test 会被
@@ -84,15 +115,16 @@ func SplitWindows(days []time.Time, cfg WindowConfig) ([]Window, error) {
 		return nil, err
 	}
 
-	need := cfg.TrainDays + cfg.TestDays
+	need := cfg.TrainDays + cfg.Gap() + cfg.TestDays
 	if len(normalized) < need {
-		return nil, invalidf("insufficient trading days: need at least %d, got %d", need, len(normalized))
+		return nil, invalidf("insufficient trading days: need at least %d (train %d + gap %d + test %d), got %d",
+			need, cfg.TrainDays, cfg.Gap(), cfg.TestDays, len(normalized))
 	}
 
 	var out []Window
 	for start := 0; start+need <= len(normalized); {
 		trainEnd := start + cfg.TrainDays - 1
-		testStart := trainEnd + 1
+		testStart := trainEnd + 1 + cfg.Gap()
 		testEnd := testStart + cfg.TestDays - 1
 
 		out = append(out, Window{

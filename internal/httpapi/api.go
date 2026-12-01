@@ -45,11 +45,21 @@ type Server struct {
 	limiter     *rateLimiter
 	workers     queue.WorkerRegistry
 	workerLease time.Duration
+	windowLock  parents.WindowLockSigner
 	mux         *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
 type Option func(*Server)
+
+// WithWindowLockSigner 装配 core 的窗口锁签发端点（V-27.P3）。
+//
+// 不装配时 walk-forward 提交返回 503 `window_lock_unavailable`，而不是「先跑起来、
+// 以后补锁」：没有锁的滚动前向报告不能当样本外证据，静默放行等于生产一份不可采信
+// 的证据。批量（batch）与它无关，不受影响。
+func WithWindowLockSigner(signer parents.WindowLockSigner) Option {
+	return func(s *Server) { s.windowLock = signer }
+}
 
 // WithParents 装配 `POST/GET /api/runs/parents` 与 `POST /api/runs/grid`。
 // 未提供时这几条路由不注册：没有父表就没法回答，注册了只会给一个假的 404
@@ -186,9 +196,13 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.reuse != nil && s.evidence == nil {
 		panic("httpapi: WithReuseIndex requires WithEvidence")
 	}
-	// 父 service 在装配项全部到位后统一构造：它要用到 q / evidence / reuse。
+	// 父 service 在装配项全部到位后统一构造：它要用到 q / evidence / reuse / 签发门。
 	if s.parentStore != nil {
-		s.psvc = parents.New(s.parentStore, s.q, parents.Options{Reuse: s.reuse, Evidence: s.evidence})
+		s.psvc = parents.New(s.parentStore, s.q, parents.Options{
+			Reuse:      s.reuse,
+			Evidence:   s.evidence,
+			WindowLock: s.windowLock,
+		})
 	}
 	// 影子提交面没有证据门就没有「对照」可言：装配了证据就一并可用（显式提交才生成，
 	// 不存在自动影子的开关，所以不需要额外的装配项）。
@@ -484,6 +498,13 @@ func classify(err error) (int, string) {
 		return http.StatusInternalServerError, "evidence_not_stored"
 	case errors.Is(err, plan.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
+	case errors.Is(err, parents.ErrWindowLockUnavailable):
+		// 装配缺失（未配 core 签发端点）：不是调用方的请求错，也不能降级成
+		// 「先跑起来、以后再补锁」—— 那会产出不能当样本外证据的报告。
+		return http.StatusServiceUnavailable, "window_lock_unavailable"
+	case errors.Is(err, parents.ErrWindowLockMismatch):
+		// core 与编排切窗分叉：两侧版本/口径漂移，读的人看到的锁不覆盖实际跑的折。
+		return http.StatusInternalServerError, "window_lock_mismatch"
 	case errors.Is(err, plan.ErrBudgetExceeded):
 		// 网格提交的 handler 会先接住并带判决；这里兜住其它路径上的同一哨兵，
 		// 不让它退化成 500 `internal`（那会让「超预算」看起来像服务坏了）。

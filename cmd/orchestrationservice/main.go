@@ -37,9 +37,11 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 	kithttp "github.com/ruoxizhnya/tellurion-kit/auth/httpadapter"
 
+	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/coreskill"
 	"tellurion-orchestration/internal/correlation"
 	"tellurion-orchestration/internal/httpapi"
+	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
 )
@@ -56,6 +58,10 @@ type Deps struct {
 	Reuse     queue.ReuseIndex
 	Skills    queue.SkillJobStore
 	Store     *pgstore.Store
+
+	// WindowLock 是 core 窗口锁签发端点（V-27.P3）；nil = 未配置 core 基地址，
+	// walk-forward 提交据此 fail-closed（503 window_lock_unavailable）。
+	WindowLock parents.WindowLockSigner
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -103,7 +109,8 @@ func run() error {
 		analyticsToken = flag.String("analytics-token", os.Getenv("ANALYTICS_SERVICE_TOKEN"),
 			"调用 analytics 的服务凭证（空 = 不带 Authorization，部署未开鉴权时如此）")
 		coreBacktestURL = flag.String("core-backtest-url", os.Getenv("CORE_BACKTEST_URL"),
-			"core 回测入口基地址（空 = 不装配技能提交面、不启动技能宿主——技能行只入队不执行）")
+			"core 分析服务基地址：回测入口（/api/backtest）+ 窗口锁签发（/api/walkforward/window-lock）；"+
+				"空 = 不装配技能提交面、不启动技能宿主，且 walk-forward 提交 503 window_lock_unavailable")
 		coreToken = flag.String("core-token", envFirst("CORE_SERVICE_TOKEN", "SERVICE_TOKEN"),
 			"调用 core 的 service 凭证（空 = 不带 Authorization）")
 		skillEvery = flag.Duration("skill-interval", time.Second,
@@ -180,6 +187,14 @@ func run() error {
 		// 没有执行端就**不装任务面**：注册了提交路由等于让人把活排给一个没人跑的
 		// 队列（比 404 更难查）。回收也一并跳过——没有生产者就没有过期行。
 		deps.Skills = nil
+	}
+
+	// 窗口锁签发端点与回测入口**同一个 core 服务**（`cmd/analysis` 同时提供
+	// `/api/backtest` 与 `/api/walkforward/window-lock`），所以复用同一个基地址：
+	// 多一个只指向同一主机的环境变量，只会多一条会配错、且错了没人发现的开关。
+	// 基地址空 ⇒ signer 为 nil ⇒ walk-forward 提交 503（fail-closed，见 httpapi）。
+	if url := strings.TrimSpace(*coreBacktestURL); url != "" {
+		deps.WindowLock = corelock.New(url, *coreToken, 0)
 	}
 
 	// 相关性证据端点需要一个真上游：URL 空 ⇒ 不装配（不注册假端点，
@@ -368,6 +383,9 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	}
 	if runner != nil {
 		opts = append(opts, httpapi.WithCorrelation(runner))
+	}
+	if deps.WindowLock != nil {
+		opts = append(opts, httpapi.WithWindowLockSigner(deps.WindowLock))
 	}
 	return opts
 }

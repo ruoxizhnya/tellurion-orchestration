@@ -46,6 +46,9 @@ func countsOf(parent *queue.ParentRecord) parentCountsView {
 }
 
 // parentSubmitBody 是 POST 的响应体（202 新建 / 200 幂等重放）。
+//
+// walk-forward 追加 core 签发的测试窗锁与它的判据（V-27.P3）；batch 没有这三项，
+// 键整段省略（`omitempty` 只压掉 nil/空值，batch 也从不写"unlocked"来凑数）。
 type parentSubmitBody struct {
 	ParentJobID      string           `json:"parent_job_id"`
 	Kind             string           `json:"kind"`
@@ -54,6 +57,9 @@ type parentSubmitBody struct {
 	Total            int              `json:"total"`
 	Counts           parentCountsView `json:"counts"`
 	IdempotentReplay bool             `json:"idempotent_replay,omitempty"`
+	TestWindowLock   *run.OOSLock     `json:"test_window_lock,omitempty"`
+	OOSStatus        string           `json:"oos_status,omitempty"`
+	OOSValid         bool             `json:"oos_valid,omitempty"`
 }
 
 // parentChildView 是「逐子状态」的一行。子 run 的结论看 result_status（K9），
@@ -120,12 +126,12 @@ func (s *Server) submitParent(w http.ResponseWriter, r *http.Request) {
 			writeInvalidParams(w, err)
 			return
 		}
-		parent, created, err := s.psvc.SubmitWalkForward(r.Context(), req.IdempotencyKey, base, cfg, days)
+		parent, created, lock, err := s.psvc.SubmitWalkForward(r.Context(), req.IdempotencyKey, base, cfg, days)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		s.writeParentSubmit(w, parent, created)
+		s.writeParentSubmitWithLock(w, parent, created, lock)
 
 	default:
 		writeInvalidParams(w, fmt.Errorf("kind must be %q or %q, got %q",
@@ -143,6 +149,28 @@ func (s *Server) writeParentSubmit(w http.ResponseWriter, parent *queue.ParentRe
 		Counts:           countsOf(parent),
 		IdempotentReplay: !created,
 	})
+}
+
+// writeParentSubmitWithLock 是 walk-forward 的提交回执：在通用回执上补 core 签发的
+// 测试窗锁与它的判据（V-27.P3）。
+//
+// 锁与 `oos_status` / `oos_valid` **必须一起下发**：只给锁不给判据，读的人会自己
+// 从 digest 猜「算不算锁定」；只给判据不给锁，又没人能复核这份判据是对哪组折盖的章。
+// 判据由签发方写入，本仓只搬运（batch 没有这把锁，字段省略）。
+func (s *Server) writeParentSubmitWithLock(w http.ResponseWriter, parent *queue.ParentRecord, created bool, lock run.OOSLock) {
+	body := parentSubmitBody{
+		ParentJobID:      parent.ID,
+		Kind:             string(parent.Kind),
+		Status:           string(parent.Status),
+		PlanHash:         parent.PlanHash,
+		Total:            parent.Total,
+		Counts:           countsOf(parent),
+		IdempotentReplay: !created,
+		TestWindowLock:   &lock,
+		OOSStatus:        "locked",
+		OOSValid:         true,
+	}
+	writeJSON(w, submitCode(created), body)
 }
 
 // batchRequest 把 wire 载荷折成 plan.BatchRequest，并拒绝歧义 / 缺字段。
@@ -163,6 +191,11 @@ func batchRequest(r run.ParentSubmitRequest) (plan.BatchRequest, error) {
 // walkForwardRequest 把 wire 载荷折成 plan 的三元输入，并逐项点名非法字段。
 // 日期只接受 `YYYY-MM-DD`（不 trim、不猜）：日历严格递增与窗口参数范围由
 // plan.SplitWindows 继续校验。
+//
+// **隔离带必填**（V-27.P2）：`ParentWalkForwardRequest.Validate` 是唯一判据 ——
+// 缺 `purge_embargo`、两项皆 0、任一为负都在这里 400，且不展开任何子 run。
+// 没有隔离带的滚动前向报告不能当样本外证据，本仓不代填默认值（默认值也无法自证
+// 「测试前就定死」，更不知道策略标签的跨度）。
 func walkForwardRequest(r run.ParentSubmitRequest) (json.RawMessage, plan.WindowConfig, []time.Time, error) {
 	if r.Batch != nil {
 		return nil, plan.WindowConfig{}, nil, fmt.Errorf("batch must be absent when kind=%q", queue.ParentWalkForward)
@@ -177,6 +210,9 @@ func walkForwardRequest(r run.ParentSubmitRequest) (json.RawMessage, plan.Window
 	if len(wf.TradingDays) == 0 {
 		return nil, plan.WindowConfig{}, nil, fmt.Errorf("walkforward.trading_days is required")
 	}
+	if err := wf.Validate(); err != nil {
+		return nil, plan.WindowConfig{}, nil, fmt.Errorf("walkforward: %w", err)
+	}
 
 	days := make([]time.Time, len(wf.TradingDays))
 	for i, raw := range wf.TradingDays {
@@ -188,14 +224,14 @@ func walkForwardRequest(r run.ParentSubmitRequest) (json.RawMessage, plan.Window
 		days[i] = day
 	}
 
-	cfg, err := foldWindows(wf.Windows)
+	cfg, err := foldWindows(wf.Windows, *wf.PurgeEmbargo)
 	if err != nil {
 		return nil, plan.WindowConfig{}, nil, err
 	}
 	return wf.BaseRunSpec, cfg, days, nil
 }
 
-// foldWindows 把契约的三态窗口（`*int`）折成生效窗口。
+// foldWindows 把契约的三态窗口（`*int`）+ 隔离带折成生效窗口。
 //
 // 口径（`tellurion-contracts v0.17.0` AD-5）：`nil` = 未提供 ⇒ plan 的默认
 // （250/60/60）；显式 `0` / 负数 ⇒ 400 并点名是哪个窗口。**两件事不许互换**：
@@ -203,9 +239,13 @@ func walkForwardRequest(r run.ParentSubmitRequest) (json.RawMessage, plan.Window
 //   - 把 0 当成「未提供」，等于把一次非法的窗口请求静默跑成默认窗口——
 //     用户以为自己定义了零长度训练段，实际跑的是 250 天。
 //
+// 隔离带**没有默认值**：传入的是调用方显式给出的 `purge_embargo`（调用点已由
+// `ParentWalkForwardRequest.Validate` 保证非 nil 且合计 ≥1），这里只做搬运；
+// `Normalize` 仍会再拒一次合计 0（不依赖上游校验的不变量）。
+//
 // 校验顺序也是口径的一部分：先 Validate 再折叠。反过来的话，`{train_days: 0}`
 // 会先被默认值覆盖，0 就再也看不见了。
-func foldWindows(w run.ParentWindows) (plan.WindowConfig, error) {
+func foldWindows(w run.ParentWindows, gap run.PurgeEmbargoSpec) (plan.WindowConfig, error) {
 	if err := w.Validate(); err != nil {
 		return plan.WindowConfig{}, fmt.Errorf("walkforward.windows: %w", err)
 	}
@@ -222,6 +262,8 @@ func foldWindows(w run.ParentWindows) (plan.WindowConfig, error) {
 	if w.MinTrainDays != nil {
 		cfg.MinTrainDays = *w.MinTrainDays
 	}
+	cfg.PurgeDays = gap.PurgeDays
+	cfg.EmbargoDays = gap.EmbargoDays
 	return cfg, nil
 }
 
