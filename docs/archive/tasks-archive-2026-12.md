@@ -107,3 +107,17 @@
   - 让 `SkillHost.saveSkillEvidence` 直接 `return nil`（模拟「收尾不写证据」）⇒ `TestSkillHostWritesMergedEvidence` 红：`skill evidence rows = 0, want 1`；还原后 `ok`。
   - 把 `ADD COLUMN IF NOT EXISTS subject_kind` 改成裸 `ADD COLUMN subject_kind`（模拟「不留守卫」）⇒ 真库重放红：`pgstore: migration 27/38: 错误: 关系 "subject_kind" 的属性 "run_evidence" 已经存在 (SQLSTATE 42701)`；还原后 `ok`。
 - **⑦ 行为边界**：证据写失败发生在行已 `completed` 之后——行先落终态、证据后写，写失败原样上抛给宿主 loop 记日志，**不让已跑完的行回 running**（重跑会重复建 run 的风险更大）。`GET /api/runs/skills/{id}/evidence` 与 `GET /api/runs/{id}/evidence` 两个读面都走同一张表；`subject_kind` / `subject_id` 由 `PrepareEvidence` 归一（旧写法只给 `run_id` 时自动补 `run/<run_id>`），库侧另有成对与词表约束兜底。
+
+##### 自动触发技能执行（调度切片，2026-12-01，ADR 0006）
+
+- **① 目标**：接台账「剩余」的下一条——自动触发技能执行（此前只能 `POST /api/runs/skills` 显式提交）。触发源先做调度（cron / 固定间隔），事件触发若设计没定义就挂起并写重开条件。
+- **② 要求**：同一 (技能, 版本, 锁定参数 hash, 触发窗口) 只能入队一次（重复 tick / 重启 / 多副本靠幂等键，不靠进程内变量）；自动任务走保留低优先级车道，不抢显式提交；失败告警且不静默重试到爆；判据覆盖三 tick 一次、重启后仍不重复、显式不受影响、车道深度分开；破坏验证把键改成随机/时间戳必须红。另补：证据写失败要能查出来（至少一条告警）。
+- **③ 落点**：`internal/queue/skillschedule.go`（`SkillSchedule` / `SkillScheduler` / 窗口 + 摘要键）、`skilljob.go`（`trigger_kind` / `priority` / 车道校验 / `SkillQueueDepth` / `evidence_not_stored` 告警）、`skilljob_memory.go`（分车道排序与深度）、`internal/pgstore/skilljobs.go`（列 / 领取顺序 / 深度）、`internal/queue/ddl.go`（守卫式加列 + CHECK + 分车道领取索引）、`cmd/orchestrationservice/main.go`（`-skill-schedule-file` / `-skill-schedule-tick` / `-skill-schedule-max-pending`，启动期校验 + fail-closed）、文档（ADR 0006 / ADR 索引 / db-schema / api-schema / dataflow / ARCHITECTURE / TASKS / 归档）。
+- **④ 设计口径**：窗口 = `now.UTC().Truncate(interval)`；幂等键 = `sha256(技能|版本|锁定参数 hash|窗口起点)`（不含配置名：同一元组按窗口排他；摘要避免超 `MaxIdempotencyKeyLen=128`），落在既有 `skill_jobs_idempotency_key_uidx`；`trigger_kind=schedule` + `priority=-1<<20`（与影子车道同先例），领取 `priority DESC → created_at ASC → id ASC`；`QueueDepth` 分车道计数，调度车道到 `MaxScheduledPending`（默认 1）跳过本轮并记日志；入队失败 / 同键口径冲突发 `schedule_enqueue_failed` 告警。**事件触发挂起**：v2 设计没有事件源 / 事件身份 / 去重窗口，重开条件写进 ADR 0006。
+- **⑤ 判据实跑**（真库 `postgres://…:5432/tellurion_orchestration_test`）：
+  - `go test ./internal/queue -run "TestSkillScheduler|TestSkillHostEvidenceWriteFailureIsAlarmed|TestSkillJobInputLaneValidation|TestSkillScheduleValidation" -count=1 -v` → `TestSkillSchedulerDeduplicatesWithinWindow`（三 tick → 1/0/0；新实例同窗口 → 0；窗口前进 → 1）、`TestSkillSchedulerKeepsExplicitLaneAhead`（深度 explicit 1 / scheduled 1；显式行先被领）、`TestSkillSchedulerStopsAtScheduledLaneCap`（第二窗口 0，深度保持 1）、`TestSkillSchedulerAlarmsOnKeyConflict`（`schedule_enqueue_failed` 告警）、`TestSkillScheduleValidationFailsClosed`、`TestSkillJobInputLaneValidation`、`TestSkillHostEvidenceWriteFailureIsAlarmed`（行仍 completed、`evidence_not_stored` 告警、RunOnce 返错）全 `PASS`，`ok`。
+  - `ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run TestPGSkillScheduler -count=1 -v` → `TestPGSkillSchedulerDedupesAcrossInstances` `PASS`（每次 tick 都是新调度器实例：同窗口仍只一行；显式优先领取）。
+  - `go test ./internal/httpapi -run TestGetSkillEvidenceHTTP` → `PASS`（显式提交行 `trigger_kind=explicit` / `priority=0`）。
+  - 全量：`go test ./... -count=1`（真库）→ 全部 `ok`。
+- **⑥ 破坏验证**（临时副本 `%TEMP%\orch-break-verify-schedule`，已删除）：把幂等键里的窗口改成 `time.Now().UnixNano()`（模拟「随机/时间戳」）⇒ `TestSkillSchedulerDeduplicatesWithinWindow` 红：`repeat tick 1 enqueued 1, want 0 (same window)`；还原后 `ok`。
+- **⑦ 行为边界**：固定间隔没有日历语义（做不到「收盘后」）；不补跑错过的窗口（避免把停机翻译成补跑一堆回测）；多副本都 tick，靠唯一索引去重（多出的一次是读回既有行）；调度器不领活、不看结果，执行 / 重试 / 告警仍归 `SkillHost`。证据写失败：行已 completed，补发 `evidence_not_stored` 告警并上抛错误——「证据没写进去」不再静默消失，但也不把行退回 running。

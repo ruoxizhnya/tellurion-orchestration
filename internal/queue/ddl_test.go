@@ -151,6 +151,19 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "CREATE UNIQUE INDEX IF NOT EXISTS skill_jobs_idempotency_key_uidx ON run.skill_jobs") {
 		t.Fatal("skill_jobs idempotency key unique index is missing")
 	}
+	// ADR 0006 自动触发：触发来源 + 保留低优先级车道必须落在行上（不是进程内变量）。
+	if !strings.Contains(normalized, "ALTER TABLE run.skill_jobs ADD COLUMN IF NOT EXISTS trigger_kind TEXT NOT NULL DEFAULT 'explicit'") {
+		t.Fatal("skill_jobs.trigger_kind column is missing (auto-triggered lane must be stored on the row)")
+	}
+	if !strings.Contains(normalized, "ALTER TABLE run.skill_jobs ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0") {
+		t.Fatal("skill_jobs.priority column is missing (reserved low-priority lane must be stored on the row)")
+	}
+	if !strings.Contains(normalized, "ADD CONSTRAINT skill_jobs_trigger_kind_known CHECK (trigger_kind IN ('explicit','schedule'))") {
+		t.Fatal("skill_jobs trigger_kind allowlist is missing")
+	}
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS skill_jobs_lane_claim_idx ON run.skill_jobs") {
+		t.Fatal("skill_jobs lane claim index (priority DESC) is missing")
+	}
 }
 
 // normalizedOf 把一段 SQL 的空白折成单空格，便于子串断言（DDL 里有换行与缩进）。

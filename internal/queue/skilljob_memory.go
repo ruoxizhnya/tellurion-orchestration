@@ -64,6 +64,7 @@ func (m *MemorySkills) EnqueueSkill(ctx context.Context, in SkillJobInput) (*Ski
 	if err := in.Validate(); err != nil {
 		return nil, false, err
 	}
+	in = in.Normalize()
 	canonical, requestHash, err := CanonicalWithHash(in.Request)
 	if err != nil {
 		return nil, false, err
@@ -81,7 +82,8 @@ func (m *MemorySkills) EnqueueSkill(ctx context.Context, in SkillJobInput) (*Ski
 		existing := m.jobs[id]
 		if existing.RequestHash != requestHash || existing.LockedParamsHash != lockedHash ||
 			existing.SkillName != strings.TrimSpace(in.SkillName) ||
-			existing.SkillVersion != strings.TrimSpace(in.SkillVersion) {
+			existing.SkillVersion != strings.TrimSpace(in.SkillVersion) ||
+			existing.TriggerKind != in.TriggerKind || existing.Priority != in.Priority {
 			return nil, false, fmt.Errorf("%w: key %q reused with a different skill run", ErrIdempotencyConflict, key)
 		}
 		out := existing.Clone()
@@ -98,6 +100,8 @@ func (m *MemorySkills) EnqueueSkill(ctx context.Context, in SkillJobInput) (*Ski
 		RequestJSON:      canonical,
 		RequestHash:      requestHash,
 		SubmittedBy:      strings.TrimSpace(in.SubmittedBy),
+		TriggerKind:      in.TriggerKind,
+		Priority:         in.Priority,
 		Status:           RunPending,
 		MaxAttempts:      ResolveMaxAttempts(m.maxAtt, in.MaxAttempts),
 		CreatedAt:        m.now().UTC(),
@@ -133,6 +137,11 @@ func (m *MemorySkills) ClaimSkill(ctx context.Context, workerID string, lease ti
 		return nil, nil
 	}
 	sort.Slice(pending, func(a, b int) bool {
+		// 车道优先：priority DESC（调度触发是保留低值，永远排在显式提交之后），
+		// 同车道再按 created_at → id，与 PG 实现逐键同形。
+		if pending[a].Priority != pending[b].Priority {
+			return pending[a].Priority > pending[b].Priority
+		}
 		if !pending[a].CreatedAt.Equal(pending[b].CreatedAt) {
 			return pending[a].CreatedAt.Before(pending[b].CreatedAt)
 		}
@@ -252,6 +261,27 @@ func (m *MemorySkills) GetSkill(ctx context.Context, id string) (*SkillJob, erro
 	}
 	out := row.Clone()
 	return &out, nil
+}
+
+// QueueDepth 见 SkillJobStore 的契约注释。
+func (m *MemorySkills) QueueDepth(ctx context.Context) (SkillQueueDepth, error) {
+	if err := ctx.Err(); err != nil {
+		return SkillQueueDepth{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out SkillQueueDepth
+	for _, row := range m.jobs {
+		if row.Status != RunPending {
+			continue
+		}
+		if row.TriggerKind == SkillTriggerSchedule {
+			out.Scheduled++
+		} else {
+			out.Explicit++
+		}
+	}
+	return out, nil
 }
 
 // ReapExpiredSkills 见 SkillJobStore 的契约注释。判据 `lease_until <= now`（含等于）。

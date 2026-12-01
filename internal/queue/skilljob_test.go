@@ -468,6 +468,76 @@ func TestSkillHostWritesMergedEvidence(t *testing.T) {
 	}
 }
 
+// brokenEvidence 模拟证据门不可用（写入 / 读出一律失败）。
+type brokenEvidence struct{ err error }
+
+func (b brokenEvidence) SaveEvidence(context.Context, *EvidenceRecord) (*EvidenceRecord, error) {
+	return nil, b.err
+}
+
+func (b brokenEvidence) ListEvidence(context.Context, string) ([]*EvidenceRecord, error) {
+	return nil, b.err
+}
+
+func (b brokenEvidence) ListEvidenceBySubject(context.Context, string, string) ([]*EvidenceRecord, error) {
+	return nil, b.err
+}
+
+func (b brokenEvidence) SaveAttempt(context.Context, *EvidenceAttempt) (*EvidenceAttempt, error) {
+	return nil, b.err
+}
+
+func (b brokenEvidence) ListAttempts(context.Context, string) ([]*EvidenceAttempt, error) {
+	return nil, b.err
+}
+
+// 证据写失败必须**能查出来**：行仍是 completed（不回 running），但 RunOnce 返回
+// 错误（loop 记日志）且发一条 `evidence_not_stored` 告警。没有这条出口，证据缺失
+// 会静默消失。
+func TestSkillHostEvidenceWriteFailureIsAlarmed(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return skillBaseTime }
+	store := NewMemorySkills(MemoryOptions{Now: clock})
+	alarm := &recordingAlarm{}
+	host := NewSkillHost(store, &recordingExecutor{}, SkillHostOptions{
+		WorkerID: "w-skill",
+		Lease:    time.Minute,
+		Alarm:    alarm,
+		Evidence: brokenEvidence{err: errors.New("evidence store down")},
+		Now:      clock,
+	})
+
+	job, _, err := store.EnqueueSkill(ctx, SkillJobInput{
+		IdempotencyKey: "skill-evidence-down",
+		SkillName:      "grid-search",
+		SkillVersion:   "1.2.0",
+		LockedParams:   []byte(skillLockedParams),
+		Request:        []byte(`{"strategy_id":"s-1"}`),
+		SubmittedBy:    "svc-core",
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	worked, err := host.RunOnce(ctx)
+	if !worked || err == nil {
+		t.Fatalf("RunOnce = %v / %v, want worked with the evidence error surfaced", worked, err)
+	}
+
+	row, getErr := store.GetSkill(ctx, job.ID)
+	if getErr != nil {
+		t.Fatalf("get: %v", getErr)
+	}
+	if row.Status != RunCompleted {
+		t.Fatalf("row status = %s, want completed (evidence failure must not reopen the run)", row.Status)
+	}
+	if len(alarm.events) != 1 || alarm.events[0].FailureKind != SkillFailureEvidenceNotStored {
+		t.Fatalf("alarms = %+v, want one %s event", alarm.events, SkillFailureEvidenceNotStored)
+	}
+	if alarm.events[0].Code != "evidence_write_failed" {
+		t.Fatalf("alarm code = %q, want evidence_write_failed", alarm.events[0].Code)
+	}
+}
+
 // TestSkillHostRunStopsWithContext 钉住 loop 的退出：ctx 取消后 Run 返回，不再领取。
 func TestSkillHostRunStopsWithContext(t *testing.T) {
 	h := newSkillHarness(t, 0)

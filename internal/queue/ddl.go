@@ -386,6 +386,33 @@ var migrations = []string{
 	// 回收（租约过期）与运维读面按 (status, lease_until) 点查。
 	`CREATE INDEX IF NOT EXISTS skill_jobs_status_idx
 		ON run.skill_jobs (status, lease_until)`,
+
+	// ── 2026-12-01 自动触发：触发来源 + 保留低优先级车道（ADR 0006）━━━━━━━━━━━━
+	//
+	// 调度触发的行落在 `priority = -1<<20`（与影子车道同一条先例），显式提交是 0。
+	// 领取顺序 `priority DESC → created_at ASC → id ASC`：自动任务永远排在显式提交
+	// 之后，重启 / 多副本读到的是行上的值，不是某个进程里的变量。
+	//
+	// 存量行由 DEFAULT 回填成 explicit / 0（`ADD COLUMN ... NOT NULL DEFAULT` 在
+	// PG 11+ 只改元数据），所以旧行仍按主车道读、按主车道领。
+	`ALTER TABLE run.skill_jobs ADD COLUMN IF NOT EXISTS trigger_kind TEXT NOT NULL DEFAULT 'explicit'`,
+	`ALTER TABLE run.skill_jobs ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'skill_jobs_trigger_kind_known'
+			  AND conrelid = 'run.skill_jobs'::regclass
+		) THEN
+			ALTER TABLE run.skill_jobs ADD CONSTRAINT skill_jobs_trigger_kind_known
+				CHECK (trigger_kind IN ('explicit','schedule'));
+		END IF;
+	END $$`,
+	// 分车道领取索引。旧的 `skill_jobs_claim_idx (created_at, id)` 保留（不删可回退；
+	// 规划器会选更贴 ORDER BY 的这条）。
+	`CREATE INDEX IF NOT EXISTS skill_jobs_lane_claim_idx
+		ON run.skill_jobs (priority DESC, created_at ASC, id ASC)
+		WHERE status = 'pending'`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

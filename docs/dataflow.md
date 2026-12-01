@@ -159,6 +159,12 @@ POST /api/runs/shadow {idempotency_key, run_spec, baseline{run_id, run_spec_hash
 
 ## 8. 技能宿主执行：独立车道 + 原字节下发（`I-V40.P3`，2026-12-01）
 
+**自动触发（ADR 0006）**：`-skill-schedule-file` 配置若干条调度项；调度器每个 tick 对每条配置算
+`窗口 = now.UTC().Truncate(interval)`，幂等键 = `sha256(技能|版本|锁定参数 hash|窗口起点)`（不含配置名：同一元组按窗口排他），以
+`trigger_kind=schedule`、`priority=-1<<20` 调 `EnqueueSkill`。同一窗口重复 tick / 重启 / 多副本都撞在
+`skill_jobs.idempotency_key` 唯一索引上 ⇒ 只有一行。领取顺序 `priority DESC` ⇒ 显式提交永远先于自动任务；
+`QueueDepth` 分车道计数，调度车道到 `MaxScheduledPending` 就跳过本轮（日志含窗口与深度）。
+
 ```
 POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idempotency_key}
    │
@@ -193,6 +199,9 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
 | 宿主进程崩溃 | 行卡在 running | 租约到期后回收：回 pending（budget-1）或 failed |
 | 2xx 却无 `id` | 结论无法挂到任何 core run | `failed` + `core_response_invalid`（**不重试**：重试可能再造一个 core run） |
 | 未配置 `CORE_BACKTEST_URL` | 没人执行 | 两条路由都不注册（404）+ 不起宿主；回收跳过 |
-| 证据写失败（收尾后） | 行已 completed 但 `run_evidence` 少一条 | 行先落终态、证据后写；写失败原样上抛给宿主 loop 记日志——**不让已跑完的行回 running**（重跑会重复建 run 的风险更大） |
+| 证据写失败（收尾后） | 行已 completed 但 `run_evidence` 少一条 | 行先落终态、证据后写；写失败原样上抛给宿主 loop 记日志 **并发 `evidence_not_stored` 告警**——不让已跑完的行回 running（重跑会重复建 run 的风险更大），但证据缺失必须能查出来 |
+| 调度重复 tick / 重启 / 多副本 | 同一窗口排了多次 | 幂等键含窗口起点 + 唯一索引：只有一行；重复 tick 读回既有行（ADR 0006） |
+| 调度配置漂移 / 同键换口径 | 同窗口键被另一份回测请求占用 | `EnqueueSkill` 回 `ErrIdempotencyConflict` ⇒ 调度器发 `schedule_enqueue_failed` 告警、tick 返错 |
+| 宿主停摆 + 调度车道堆积 | 自动任务越排越多 | `MaxScheduledPending`（默认 1）到上限即跳过本轮并记日志（含窗口与深度）；主车道不受影响 |
 | 重试导致 core 重复建 run | 已消除（2026-12-01） | `Idempotency-Key: skill-job:<job_id>` + core 的幂等入口：第二次是重放（`Idempotent-Replay: true`）。残余只在 core **同步腿内存表**跨重启时（ADR 0005「代价」） |
 

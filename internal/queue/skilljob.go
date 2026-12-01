@@ -39,10 +39,38 @@ const (
 	// SkillFailureAttemptsExhausted 是「重试预算用尽」的终态标记：对端是可重试
 	// 失败（网络 / 5xx），但已没有下一次。
 	SkillFailureAttemptsExhausted = "attempts_exhausted"
+	// SkillFailureEvidenceNotStored 是「行已收尾但证据没写进去」的告警标记。
+	//
+	// 它不是行的终态（行仍是 completed）：证据写失败发生在终态之后，不能把跑完
+	// 的行退回 running（重跑会重复建 run）。但「证据没落库」必须**能查出来**——
+	// 否则它会静默消失。这条告警就是那个出口（同时 host 返回错误、loop 记日志）。
+	SkillFailureEvidenceNotStored = "evidence_not_stored"
+	// SkillFailureScheduleEnqueue 是调度器入队失败的告警标记（配置漂移 / 库错误）。
+	SkillFailureScheduleEnqueue = "schedule_enqueue_failed"
 
 	// skillLockedParamsField 是下发给 core 的字段名（core 侧 wire 的同一字段，
 	// 见 tellurion:cmd/analysis/backtest_locked_params.go）。
 	skillLockedParamsField = "locked_params"
+)
+
+// 技能行的触发来源与车道优先级。
+//
+// 两条车道共用一张表、一个领取口，靠**保留优先级**分流：调度触发的行落在
+// `SkillPriorityScheduled`，永远排在显式提交（`SkillPriorityExplicit`）之后——
+// 自动触发不能抢用户显式提交的主任务。这不是进程内变量：优先级在行上，重启、
+// 多副本都读到同一个值。
+const (
+	// SkillTriggerExplicit 是显式提交（`POST /api/runs/skills`）。
+	SkillTriggerExplicit = "explicit"
+	// SkillTriggerSchedule 是调度触发（本仓 `SkillScheduler`，固定间隔窗口）。
+	SkillTriggerSchedule = "schedule"
+
+	// SkillPriorityExplicit 是主车道（显式提交）的优先级：技能提交面不接受
+	// 调用方指定优先级，这一维只由触发源决定。
+	SkillPriorityExplicit = 0
+	// SkillPriorityScheduled 是调度车道的保留优先级（低于任何显式提交）。
+	// 取法与影子车道同一条先例（ADR 0004：-1<<20）。
+	SkillPriorityScheduled = -1 << 20
 )
 
 // SkillJob 是 `run.skill_jobs` 的一行。
@@ -60,19 +88,23 @@ type SkillJob struct {
 	RequestJSON      json.RawMessage `json:"backtest"`
 	RequestHash      string          `json:"request_hash"`
 	SubmittedBy      string          `json:"submitted_by"`
-	Status           RunStatus       `json:"status"`
-	ResultStatus     ResultStatus    `json:"result_status,omitempty"`
-	FailureKind      string          `json:"failure_kind,omitempty"`
-	Attempts         int             `json:"attempts"`
-	MaxAttempts      int             `json:"max_attempts"`
-	WorkerID         string          `json:"worker_id,omitempty"`
-	LeaseUntil       time.Time       `json:"lease_until,omitempty"`
-	CoreRunID        string          `json:"core_run_id,omitempty"`
-	ErrorCode        string          `json:"error_code,omitempty"`
-	ErrorMessage     string          `json:"error_message,omitempty"`
-	CreatedAt        time.Time       `json:"created_at"`
-	StartedAt        time.Time       `json:"started_at,omitempty"`
-	CompletedAt      time.Time       `json:"completed_at,omitempty"`
+	// TriggerKind / Priority 是触发来源与车道：`explicit` / `schedule`。
+	// 调度触发的行落在保留低优先级，不抢显式提交。
+	TriggerKind  string       `json:"trigger_kind"`
+	Priority     int          `json:"priority"`
+	Status       RunStatus    `json:"status"`
+	ResultStatus ResultStatus `json:"result_status,omitempty"`
+	FailureKind  string       `json:"failure_kind,omitempty"`
+	Attempts     int          `json:"attempts"`
+	MaxAttempts  int          `json:"max_attempts"`
+	WorkerID     string       `json:"worker_id,omitempty"`
+	LeaseUntil   time.Time    `json:"lease_until,omitempty"`
+	CoreRunID    string       `json:"core_run_id,omitempty"`
+	ErrorCode    string       `json:"error_code,omitempty"`
+	ErrorMessage string       `json:"error_message,omitempty"`
+	CreatedAt    time.Time    `json:"created_at"`
+	StartedAt    time.Time    `json:"started_at,omitempty"`
+	CompletedAt  time.Time    `json:"completed_at,omitempty"`
 }
 
 // Terminal 报告该行是否已到终态。
@@ -104,6 +136,19 @@ type SkillJobInput struct {
 	Request        json.RawMessage
 	SubmittedBy    string
 	MaxAttempts    int
+	// TriggerKind / Priority 只由触发源填：HTTP 显式提交面不暴露这两维
+	// （空 TriggerKind = explicit，Priority 必须为 0）。调度器填 schedule +
+	// 保留低优先级，见 SkillScheduler。
+	TriggerKind string
+	Priority    int
+}
+
+// Normalize 把缺省的触发来源补成 explicit（其余字段原样）。
+func (in SkillJobInput) Normalize() SkillJobInput {
+	if strings.TrimSpace(in.TriggerKind) == "" {
+		in.TriggerKind = SkillTriggerExplicit
+	}
+	return in
 }
 
 // Validate 检查技能提交的自洽性。
@@ -136,6 +181,22 @@ func (in SkillJobInput) Validate() error {
 	}
 	if err := validateJSONObject("backtest", in.Request); err != nil {
 		return err
+	}
+	// 车道自洽：显式提交只能在主车道（0），调度触发只能在保留低优先级。两维都
+	// 由触发源填，调用方无法借这两维把自动任务插到主任务前面（或反之）。
+	switch in.Normalize().TriggerKind {
+	case SkillTriggerExplicit:
+		if in.Priority != SkillPriorityExplicit {
+			return fmt.Errorf("%w: explicit skill jobs must use priority %d, got %d",
+				ErrInvalidInput, SkillPriorityExplicit, in.Priority)
+		}
+	case SkillTriggerSchedule:
+		if in.Priority != SkillPriorityScheduled {
+			return fmt.Errorf("%w: scheduled skill jobs must use the reserved priority %d, got %d",
+				ErrInvalidInput, SkillPriorityScheduled, in.Priority)
+		}
+	default:
+		return fmt.Errorf("%w: unknown trigger_kind %q", ErrInvalidInput, in.TriggerKind)
 	}
 	return nil
 }
@@ -239,6 +300,16 @@ type SkillAlarmEvent struct {
 	SubmittedBy string
 }
 
+// SkillQueueDepth 是技能表 pending 行的**分车道**深度。
+//
+// 「分别计算」不是装饰：调度器靠 Scheduled 判断自动任务是否在堆积（宿主没在跑时
+// 不该继续往低优先级车道灌），而 Explicit 回答用户显式提交还排着多少。合成一个
+// 数会让「主任务队列深不深」被自动任务掩盖。
+type SkillQueueDepth struct {
+	Explicit  int `json:"explicit"`
+	Scheduled int `json:"scheduled"`
+}
+
 // SkillJobStore 是 `run.skill_jobs` 的读写门（独立车道，不并入 JobQueue）。
 //
 // 错误语义与 JobQueue 同族：入参错 → ErrInvalidInput；同键不同载荷 →
@@ -261,6 +332,8 @@ type SkillJobStore interface {
 	// ReapExpiredSkills 把租约过期的 running 行收回（attempts+1；未超预算回
 	// pending，超预算 failed + attempts_exhausted），返回本次迁移的行数。
 	ReapExpiredSkills(ctx context.Context, now time.Time) (int, error)
+	// QueueDepth 返回 pending 行按触发车道的深度（显式 / 调度分开算）。
+	QueueDepth(ctx context.Context) (SkillQueueDepth, error)
 }
 
 // SkillHostOptions 是技能宿主的可注入项。
@@ -367,7 +440,16 @@ func (h *SkillHost) RunOnce(ctx context.Context) (bool, error) {
 			// 行先落终态，证据后写：证据写失败不能让一条已经跑完的技能行永远停在
 			// running（那会被回收再跑一遍，重复建 run 的风险更大）。写失败原样上抛，
 			// 由 Run 的日志面露出来——证据缺失必须看得见，而不是静默吞掉。
-			return true, h.saveSkillEvidence(ctx, job.ID, outcome.Replayed)
+			// 同时发一条 `evidence_not_stored` 告警：日志会滚掉，告警是「能查出来」
+			// 的那个出口（行仍是 completed，不回 running）。
+			if err := h.saveSkillEvidence(ctx, job.ID, outcome.Replayed); err != nil {
+				evJob := *job
+				evJob.ErrorCode = "evidence_write_failed"
+				evJob.ErrorMessage = err.Error()
+				h.notify(ctx, evJob, SkillFailureEvidenceNotStored)
+				return true, err
+			}
+			return true, nil
 		}
 	}
 

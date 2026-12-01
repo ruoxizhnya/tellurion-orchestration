@@ -4,7 +4,7 @@
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
 // 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 = 22 条
 // `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
-// → 技能宿主 loop（仅当 `CORE_BACKTEST_URL` 非空）。
+// → 技能宿主 loop + （可选）技能调度触发（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
 //   - 不执行回测 run：领取后的内核装配属 core / NT 两侧，本仓没有引擎（§5 边界）；
@@ -110,6 +110,12 @@ func run() error {
 			"技能宿主轮询间隔（<=0 取 1s）")
 		skillLease = flag.Duration("skill-lease", queue.DefaultSkillLease,
 			"技能领取的租约时长（宿主必须在到期前写回；过期由回收接手）")
+		skillScheduleFile = flag.String("skill-schedule-file", os.Getenv("SKILL_SCHEDULE_FILE"),
+			"技能调度配置 JSON 文件（空 = 不启动调度触发；非空但无执行端 ⇒ 拒绝启动）")
+		skillScheduleTick = flag.Duration("skill-schedule-tick", time.Minute,
+			"调度器 tick 间隔（<=0 取 1m；去重靠窗口，不靠 tick 频率）")
+		skillScheduleMaxPending = flag.Int("skill-schedule-max-pending", queue.DefaultMaxScheduledPending,
+			"调度车道 pending 上限（<=0 取默认；宿主没在跑时调度器到上限就跳过本轮）")
 	)
 	flag.Parse()
 
@@ -210,6 +216,29 @@ func run() error {
 			Evidence: deps.Evidence,
 		})
 		go host.Run(ctx, *skillEvery)
+	} else if strings.TrimSpace(*skillScheduleFile) != "" {
+		// 配了调度却没有执行端：排进去没人跑，等于把「自动触发」变成静默积压。
+		return fmt.Errorf("-skill-schedule-file requires a core executor: set CORE_BACKTEST_URL " +
+			"(未配置执行端时不启动调度触发，fail-closed)")
+	}
+
+	// 调度触发（ADR 0006）：与宿主同一前提（有执行端）。配置在启动期校验，
+	// 任一配置非法 ⇒ 拒绝启动；窗口对齐由 clock 决定，去重由幂等键+唯一索引兜底。
+	if executor != nil && strings.TrimSpace(*skillScheduleFile) != "" {
+		schedules, err := loadSkillSchedules(*skillScheduleFile)
+		if err != nil {
+			return err
+		}
+		scheduler, err := queue.NewSkillScheduler(deps.Skills, schedules, queue.SkillSchedulerOptions{
+			MaxScheduledPending: *skillScheduleMaxPending,
+			Alarm:               logSkillAlarm{},
+		})
+		if err != nil {
+			return fmt.Errorf("skill scheduler: %w", err)
+		}
+		go scheduler.Run(ctx, *skillScheduleTick)
+		log.Printf("skill scheduler: %d schedule(s) from %s, tick %s",
+			len(schedules), *skillScheduleFile, *skillScheduleTick)
 	}
 
 	// worker 打活面的两条能力断言（X5c）。放在监听之前：带着「以为会按内核
@@ -549,4 +578,20 @@ func reapOnce(ctx context.Context, jobs queue.JobQueue, skills queue.SkillJobSto
 	} else if n > 0 {
 		log.Printf("orchestrationservice: marked %d stale workers offline", n)
 	}
+}
+
+// loadSkillSchedules 读调度配置（JSON 数组；空数组 = 不排任何窗口）。
+//
+// 解析与形状错误在启动期抛出去：一个格式错的配置文件不该表现为「窗口一直没到」。
+// 单条配置的字段校验由 queue.SkillSchedule.Validate（NewSkillScheduler 里逐条调用）。
+func loadSkillSchedules(path string) ([]queue.SkillSchedule, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("skill schedules: %w", err)
+	}
+	var schedules []queue.SkillSchedule
+	if err := json.Unmarshal(raw, &schedules); err != nil {
+		return nil, fmt.Errorf("skill schedules %s: %w", path, err)
+	}
+	return schedules, nil
 }

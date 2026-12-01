@@ -55,9 +55,17 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 - 技能宿主收尾写一条 `kind=skill` 证据（七项坐标；`locked_params_raw` 以字符串承载原字节，hash 必须等于其 canonical sha256）；读面 `GET /api/runs/skills/{id}/evidence` 一次查全，不要求调用方拼表。
 - 判据：`go test ./internal/queue -run "EvidenceSubject|SkillHostWritesMergedEvidence"`、`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run "PGEvidence_Subject"`、`go test ./internal/httpapi -run TestGetSkillEvidenceHTTP`；主体缺失 / 类型与 kind 不匹配 ⇒ `ErrInvalidInput`。
 
+**二之三、自动触发（调度切片，2026-12-01 已落，ADR 0006）**
+
+- 触发源 = 固定间隔窗口（`-skill-schedule-file` / `SKILL_SCHEDULE_FILE`，启动期校验，配了调度但无执行端 ⇒ 拒绝启动）。
+- 幂等键 = `sha256(技能|版本|锁定参数 hash|窗口起点)`（不含配置名：同一元组按窗口排他），落在 `skill_jobs.idempotency_key` 唯一索引上：同一窗口三 tick 只入队一次，重启 / 多副本仍不入队。
+- 调度触发行落保留低优先级（`trigger_kind=schedule`、`priority=-1<<20`），领取 `priority DESC`，显式提交永远先行；`QueueDepth` 分车道计数，调度车道到 `MaxScheduledPending` 即跳过（记日志）。
+- 失败可见：执行失败仍走 `max_attempts` + 告警；入队失败 / 同键口径冲突发 `schedule_enqueue_failed`。证据写失败补发 `evidence_not_stored` 告警（行仍是 completed，不回 running）。
+- 判据：`go test ./internal/queue -run "TestSkillScheduler|TestSkillHostEvidenceWriteFailureIsAlarmed"`、`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run TestPGSkillScheduler`。
+
 **三、剩余（后续切片，另立单时再写判据）**
 
-- 门禁**自动**触发技能（现只有显式提交；自动触发开关仍关，理由同影子任务：谁排的、花谁的钱要可归因）。
+- **事件触发技能（门禁 / 外部事件）挂起**：v2 设计没有定义事件源、事件身份与去重窗口，本仓不发明。重开条件：`tellurion-docs` 给出三件东西（投递语义、事件去重键、门禁结论→技能的映射）后再立单；在此之前只有调度触发与显式提交。
 - 参数包执行宿主 `I-V43.P2`（等本单收口后另立单）。
 - **core 同步腿的幂等落库**（`run.idempotency_keys` 唯一键）：本仓已按 core 的幂等入口发键，但同步腿的幂等表仍是 core 进程内存，core 重启后紧接着的那次重试仍可能建出第二个 run——**归属 core**（触发条件见 core `docs/SPEC.md`「幂等入口」），本仓不代做；重开条件 = core 落库且本仓 pin 的版本包含它。
 

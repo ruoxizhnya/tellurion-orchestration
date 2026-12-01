@@ -36,6 +36,7 @@ var skillCols = []string{
 	"locked_params_hash", "request_canonical", "request_hash", "submitted_by", "status",
 	"result_status", "failure_kind", "attempts", "max_attempts", "worker_id", "lease_until",
 	"core_run_id", "error_code", "error_message", "created_at", "started_at", "completed_at",
+	"trigger_kind", "priority",
 }
 
 // skillColumnsOf 生成 SELECT/RETURNING 列表；alias 非空时逐列加前缀。
@@ -85,7 +86,7 @@ func rowToSkillJob(row pgx.Row) (*queue.SkillJob, error) {
 	err := row.Scan(&rec.ID, &idempotencyKey, &rec.SkillName, &rec.SkillVersion, &lockedRaw,
 		&rec.LockedParamsHash, &request, &rec.RequestHash, &submitted, &rec.Status, &resultStatus,
 		&failureKind, &rec.Attempts, &rec.MaxAttempts, &workerID, &leaseUntil, &coreRunID,
-		&errorCode, &errorMessage, &rec.CreatedAt, &startedAt, &completedAt)
+		&errorCode, &errorMessage, &rec.CreatedAt, &startedAt, &completedAt, &rec.TriggerKind, &rec.Priority)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +125,7 @@ func (s *SkillJobs) EnqueueSkill(ctx context.Context, in queue.SkillJobInput) (*
 	if err := in.Validate(); err != nil {
 		return nil, false, err
 	}
+	in = in.Normalize()
 	canonical, requestHash, err := queue.CanonicalWithHash(in.Request)
 	if err != nil {
 		return nil, false, err
@@ -145,16 +147,20 @@ func (s *SkillJobs) EnqueueSkill(ctx context.Context, in queue.SkillJobInput) (*
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, skillEnqueueLockKey); err != nil {
 			return fmt.Errorf("pgstore: skill enqueue lock: %w", err)
 		}
-		var storedRequestHash, storedLockedHash, storedName, storedVersion string
+		var storedRequestHash, storedLockedHash, storedName, storedVersion, storedTrigger string
+		var storedPriority int
 		scanErr := tx.QueryRow(ctx, `
-			SELECT id, request_hash, locked_params_hash, skill_name, skill_version
+			SELECT id, request_hash, locked_params_hash, skill_name, skill_version,
+			       trigger_kind, priority
 			FROM run.skill_jobs WHERE idempotency_key = $1`, key).
-			Scan(&replayID, &storedRequestHash, &storedLockedHash, &storedName, &storedVersion)
+			Scan(&replayID, &storedRequestHash, &storedLockedHash, &storedName, &storedVersion,
+				&storedTrigger, &storedPriority)
 		switch {
 		case scanErr == nil:
 			if strings.TrimSpace(storedRequestHash) != requestHash ||
 				strings.TrimSpace(storedLockedHash) != lockedHash ||
-				storedName != name || storedVersion != version {
+				storedName != name || storedVersion != version ||
+				storedTrigger != in.TriggerKind || storedPriority != in.Priority {
 				return fmt.Errorf("%w: key %q reused with a different skill run", queue.ErrIdempotencyConflict, key)
 			}
 			replay = true
@@ -171,12 +177,13 @@ func (s *SkillJobs) EnqueueSkill(ctx context.Context, in queue.SkillJobInput) (*
 			INSERT INTO run.skill_jobs
 				(id, idempotency_key, skill_name, skill_version, locked_params_raw, locked_params_hash,
 				 request_json, request_canonical, request_hash, submitted_by, status,
-				 attempts, max_attempts, created_at)
+				 attempts, max_attempts, created_at, trigger_kind, priority)
 			VALUES
 				($1, $2, $3, $4, $5, $6, CAST($7::text AS jsonb), $7::text, $8, $9, 'pending',
-				 0, $10, $11)`,
+				 0, $10, $11, $12, $13)`,
 			id, key, name, version, string(in.LockedParams), lockedHash,
-			string(canonical), requestHash, strings.TrimSpace(in.SubmittedBy), maxAttempts, createdAt)
+			string(canonical), requestHash, strings.TrimSpace(in.SubmittedBy), maxAttempts, createdAt,
+			in.TriggerKind, in.Priority)
 		if isUniqueViolation(err) {
 			return fmt.Errorf("%w: duplicate skill job id %q", queue.ErrInvalidInput, id)
 		}
@@ -199,7 +206,8 @@ func (s *SkillJobs) EnqueueSkill(ctx context.Context, in queue.SkillJobInput) (*
 	return job, true, nil
 }
 
-// claimSkillSQL 原子领取一条 pending 行（顺序 created_at ASC → id ASC，与内存实现同形）。
+// claimSkillSQL 原子领取一条 pending 行（顺序 priority DESC → created_at ASC → id ASC，
+// 与内存实现同形）：调度触发的保留低优先级永远排在显式提交之后。
 var claimSkillSQL = `
 	UPDATE run.skill_jobs AS j
 		SET status = 'running', worker_id = $1, lease_until = $2,
@@ -207,7 +215,7 @@ var claimSkillSQL = `
 		FROM (
 			SELECT id FROM run.skill_jobs
 			WHERE status = 'pending'
-			ORDER BY created_at ASC, id ASC
+			ORDER BY priority DESC, created_at ASC, id ASC
 			LIMIT 1
 			FOR UPDATE SKIP LOCKED
 		) AS c
@@ -404,4 +412,37 @@ func (s *SkillJobs) ReapExpiredSkills(ctx context.Context, now time.Time) (int, 
 		return 0, fmt.Errorf("pgstore: reap skill jobs: %w", err)
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// QueueDepth 见 queue.SkillJobStore 的契约注释（pending 按触发车道分开算）。
+func (s *SkillJobs) QueueDepth(ctx context.Context) (queue.SkillQueueDepth, error) {
+	if err := ctx.Err(); err != nil {
+		return queue.SkillQueueDepth{}, err
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT trigger_kind, count(*)
+		FROM run.skill_jobs
+		WHERE status = 'pending'
+		GROUP BY trigger_kind`)
+	if err != nil {
+		return queue.SkillQueueDepth{}, fmt.Errorf("pgstore: skill queue depth: %w", err)
+	}
+	defer rows.Close()
+	var out queue.SkillQueueDepth
+	for rows.Next() {
+		var kind string
+		var n int
+		if err := rows.Scan(&kind, &n); err != nil {
+			return queue.SkillQueueDepth{}, fmt.Errorf("pgstore: skill queue depth: %w", err)
+		}
+		if kind == queue.SkillTriggerSchedule {
+			out.Scheduled += n
+		} else {
+			out.Explicit += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return queue.SkillQueueDepth{}, fmt.Errorf("pgstore: skill queue depth: %w", err)
+	}
+	return out, nil
 }

@@ -25,3 +25,4 @@
 | [0003](0003-grid-budget-and-result-reuse.md) | 网格搜索的预算与结果复用：身份完整、指纹一致、口径由调用方声明 | 已裁决 |
 | [0004](0004-shadow-lane-isolation.md) | 影子任务的车道隔离：保留优先级、不挂父、不占主深度 | 已裁决 |
 | [0005](0005-skill-host-execution.md) | 技能宿主执行：独立车道、只经 core API、锁定参数原字节下发 | 已裁决 |
+| [0006](0006-skill-schedule-triggers.md) | 技能自动触发：先调度（窗口 + 幂等键），事件触发挂起 | 已裁决 |

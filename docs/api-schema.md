@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-01
-verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `int → *int`，nil = 默认 250/60/60、显式 0 ⇒ 400 并点名 `walk_forward.<字段>`；`TestWalkForwardWindowsTriState` 钉住三态；网格 / 影子端点无窗口参数）；I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；**证据表合并（2026-12-01）**：`run.run_evidence` 支持 `subject_kind` / `subject_id`，技能证据 `kind=skill` 与回测证据同表、`GET /api/runs/skills/{id}/evidence`（路由 21→22），ADR 0005 重开条件销账；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
+verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `int → *int`，nil = 默认 250/60/60、显式 0 ⇒ 400 并点名 `walk_forward.<字段>`；`TestWalkForwardWindowsTriState` 钉住三态；网格 / 影子端点无窗口参数）；I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；**证据表合并（2026-12-01）**：`run.run_evidence` 支持 `subject_kind` / `subject_id`，技能证据 `kind=skill` 与回测证据同表、`GET /api/runs/skills/{id}/evidence`（路由 21→22），ADR 0005 重开条件销账；**自动触发（ADR 0006）**：`run.skill_jobs` 加 `trigger_kind` / `priority`，调度触发行落保留低优先级（`schedule` / `-1048576`），固定间隔窗口 + 幂等键（技能|版本|锁定参数 hash|窗口）挡重复 tick / 重启 / 多副本；事件触发未实现（挂起 + 重开条件见 ADR 0006）；证据写失败补 `evidence_not_stored` 告警；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
 ---
 
 # API Schema — tellurion-orchestration
@@ -158,13 +158,15 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 - 影子车道满 ⇒ **429 `shadow_lane_full`**（只影响影子；主任务照常提交，退避重试即可）。
 - **不做自动影子**：只有这条端点被显式调用才生成影子任务；自动影子属 P2b（需 P2a 通过 + 动态选包 ADR Accepted）。
 
-### 技能运行（技能宿主执行，v2 `I-V40.P3`，2026-12-01；证据表合并同日）
+### 技能运行（技能宿主执行，v2 `I-V40.P3`，2026-12-01；证据表合并同日；自动触发 ADR 0006 同日）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | `/api/runs/skills` | 排出一条技能运行（技能身份 + 锁定参数 + 回测请求体） |
+| POST | `/api/runs/skills` | 排出一条技能运行（技能身份 + 锁定参数 + 回测请求体）；只落显式车道，不接受触发来源 / 优先级参数 |
 | GET | `/api/runs/skills/{id}` | 读一行技能运行的完整证据面 |
 | GET | `/api/runs/skills/{id}/evidence` | 读该技能行在 `run.run_evidence` 里的证据（`kind=skill`，主体 `skill_job`） |
+
+**自动触发**（调度车道）没有 HTTP 入口：由 `-skill-schedule-file` / `SKILL_SCHEDULE_FILE` 配置（固定间隔窗口）在进程内入队，行上 `trigger_kind=schedule`、`priority=-1048576`，排队永远在显式提交之后。事件触发未实现（[`adr/0006`](adr/0006-skill-schedule-triggers.md)「挂起与重开条件」）。
 
 > **这是本仓任务面，不是 contracts wire**（与 `POST /api/runs/shadow` 同一先例）。执行侧不新造契约：宿主把行上的锁定参数原字节与调用方给的请求体拼起来，打 core 的 `POST /api/backtest`（`contracts.BacktestRequest` + API 层 `market` / `locked_params`，两者都已存在）。设计取向与取舍见 [`adr/0005`](adr/0005-skill-host-execution.md)。
 
@@ -188,7 +190,7 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 - 同键但换了锁定参数 / 回测请求 / 技能身份 ⇒ **409 `idempotency_conflict`**（那是另一次执行，不是重放）。
 - 提交人取自鉴权闸放行时的身份（service 凭证的 sub 或用户名），落 `submitted_by`；开放装配归一成 `open-access`（与限流分桶同一个词）。
 
-**读面**（`GET /api/runs/skills/{id}`，未知 id ⇒ 404 `skill_job_not_found`）返回一行的全部证据坐标：`skill_name` / `skill_version`、`locked_params`（原字节）+ `locked_params_hash`、`submitted_by`、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code` / `error_message`、`core_run_id`、三个时间戳。
+**读面**（`GET /api/runs/skills/{id}`，未知 id ⇒ 404 `skill_job_not_found`）返回一行的全部证据坐标：`skill_name` / `skill_version`、`locked_params`（原字节）+ `locked_params_hash`、`submitted_by`、`trigger_kind` / `priority`（触发来源与车道：显式提交恒为 `explicit` / `0`，调度触发为 `schedule` / `-1048576`）、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code` / `error_message`、`core_run_id`、三个时间戳。**自动触发**（ADR 0006）的行与显式提交同表同读法，只是 `submitted_by=scheduler:<配置名>`、`trigger_kind=schedule`。
 
 **证据读面**（`GET /api/runs/skills/{id}/evidence`，未知 id ⇒ 404 `skill_job_not_found`；未收尾 ⇒ 200 空数组）与 `GET /api/runs/{id}/evidence` 同形：`{job_id, evidence:[…]}`，每条含 `kind`（`skill`）、`subject_kind`（`skill_job`）/ `subject_id`（= job id）、`payload` / `payload_hash`、`created_at`，**不含 `run_id`**（主体不是回测 run）。`payload` 是七项坐标：`skill_name` / `skill_version` / `locked_params_raw`（**字符串**，原字节）/ `locked_params_hash` / `submitted_by` / `attempts` + `max_attempts` / `status` + `result_status` + `error_code` + `failure_kind` / `core_run_id`（+ `replayed`）。证据表合并后**一次查全，不要求调用方拼 `run.skill_jobs`**。
 

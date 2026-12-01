@@ -201,6 +201,21 @@ func TestGetSkillEvidenceHTTP(t *testing.T) {
 	if err := json.Unmarshal([]byte(resp), &created); err != nil {
 		t.Fatalf("decode submit body: %v", err)
 	}
+	// 显式提交只能落在主车道：触发来源与优先级是行上的值，不是调用方参数。
+	var lane struct {
+		TriggerKind string `json:"trigger_kind"`
+		Priority    int    `json:"priority"`
+	}
+	code, resp = do(t, s, "GET", "/api/runs/skills/"+created.JobID, "")
+	if code != http.StatusOK {
+		t.Fatalf("get skill = %d (%s), want 200", code, resp)
+	}
+	if err := json.Unmarshal([]byte(resp), &lane); err != nil {
+		t.Fatalf("decode skill row: %v", err)
+	}
+	if lane.TriggerKind != "explicit" || lane.Priority != 0 {
+		t.Fatalf("提交面车道 = %q/%d, want explicit/0", lane.TriggerKind, lane.Priority)
+	}
 
 	// 还没收尾：200 空数组（「没记过」是可观测事实，不是错误）。
 	code, resp = do(t, s, "GET", "/api/runs/skills/"+created.JobID+"/evidence", "")

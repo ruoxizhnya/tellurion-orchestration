@@ -476,6 +476,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **独立车道**：`run.skill_jobs` 与 `run.backtest_jobs` 同库不同表、各自领取。外部 `JobQueue.Claim` 看不见技能行 —— 冻结的 10 方法集与 `RunRecord` 一个字没动。
 - **执行只经 core 的既有 API**：宿主把行上的 `locked_params`（**原字节**）与调用方给的 `backtest` 请求体拼成 core 的 `POST /api/backtest` 请求（`contracts.BacktestRequest` + API 层 `market` / `locked_params`）。contracts 无新增形状，本仓也不镜像 `SkillSpec`。
 - **行即证据**：技能名 / 版本、`locked_params_raw` + hash、`submitted_by`、`attempts` / `max_attempts`、`status` / `result_status` / `failure_kind` / `error_code`、`core_run_id`。行上七项完整；收尾时另写一条 `run.run_evidence` 的 `kind=skill` 行（主体 `skill_job:<job_id>`、`run_id` 为空），与回测证据同表同字段语义——**已合并，不再分两份账**。取舍与合并记录见 [`adr/0005`](adr/0005-skill-host-execution.md)。
-- **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配）。
+- **触发来源与车道**：行上 `trigger_kind`（`explicit` / `schedule`）与 `priority`（显式 `0` / 调度 `-1<<20`）。领取按 `priority DESC`，自动触发永远排在显式提交之后；`QueueDepth` 分车道计数，调度车道到上限即跳过（[`adr/0006`](adr/0006-skill-schedule-triggers.md)）。调度幂等键 = (技能, 版本, 锁定参数 hash, 窗口起点) 摘要（不含配置名：同一元组按窗口排他），重复 tick / 重启 / 多副本由唯一索引挡住；事件触发未实现（重开条件见 ADR 0006）。
+- **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；配了 `-skill-schedule-file` 但无执行端 ⇒ 拒绝启动。非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配），配了调度文件再起 `SkillScheduler`（`-skill-schedule-tick` / `-skill-schedule-max-pending` 可配）。
 - **幂等**：每次执行都带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试撞上的是重放而不是新建；`Idempotent-Replay: true` 由宿主记日志。残余只在 core 同步腿的内存表跨重启时（ADR 0005「代价」）。
 - **已知代价**：告警只有进程日志（与主队列 `attempts_exhausted` 同处置：可查即告警面）；core 同步腿的幂等表为进程内存，重启后紧接着的那次重试仍可能建出第二个 run（识别面 = 行上 `attempts` + 告警，补齐归属 core）。
