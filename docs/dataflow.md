@@ -176,6 +176,8 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
    │    │    └─ POST {CORE_BACKTEST_URL}/api/backtest（core 侧再过自己的锁定闸门）
    │    └─ 分类写回：
    │         ├─ 2xx + id → completed（result_status 取 core 的 status）+ core_run_id
+   │         │    └─ 再写一条 run_evidence（kind=skill，主体 skill_job:<job_id>，七项坐标；
+   │         │       读面 GET /api/runs/skills/{id}/evidence，与回测证据同表同语义）
    │         ├─ 传输层 / 408 / 429 / 5xx → attempts+1；回 pending 或 failed(attempts_exhausted)+告警
    │         └─ 其余 4xx → failed(non_retryable) + 对端 code 原样保留 + 告警
    │
@@ -191,5 +193,6 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
 | 宿主进程崩溃 | 行卡在 running | 租约到期后回收：回 pending（budget-1）或 failed |
 | 2xx 却无 `id` | 结论无法挂到任何 core run | `failed` + `core_response_invalid`（**不重试**：重试可能再造一个 core run） |
 | 未配置 `CORE_BACKTEST_URL` | 没人执行 | 两条路由都不注册（404）+ 不起宿主；回收跳过 |
+| 证据写失败（收尾后） | 行已 completed 但 `run_evidence` 少一条 | 行先落终态、证据后写；写失败原样上抛给宿主 loop 记日志——**不让已跑完的行回 running**（重跑会重复建 run 的风险更大） |
 | 重试导致 core 重复建 run | 已消除（2026-12-01） | `Idempotency-Key: skill-job:<job_id>` + core 的幂等入口：第二次是重放（`Idempotent-Replay: true`）。残余只在 core **同步腿内存表**跨重启时（ADR 0005「代价」） |
 

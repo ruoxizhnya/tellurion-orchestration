@@ -47,11 +47,18 @@ verified-by: 2026-12-01 `ORCH-V2-P1D-GRID-BUDGET`（`I-V24.P6`）收口 ✅（�
 - 幂等：每次执行带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试是**重放**而不是重复建 run；判据 `go test ./internal/coreskill -run TestHostRetryCreatesSingleCoreRun`。
 - 装配 fail-closed：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不起宿主、不回收。
 
+**二之二、证据表合并（2026-12-01 已落，ADR 0005 重开条件销账）**
+
+- `run.run_evidence` 追加主体两维 `subject_kind` / `subject_id`（`run` / `skill_job`），`run_id` 改可空；**只前滚、不改原 `CREATE TABLE`**。
+- 迁移守卫式可重放：`ADD COLUMN IF NOT EXISTS` + `DO` 块守卫（`DROP NOT NULL` / 回填 / `ADD CONSTRAINT`）；kind 词表替换为最终形态（含 `skill`，新约束名 `run_evidence_kind_vocab`，老名只 `DROP IF EXISTS`）。
+- 存量行回填 `subject_kind='run'`、`subject_id=run_id`：旧 `ListEvidence(run_id)` 语义不变，旧行仍可读可查。
+- 技能宿主收尾写一条 `kind=skill` 证据（七项坐标；`locked_params_raw` 以字符串承载原字节，hash 必须等于其 canonical sha256）；读面 `GET /api/runs/skills/{id}/evidence` 一次查全，不要求调用方拼表。
+- 判据：`go test ./internal/queue -run "EvidenceSubject|SkillHostWritesMergedEvidence"`、`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run "PGEvidence_Subject"`、`go test ./internal/httpapi -run TestGetSkillEvidenceHTTP`；主体缺失 / 类型与 kind 不匹配 ⇒ `ErrInvalidInput`。
+
 **三、剩余（后续切片，另立单时再写判据）**
 
 - 门禁**自动**触发技能（现只有显式提交；自动触发开关仍关，理由同影子任务：谁排的、花谁的钱要可归因）。
 - 参数包执行宿主 `I-V43.P2`（等本单收口后另立单）。
-- 证据表合并：等 `run.run_evidence` 支持 `subject_kind` / `subject_id` 时把技能证据并回一张表（ADR 0005「重开条件」）。
 - **core 同步腿的幂等落库**（`run.idempotency_keys` 唯一键）：本仓已按 core 的幂等入口发键，但同步腿的幂等表仍是 core 进程内存，core 重启后紧接着的那次重试仍可能建出第二个 run——**归属 core**（触发条件见 core `docs/SPEC.md`「幂等入口」），本仓不代做；重开条件 = core 落库且本仓 pin 的版本包含它。
 
 **明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不在本仓补锁定参数默认值。

@@ -121,7 +121,9 @@ func WithCorrelation(runner CorrelationRunner) Option {
 // WithSkillJobs 装配技能运行面（I-V40.P3）：
 //   - `POST /api/runs/skills`（提交，入队 + 落 `submitted_by`）；
 //   - `GET /api/runs/skills/{id}`（读一行：执行了什么、什么口径、谁提交、几次尝试、
-//     终态与错误码、对端 core run）。
+//     终态与错误码、对端 core run）；
+//   - `GET /api/runs/skills/{id}/evidence`（读该技能行在 `run.run_evidence` 里的
+//     证据；需要 WithEvidence 一并装配，ADR 0005 证据表合并）。
 //
 // 未提供时两条都不注册：没有技能表就答不出「这次技能执行落在哪」，注册只会给
 // 一个假的 404。装配了它**不等于**会执行——执行宿主在进程装配层，且只在
@@ -210,6 +212,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		// 两者可共存（注册期不冲突）。
 		s.mux.HandleFunc("POST /api/runs/skills", s.guarded(s.submitSkill))
 		s.mux.HandleFunc("GET /api/runs/skills/{id}", s.guarded(s.getSkill))
+		if s.evidence != nil {
+			// 证据合并后的读面：技能证据在 `run.run_evidence`（kind=skill），
+			// 没有证据门就查不出东西，故不注册假端点。
+			s.mux.HandleFunc("GET /api/runs/skills/{id}/evidence", s.guarded(s.getSkillEvidence))
+		}
 	}
 	if s.replays != nil {
 		s.mux.HandleFunc("POST /api/runs/replays", s.guarded(s.serveReplay))

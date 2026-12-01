@@ -18,9 +18,13 @@ import (
 // evidenceView 是一条证据的 wire 形状。`payload` / `response` 原样透出：
 // 本层不改写坐标，也不重编码上游原文（`json.RawMessage` 只做紧凑化）。
 type evidenceView struct {
-	EvidenceID   string          `json:"evidence_id"`
-	Kind         string          `json:"kind"`
-	RunID        string          `json:"run_id"`
+	EvidenceID string `json:"evidence_id"`
+	Kind       string `json:"kind"`
+	// SubjectKind / SubjectID 是主体坐标（run 或 skill_job）。主体是 run 时
+	// `run_id` 同时给出；技能证据没有 run_id，故它 omitempty。
+	SubjectKind  string          `json:"subject_kind,omitempty"`
+	SubjectID    string          `json:"subject_id,omitempty"`
+	RunID        string          `json:"run_id,omitempty"`
 	ParentRunID  string          `json:"parent_run_id,omitempty"`
 	Payload      json.RawMessage `json:"payload"`
 	PayloadHash  string          `json:"payload_hash"`
@@ -39,6 +43,8 @@ func evidenceViewOf(rec *queue.EvidenceRecord) evidenceView {
 	return evidenceView{
 		EvidenceID:   rec.EvidenceID,
 		Kind:         string(rec.Kind),
+		SubjectKind:  rec.SubjectKind,
+		SubjectID:    rec.SubjectID,
 		RunID:        rec.RunID,
 		ParentRunID:  rec.ParentRunID,
 		Payload:      rec.Payload,

@@ -144,6 +144,10 @@ func (failingEvidence) ListEvidence(context.Context, string) ([]*queue.EvidenceR
 	return nil, nil
 }
 
+func (failingEvidence) ListEvidenceBySubject(context.Context, string, string) ([]*queue.EvidenceRecord, error) {
+	return nil, nil
+}
+
 func (failingEvidence) SaveAttempt(context.Context, *queue.EvidenceAttempt) (*queue.EvidenceAttempt, error) {
 	return nil, errors.New("disk full")
 }

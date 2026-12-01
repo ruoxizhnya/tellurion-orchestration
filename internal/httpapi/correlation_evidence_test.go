@@ -252,6 +252,10 @@ func (f failingEvidence) ListEvidence(context.Context, string) ([]*queue.Evidenc
 	return nil, f.listErr
 }
 
+func (f failingEvidence) ListEvidenceBySubject(context.Context, string, string) ([]*queue.EvidenceRecord, error) {
+	return nil, f.listErr
+}
+
 func (f failingEvidence) SaveAttempt(context.Context, *queue.EvidenceAttempt) (*queue.EvidenceAttempt, error) {
 	return nil, f.saveErr
 }

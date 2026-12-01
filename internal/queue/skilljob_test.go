@@ -13,6 +13,7 @@ package queue
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -389,6 +390,82 @@ func TestReapExpiredSkillJobs(t *testing.T) {
 			t.Fatalf("reaped = %d / %v, want 0（租约未过期）", n, err)
 		}
 	})
+}
+
+// TestSkillHostWritesMergedEvidence 钉住证据表合并后的写入腿（ADR 0005）：
+// 技能行收尾时必须同时落一条 `kind=skill`、主体 `skill_job:<job_id>` 的
+// `run_evidence` 行，且七项一次查全、锁定参数原字节逐字节保住。
+func TestSkillHostWritesMergedEvidence(t *testing.T) {
+	ctx := context.Background()
+	clock := func() time.Time { return skillBaseTime }
+	skills := NewMemorySkills(MemoryOptions{Now: clock})
+	evidence := NewMemoryEvidence(nil, MemoryOptions{Now: clock})
+	host := NewSkillHost(skills, &recordingExecutor{}, SkillHostOptions{
+		WorkerID: "w-skill",
+		Lease:    time.Minute,
+		Alarm:    &recordingAlarm{},
+		Evidence: evidence,
+		Now:      clock,
+	})
+
+	job, _, err := skills.EnqueueSkill(ctx, SkillJobInput{
+		IdempotencyKey: "skill-run-evidence",
+		SkillName:      "grid-search",
+		SkillVersion:   "1.2.0",
+		LockedParams:   []byte(skillLockedParams),
+		Request:        []byte(`{"strategy_id":"s-1","start_date":"2026-01-01"}`),
+		SubmittedBy:    "svc-core",
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	worked, err := host.RunOnce(ctx)
+	if err != nil || !worked {
+		t.Fatalf("RunOnce = %v / %v, want one row executed", worked, err)
+	}
+
+	rows, err := evidence.ListEvidenceBySubject(ctx, SubjectKindSkillJob, job.ID)
+	if err != nil {
+		t.Fatalf("list skill evidence: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("skill evidence rows = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != EvidenceKindSkill || row.SubjectKind != SubjectKindSkillJob || row.SubjectID != job.ID {
+		t.Fatalf("evidence subject = %s/%s/%s, want skill/skill_job/%s", row.Kind, row.SubjectKind, row.SubjectID, job.ID)
+	}
+	if row.RunID != "" {
+		t.Fatalf("skill evidence run_id = %q, want empty (subject is a skill job)", row.RunID)
+	}
+
+	var payload skillEvidence
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	if payload.SkillName != "grid-search" || payload.SkillVersion != "1.2.0" || payload.SubmittedBy != "svc-core" {
+		t.Fatalf("identity fields lost: %+v", payload)
+	}
+	// 原字节：证据上的字符串必须与提交的锁定块**逐字节**相同。
+	if payload.LockedParamsRaw != skillLockedParams {
+		t.Fatalf("locked_params_raw = %q, want verbatim %q", payload.LockedParamsRaw, skillLockedParams)
+	}
+	_, wantHash, err := CanonicalWithHash([]byte(skillLockedParams))
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+	if payload.LockedParamsHash != wantHash {
+		t.Fatalf("locked_params_hash = %q, want %q", payload.LockedParamsHash, wantHash)
+	}
+	if payload.Status != string(RunCompleted) || payload.ResultStatus != string(ResultCompleted) {
+		t.Fatalf("terminal status = %s/%s, want completed/completed", payload.Status, payload.ResultStatus)
+	}
+	if payload.CoreRunID != "core-run-1" {
+		t.Fatalf("core_run_id = %q, want core-run-1", payload.CoreRunID)
+	}
+	if payload.Attempts != 0 || payload.MaxAttempts != 3 {
+		t.Fatalf("attempts = %d/%d, want 0/3", payload.Attempts, payload.MaxAttempts)
+	}
 }
 
 // TestSkillHostRunStopsWithContext 钉住 loop 的退出：ctx 取消后 Run 返回，不再领取。

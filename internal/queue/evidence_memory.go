@@ -58,8 +58,10 @@ func (m *MemoryEvidence) SaveEvidence(ctx context.Context, rec *EvidenceRecord) 
 	if err := PrepareEvidence(&row); err != nil {
 		return nil, err
 	}
-	if m.runs != nil {
+	if m.runs != nil && row.RunID != "" {
 		// 内存实现没有外键：显式查一次，和 PG 的 23503 映射到同一个 ErrJobNotFound。
+		// 技能证据（主体是 skill_job）没有 run_id，这里不查——它的主体由
+		// `run.skill_jobs` 的行证明，PG 侧也没有跨表外键。
 		if _, err := m.runs.Get(ctx, row.RunID); err != nil {
 			return nil, err
 		}
@@ -79,7 +81,24 @@ func (m *MemoryEvidence) SaveEvidence(ctx context.Context, rec *EvidenceRecord) 
 }
 
 // ListEvidence 返回指向 runID 的证据，按写入顺序（追加即序，不做二义排序）。
+//
+// 旧读面：只看 `run_id`。技能证据没有 run_id，因此永远不会出现在这里——
+// 要按主体（含技能行）查，用 ListEvidenceBySubject。
 func (m *MemoryEvidence) ListEvidence(ctx context.Context, runID string) ([]*EvidenceRecord, error) {
+	return m.listEvidence(ctx, func(rec *EvidenceRecord) bool { return rec.RunID == runID })
+}
+
+// ListEvidenceBySubject 返回指向某个主体（run / skill_job）的证据，按写入顺序。
+//
+// 与 ListEvidence 是同一张表的两个入口：主体是 run 时两者结果一致（主体归一后
+// `run_id == subject_id`），主体是 skill_job 时只有这里查得到。
+func (m *MemoryEvidence) ListEvidenceBySubject(ctx context.Context, subjectKind, subjectID string) ([]*EvidenceRecord, error) {
+	return m.listEvidence(ctx, func(rec *EvidenceRecord) bool {
+		return rec.SubjectKind == subjectKind && rec.SubjectID == subjectID
+	})
+}
+
+func (m *MemoryEvidence) listEvidence(ctx context.Context, match func(*EvidenceRecord) bool) ([]*EvidenceRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -87,7 +106,7 @@ func (m *MemoryEvidence) ListEvidence(ctx context.Context, runID string) ([]*Evi
 	defer m.mu.Unlock()
 	out := make([]*EvidenceRecord, 0, len(m.rows))
 	for _, row := range m.rows {
-		if row.RunID == runID {
+		if match(row) {
 			out = append(out, cloneEvidence(row))
 		}
 	}

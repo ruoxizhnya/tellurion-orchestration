@@ -8,6 +8,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -178,5 +179,103 @@ func TestGetSkillHTTP(t *testing.T) {
 	code, resp = do(t, s, "GET", "/api/runs/skills/nope", "")
 	if code != http.StatusNotFound {
 		t.Fatalf("unknown id = %d (%s), want 404", code, resp)
+	}
+}
+
+// TestGetSkillEvidenceHTTP 钉住证据合并后的读面：技能证据在 `run.run_evidence`
+// （kind=skill，主体 skill_job），一次查全七项，不需要调用方拼 `run.skill_jobs`。
+func TestGetSkillEvidenceHTTP(t *testing.T) {
+	m := queue.NewMemory()
+	skills := queue.NewMemorySkills()
+	evidence := queue.NewMemoryEvidence(nil)
+	s := New(m, WithSkillJobs(skills), WithEvidence(evidence), WithAuthorizer(allowAllAuthorizer{}))
+
+	code, resp := do(t, s, "POST", "/api/runs/skills", skillHTTPBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("submit = %d (%s), want 202", code, resp)
+	}
+	var created struct {
+		JobID            string `json:"job_id"`
+		LockedParamsHash string `json:"locked_params_hash"`
+	}
+	if err := json.Unmarshal([]byte(resp), &created); err != nil {
+		t.Fatalf("decode submit body: %v", err)
+	}
+
+	// 还没收尾：200 空数组（「没记过」是可观测事实，不是错误）。
+	code, resp = do(t, s, "GET", "/api/runs/skills/"+created.JobID+"/evidence", "")
+	if code != http.StatusOK {
+		t.Fatalf("empty evidence = %d (%s), want 200", code, resp)
+	}
+	var empty struct {
+		JobID    string            `json:"job_id"`
+		Evidence []json.RawMessage `json:"evidence"`
+	}
+	if err := json.Unmarshal([]byte(resp), &empty); err != nil {
+		t.Fatalf("decode empty body: %v", err)
+	}
+	if empty.JobID != created.JobID || len(empty.Evidence) != 0 {
+		t.Fatalf("empty body = %s, want job_id + []", resp)
+	}
+
+	rawParams := `{"fill_timing":"next_open","slippage_rate":0.00030,"commission_rate":0.0001}`
+	payload := fmt.Sprintf(`{"skill_name":"grid-search","skill_version":"1.2.0",`+
+		`"locked_params_raw":%q,"locked_params_hash":%q,"submitted_by":"open-access",`+
+		`"attempts":0,"max_attempts":3,"status":"completed","result_status":"completed",`+
+		`"failure_kind":"","error_code":"","core_run_id":"core-run-9"}`, rawParams, created.LockedParamsHash)
+	if _, err := evidence.SaveEvidence(t.Context(), &queue.EvidenceRecord{
+		Kind:        queue.EvidenceKindSkill,
+		SubjectKind: queue.SubjectKindSkillJob,
+		SubjectID:   created.JobID,
+		Payload:     []byte(payload),
+	}); err != nil {
+		t.Fatalf("save skill evidence: %v", err)
+	}
+
+	code, resp = do(t, s, "GET", "/api/runs/skills/"+created.JobID+"/evidence", "")
+	if code != http.StatusOK {
+		t.Fatalf("evidence = %d (%s), want 200", code, resp)
+	}
+	var body struct {
+		JobID    string `json:"job_id"`
+		Evidence []struct {
+			Kind        string                     `json:"kind"`
+			SubjectKind string                     `json:"subject_kind"`
+			SubjectID   string                     `json:"subject_id"`
+			RunID       string                     `json:"run_id"`
+			Payload     map[string]json.RawMessage `json:"payload"`
+		} `json:"evidence"`
+	}
+	if err := json.Unmarshal([]byte(resp), &body); err != nil {
+		t.Fatalf("decode evidence body: %v (%s)", err, resp)
+	}
+	if len(body.Evidence) != 1 {
+		t.Fatalf("evidence rows = %d, want 1 (body %s)", len(body.Evidence), resp)
+	}
+	row := body.Evidence[0]
+	if row.Kind != string(queue.EvidenceKindSkill) || row.SubjectKind != queue.SubjectKindSkillJob || row.SubjectID != created.JobID {
+		t.Fatalf("row subject = %s/%s/%s, want skill/skill_job/%s", row.Kind, row.SubjectKind, row.SubjectID, created.JobID)
+	}
+	if row.RunID != "" {
+		t.Fatalf("run_id = %q, want empty (subject is a skill job)", row.RunID)
+	}
+	for _, key := range []string{
+		"skill_name", "skill_version", "locked_params_raw", "locked_params_hash",
+		"submitted_by", "attempts", "max_attempts", "status", "result_status",
+		"error_code", "core_run_id",
+	} {
+		if _, ok := row.Payload[key]; !ok {
+			t.Fatalf("payload missing %q: %s", key, resp)
+		}
+	}
+	var raw string
+	if err := json.Unmarshal(row.Payload["locked_params_raw"], &raw); err != nil || raw != rawParams {
+		t.Fatalf("locked_params_raw = %q (err %v), want verbatim %q", raw, err, rawParams)
+	}
+
+	// 未知技能行：404 `skill_job_not_found`（不是空数组，也不是 catch-all 的 500）。
+	code, resp = do(t, s, "GET", "/api/runs/skills/nope/evidence", "")
+	if code != http.StatusNotFound || !strings.Contains(resp, "skill_job_not_found") {
+		t.Fatalf("unknown id = %d (%s), want 404 skill_job_not_found", code, resp)
 	}
 }

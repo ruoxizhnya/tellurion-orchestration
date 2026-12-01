@@ -2,7 +2,7 @@
 //
 // 今天它做的五件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
-// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 2 = 21 条
+// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 = 22 条
 // `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
 // → 技能宿主 loop（仅当 `CORE_BACKTEST_URL` 非空）。
 //
@@ -14,7 +14,7 @@
 //     回测请求体拼起来，打 core 的 `POST /api/backtest`（ADR 0005）。未配置
 //     `CORE_BACKTEST_URL` ⇒ 技能行只入队、不执行（fail-closed，不静默假装跑过）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 21 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 22 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -205,8 +205,9 @@ func run() error {
 			return fmt.Errorf("-skill-lease must be positive, got %s", *skillLease)
 		}
 		host := queue.NewSkillHost(deps.Skills, executor, queue.SkillHostOptions{
-			Lease: *skillLease,
-			Alarm: logSkillAlarm{},
+			Lease:    *skillLease,
+			Alarm:    logSkillAlarm{},
+			Evidence: deps.Evidence,
 		})
 		go host.Run(ctx, *skillEvery)
 	}

@@ -23,15 +23,15 @@ import (
 )
 
 // evidenceColumns 是读写 EvidenceRecord 的列清单（顺序 = rowToEvidence 的 Scan 顺序）。
-const evidenceColumns = `evidence_id, kind, run_id, parent_run_id, payload_canonical,
-	payload_hash, response_text, response_hash, created_at`
+const evidenceColumns = `evidence_id, kind, run_id, parent_run_id, subject_kind, subject_id,
+	payload_canonical, payload_hash, response_text, response_hash, created_at`
 
 const saveEvidenceSQL = `
 	INSERT INTO run.run_evidence
-		(evidence_id, kind, run_id, parent_run_id, payload_json, payload_canonical,
-		 payload_hash, response_text, response_hash, created_at)
+		(evidence_id, kind, run_id, parent_run_id, subject_kind, subject_id,
+		 payload_json, payload_canonical, payload_hash, response_text, response_hash, created_at)
 	VALUES
-		($1, $2, $3, $4, CAST($5::text AS jsonb), $5, $6, $7, $8, $9)
+		($1, $2, $3, $4, $5, $6, CAST($7::text AS jsonb), $7, $8, $9, $10, $11)
 	RETURNING ` + evidenceColumns
 
 // Evidence 是 queue.EvidenceStore 的 PG 实现。
@@ -45,20 +45,24 @@ func (s *Store) Evidence() *Evidence { return &Evidence{pool: s.pool} }
 
 func rowToEvidence(row pgx.Row) (*queue.EvidenceRecord, error) {
 	var (
-		rec                   queue.EvidenceRecord
-		kind                  string
-		parentRunID, response sql.NullString
-		payload               string
-		responseHash          sql.NullString
-		createdAt             sql.NullTime
+		rec                          queue.EvidenceRecord
+		kind                         string
+		runID, parentRunID, response sql.NullString
+		subjectKind, subjectID       sql.NullString
+		payload                      string
+		responseHash                 sql.NullString
+		createdAt                    sql.NullTime
 	)
-	err := row.Scan(&rec.EvidenceID, &kind, &rec.RunID, &parentRunID, &payload,
-		&rec.PayloadHash, &response, &responseHash, &createdAt)
+	err := row.Scan(&rec.EvidenceID, &kind, &runID, &parentRunID, &subjectKind, &subjectID,
+		&payload, &rec.PayloadHash, &response, &responseHash, &createdAt)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: scan run evidence: %w", err)
 	}
 	rec.Kind = queue.EvidenceKind(kind)
+	rec.RunID = runID.String
 	rec.ParentRunID = parentRunID.String
+	rec.SubjectKind = subjectKind.String
+	rec.SubjectID = subjectID.String
 	rec.Payload = []byte(payload)
 	rec.ResponseHash = responseHash.String
 	if response.Valid {
@@ -93,7 +97,8 @@ func (e *Evidence) SaveEvidence(ctx context.Context, rec *queue.EvidenceRecord) 
 	}
 
 	row := e.pool.QueryRow(ctx, saveEvidenceSQL,
-		in.EvidenceID, string(in.Kind), in.RunID, nullableText(in.ParentRunID),
+		in.EvidenceID, string(in.Kind), nullableText(in.RunID), nullableText(in.ParentRunID),
+		nullableText(in.SubjectKind), nullableText(in.SubjectID),
 		string(in.Payload), in.PayloadHash,
 		nullableText(string(in.Response)), nullableText(in.ResponseHash), createdAt)
 	saved, err := rowToEvidence(row)
@@ -112,12 +117,24 @@ func (e *Evidence) SaveEvidence(ctx context.Context, rec *queue.EvidenceRecord) 
 
 // ListEvidence 见 queue.EvidenceStore 的契约注释。
 func (e *Evidence) ListEvidence(ctx context.Context, runID string) ([]*queue.EvidenceRecord, error) {
+	return e.listEvidence(ctx, `run_id = $1`, runID)
+}
+
+// ListEvidenceBySubject 见 queue.EvidenceStore 的契约注释。
+//
+// 与 ListEvidence 走同一张表：主体是 run 时两处结果一致（回填后
+// `subject_id == run_id`），主体是 skill_job 时只有这里查得到。
+func (e *Evidence) ListEvidenceBySubject(ctx context.Context, subjectKind, subjectID string) ([]*queue.EvidenceRecord, error) {
+	return e.listEvidence(ctx, `subject_kind = $1 AND subject_id = $2`, subjectKind, subjectID)
+}
+
+func (e *Evidence) listEvidence(ctx context.Context, where string, args ...any) ([]*queue.EvidenceRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	rows, err := e.pool.Query(ctx, `SELECT `+evidenceColumns+`
-		FROM run.run_evidence WHERE run_id = $1
-		ORDER BY created_at ASC, evidence_id ASC`, runID)
+		FROM run.run_evidence WHERE `+where+`
+		ORDER BY created_at ASC, evidence_id ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: list run evidence: %w", err)
 	}

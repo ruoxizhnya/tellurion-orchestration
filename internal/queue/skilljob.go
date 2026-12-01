@@ -15,9 +15,11 @@ package queue
 // 行即证据：`skill_name` / `skill_version`（执行了什么）、`locked_params_raw` +
 // `locked_params_hash`（什么口径，原字节可追）、`submitted_by`（谁提交的）、
 // `attempts`（几次尝试）、`status` + `result_status` + `error_code` + `failure_kind`
-// （终态与错误码）、`core_run_id`（对端落在哪个 run）。少任何一项都不算证据——
-// 这条不在 `run.run_evidence` 里记，因为那张表的 `run_id` 外键指向
-// `run.backtest_jobs`，技能行不在那张表（ADR 0005 的取舍与重开条件）。
+// （终态与错误码）、`core_run_id`（对端落在哪个 run）。少任何一项都不算证据。
+//
+// 2026-12-01 证据表合并：这七项在收尾时另写一条 `kind=skill` 的 `run_evidence`
+// 行（主体 `skill_job:<job_id>`），与回测证据同一张表、同一套字段语义；技能行本身
+// 仍保留全部七项（读一行就够，不要求调用方拼两张表）。见 ADR 0005。
 
 import (
 	"bytes"
@@ -269,6 +271,10 @@ type SkillHostOptions struct {
 	Lease time.Duration
 	// Alarm 是失败告警出口（nil = 只落行、不告警；生产装配必须提供）。
 	Alarm SkillAlarm
+	// Evidence 是技能证据的落点（`run.run_evidence`，kind=skill）。nil = 不写证据
+	// （只落 `run.skill_jobs` 行）——这是**降级**而不是默认：ADR 0005 合并后，
+	// 生产装配必须提供它，否则「技能证据」只剩行上那一份，跨表查询又分家了。
+	Evidence EvidenceStore
 	// Now 返回当前时间（默认 time.Now，统一 UTC）。
 	Now func() time.Time
 }
@@ -287,12 +293,13 @@ const (
 // 它只做三件事：领一条、交给 executor、按结论落行并（失败时）告警。
 // 它**不**解释对端结果、不重算指标、不补默认参数（那是执行端与 core 的事）。
 type SkillHost struct {
-	store  SkillJobStore
-	exec   SkillExecutor
-	alarm  SkillAlarm
-	worker string
-	lease  time.Duration
-	now    func() time.Time
+	store    SkillJobStore
+	exec     SkillExecutor
+	alarm    SkillAlarm
+	evidence EvidenceStore
+	worker   string
+	lease    time.Duration
+	now      func() time.Time
 }
 
 // NewSkillHost 构造技能宿主。
@@ -322,7 +329,7 @@ func NewSkillHost(store SkillJobStore, exec SkillExecutor, opts ...SkillHostOpti
 	if now == nil {
 		now = time.Now
 	}
-	return &SkillHost{store: store, exec: exec, alarm: o.Alarm, worker: worker, lease: lease, now: now}
+	return &SkillHost{store: store, exec: exec, alarm: o.Alarm, evidence: o.Evidence, worker: worker, lease: lease, now: now}
 }
 
 // RunOnce 领一条并执行掉；返回是否真的处理了一行。
@@ -354,7 +361,13 @@ func (h *SkillHost) RunOnce(ctx context.Context) (bool, error) {
 				// 记一行日志，排障时能对上「为什么 attempts>0 却只有一个 core run」。
 				log.Printf("skill host: job %s completed from a core replay (run %s)", job.ID, outcome.CoreRunID)
 			}
-			return true, h.store.CompleteSkill(ctx, job.ID, h.worker, outcome)
+			if err := h.store.CompleteSkill(ctx, job.ID, h.worker, outcome); err != nil {
+				return true, err
+			}
+			// 行先落终态，证据后写：证据写失败不能让一条已经跑完的技能行永远停在
+			// running（那会被回收再跑一遍，重复建 run 的风险更大）。写失败原样上抛，
+			// 由 Run 的日志面露出来——证据缺失必须看得见，而不是静默吞掉。
+			return true, h.saveSkillEvidence(ctx, job.ID, outcome.Replayed)
 		}
 	}
 
@@ -377,6 +390,66 @@ func (h *SkillHost) RunOnce(ctx context.Context) (bool, error) {
 	job.ErrorCode = execFailure.Code
 	job.ErrorMessage = execFailure.Message
 	return true, h.notify(ctx, *job, SkillFailureNonRetryable)
+}
+
+// skillEvidence 是 `kind=skill` 证据的 payload（ADR 0005 的七项坐标）。
+//
+// `locked_params_raw` 是**字符串**：它承载提交方原字节，写成嵌套对象等于重新编码
+// 过（键序与数字文本都会变），「原样下发」的证据当场失效。`error_code` /
+// `failure_kind` 在成功证据上是空串——键仍然在，读侧不用猜「没有」与「空」。
+type skillEvidence struct {
+	SkillName        string `json:"skill_name"`
+	SkillVersion     string `json:"skill_version"`
+	LockedParamsRaw  string `json:"locked_params_raw"`
+	LockedParamsHash string `json:"locked_params_hash"`
+	SubmittedBy      string `json:"submitted_by"`
+	Attempts         int    `json:"attempts"`
+	MaxAttempts      int    `json:"max_attempts"`
+	Status           string `json:"status"`
+	ResultStatus     string `json:"result_status"`
+	FailureKind      string `json:"failure_kind"`
+	ErrorCode        string `json:"error_code"`
+	CoreRunID        string `json:"core_run_id"`
+	Replayed         bool   `json:"replayed"`
+}
+
+// saveSkillEvidence 把已收尾的技能行写成一条 `kind=skill` 证据（未装配证据门则跳过）。
+//
+// 读回刚落的行而不是用领取时那份快照：attempts / status / core_run_id 的唯一真相
+// 是行本身，从行上取材才不会出现「证据说 attempts=0、行上写 2」这种分叉。
+func (h *SkillHost) saveSkillEvidence(ctx context.Context, jobID string, replayed bool) error {
+	if h.evidence == nil {
+		return nil
+	}
+	row, err := h.store.GetSkill(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(skillEvidence{
+		SkillName:        row.SkillName,
+		SkillVersion:     row.SkillVersion,
+		LockedParamsRaw:  string(row.LockedParams),
+		LockedParamsHash: row.LockedParamsHash,
+		SubmittedBy:      row.SubmittedBy,
+		Attempts:         row.Attempts,
+		MaxAttempts:      row.MaxAttempts,
+		Status:           string(row.Status),
+		ResultStatus:     string(row.ResultStatus),
+		FailureKind:      row.FailureKind,
+		ErrorCode:        row.ErrorCode,
+		CoreRunID:        row.CoreRunID,
+		Replayed:         replayed,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = h.evidence.SaveEvidence(ctx, &EvidenceRecord{
+		Kind:        EvidenceKindSkill,
+		SubjectKind: SubjectKindSkillJob,
+		SubjectID:   row.ID,
+		Payload:     payload,
+	})
+	return err
 }
 
 // Run 周期执行 RunOnce，直到 ctx 结束。

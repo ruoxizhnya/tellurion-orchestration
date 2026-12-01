@@ -10,8 +10,10 @@ package queue
 // 三条口径：
 //   - **只追加**：证据是审计流水，不是幂等键；同参数重放两次就是两条证据；
 //   - **上游响应按原字节存**：`response_hash = sha256(原字节)`，读面逐字节可回读；
-//   - **必须指向真实 run**：`run_id` 外键（内存实现在写入前显式查），没有主体的
-//     证据就是一段无主文本。
+//   - **必须指向真实主体**：`subject_kind` / `subject_id` 二选一（run 或 skill_job）。
+//     run 主体仍由 `run_id` 外键兜底（内存实现在写入前显式查）；技能主体由
+//     `run.skill_jobs` 的行证明——两张表共用同一套证据字段语义，不再让两份账分家
+//     （ADR 0005 的合并记录）。
 
 import (
 	"bytes"
@@ -44,6 +46,20 @@ const (
 	// EvidenceKindShadow 是影子任务的对照证据（I-V25.P4）：候选（影子）run 身份 +
 	// 基线 run 身份 + 口径锁指纹。本仓只记录坐标，不做 Δ 判定。
 	EvidenceKindShadow EvidenceKind = "shadow"
+	// EvidenceKindSkill 是技能宿主执行的证据（I-V40.P3 / ADR 0005 证据表合并）：
+	// 主体是 `run.skill_jobs` 的一行，**不是** backtest run。七项坐标见
+	// validateSkillPayload。
+	EvidenceKindSkill EvidenceKind = "skill"
+)
+
+// 证据主体类型。加这两维之前，主体只能由 `run_id` 表达（隐含 = run）；
+// 技能证据没有 run_id，缺主体类型就成了无主文本（ADR 0005 的重开条件）。
+const (
+	// SubjectKindRun 是回测 run：`subject_id` 必须等于 `run_id`。
+	SubjectKindRun = "run"
+	// SubjectKindSkillJob 是技能行：`subject_id` 是 `run.skill_jobs.id`，
+	// 且该行**不得**带 `run_id`（不许把技能证据挂到一个回测 run 上）。
+	SubjectKindSkillJob = "skill_job"
 )
 
 // EvidenceRecord 是 `run.run_evidence` 的一行。
@@ -52,9 +68,15 @@ const (
 // 只对 correlation 有值）。两者分开存：前者是身份，后者是证据本体，混在一起会让
 // 「重编码后的响应」冒充原文。
 type EvidenceRecord struct {
-	EvidenceID   string          `json:"evidence_id"`
-	Kind         EvidenceKind    `json:"kind"`
-	RunID        string          `json:"run_id"`
+	EvidenceID string       `json:"evidence_id"`
+	Kind       EvidenceKind `json:"kind"`
+	// SubjectKind / SubjectID 是证据指向的**主体**：`run` 或 `skill_job`。
+	// 旧写法（只填 `RunID`）在 PrepareEvidence 里归一成 run / run_id——旧行与
+	// 新行因此落在同一套字段语义上，读面不需要分两处拼。
+	SubjectKind string `json:"subject_kind"`
+	SubjectID   string `json:"subject_id"`
+	// RunID 只在主体是 run 时有值；技能证据必须留空（主体不是回测 run）。
+	RunID        string          `json:"run_id,omitempty"`
 	ParentRunID  string          `json:"parent_run_id,omitempty"`
 	Payload      json.RawMessage `json:"payload"`
 	PayloadHash  string          `json:"payload_hash"`
@@ -88,7 +110,13 @@ func (e EvidenceRecord) Clone() EvidenceRecord {
 //     由 JobQueue 判，本门只回答「这张表里有没有指向它的行」）。
 type EvidenceStore interface {
 	SaveEvidence(ctx context.Context, rec *EvidenceRecord) (*EvidenceRecord, error)
+	// ListEvidence 返回指向 runID 的证据（旧读面，语义不变：按主体 run 查）。
 	ListEvidence(ctx context.Context, runID string) ([]*EvidenceRecord, error)
+	// ListEvidenceBySubject 返回指向某个主体（run / skill_job）的证据，按写入顺序。
+	//
+	// 它与 ListEvidence 是**同一张表的两个入口**，不是两张表：技能证据与回测证据
+	// 的字段语义完全相同（见 ADR 0005 的合并记录）。未知主体返回空切片。
+	ListEvidenceBySubject(ctx context.Context, subjectKind, subjectID string) ([]*EvidenceRecord, error)
 	// SaveAttempt 追加一条失败尝试（只追加；同 run 可以失败多次）。
 	SaveAttempt(ctx context.Context, rec *EvidenceAttempt) (*EvidenceAttempt, error)
 	// ListAttempts 返回指向 runID 的失败尝试，按写入顺序。未知 run 返回空切片。
@@ -104,8 +132,9 @@ func PrepareEvidence(rec *EvidenceRecord) error {
 	if rec == nil {
 		return fmt.Errorf("%w: nil evidence record", ErrInvalidInput)
 	}
-	if strings.TrimSpace(rec.RunID) == "" {
-		return fmt.Errorf("%w: run_id is required", ErrInvalidInput)
+	// 主体先归一：payload 的必填坐标按主体分派（技能证据没有 run_id）。
+	if err := prepareEvidenceSubject(rec); err != nil {
+		return err
 	}
 	if len(bytes.TrimSpace(rec.Payload)) == 0 {
 		return fmt.Errorf("%w: payload is required", ErrInvalidInput)
@@ -118,7 +147,7 @@ func PrepareEvidence(rec *EvidenceRecord) error {
 	if err := json.Unmarshal(canonical, &obj); err != nil || obj == nil {
 		return fmt.Errorf("%w: payload must be a JSON object", ErrInvalidInput)
 	}
-	if err := validateEvidencePayload(rec.Kind, rec.RunID, rec.ParentRunID, obj); err != nil {
+	if err := validateEvidencePayload(rec, obj); err != nil {
 		return err
 	}
 	rec.Payload = canonical
@@ -144,21 +173,80 @@ func PrepareEvidence(rec *EvidenceRecord) error {
 	return nil
 }
 
-// validateEvidencePayload 按 kind 校验必填坐标。
-func validateEvidencePayload(kind EvidenceKind, runID, parentRunID string, obj map[string]json.RawMessage) error {
+// prepareEvidenceSubject 归一并校验证据主体（run / skill_job）。
+//
+// 三条判据：
+//   - 只给 run_id（旧写法）⇒ 主体是 run，且 subject_id 回填成 run_id；
+//   - subject_kind 与 subject_id 必须**成对**出现：只给一半就拒绝，避免「有类型
+//     没主体」的半条证据落库；
+//   - 类型与 kind 必须自洽：`kind=skill` ⇔ `subject_kind=skill_job`（且不带
+//     run_id），其余 kind ⇔ `subject_kind=run`（且 subject_id == run_id）。
+func prepareEvidenceSubject(rec *EvidenceRecord) error {
+	kind := strings.TrimSpace(rec.SubjectKind)
+	id := strings.TrimSpace(rec.SubjectID)
+	runID := strings.TrimSpace(rec.RunID)
+
+	if kind == "" && id == "" {
+		// 旧写法：主体就是 run。技能证据不接受这条捷径——它没有 run_id 可填，
+		// 缺主体就只能是一条无主证据。
+		if rec.Kind == EvidenceKindSkill {
+			return fmt.Errorf("%w: skill evidence requires subject_kind=%q and subject_id", ErrInvalidInput, SubjectKindSkillJob)
+		}
+		if runID == "" {
+			return fmt.Errorf("%w: run_id is required", ErrInvalidInput)
+		}
+		rec.SubjectKind, rec.SubjectID, rec.RunID = SubjectKindRun, runID, runID
+		return nil
+	}
+	if kind == "" || id == "" {
+		return fmt.Errorf("%w: subject_kind and subject_id must be provided together (subject_kind=%q, subject_id=%q)",
+			ErrInvalidInput, kind, id)
+	}
+
 	switch kind {
+	case SubjectKindRun:
+		if rec.Kind == EvidenceKindSkill {
+			return fmt.Errorf("%w: kind %q requires subject_kind=%q, got %q", ErrInvalidInput, rec.Kind, SubjectKindSkillJob, kind)
+		}
+		if runID == "" {
+			runID = id
+		}
+		if runID != id {
+			return fmt.Errorf("%w: subject_id %q does not match run_id %q", ErrInvalidInput, id, runID)
+		}
+		rec.SubjectKind, rec.SubjectID, rec.RunID = kind, id, runID
+	case SubjectKindSkillJob:
+		if rec.Kind != EvidenceKindSkill {
+			return fmt.Errorf("%w: subject_kind %q requires kind=%q, got %q", ErrInvalidInput, kind, EvidenceKindSkill, rec.Kind)
+		}
+		if runID != "" {
+			return fmt.Errorf("%w: skill evidence must not carry run_id %q (its subject is skill_job, not a backtest run)",
+				ErrInvalidInput, runID)
+		}
+		rec.SubjectKind, rec.SubjectID, rec.RunID = kind, id, ""
+	default:
+		return fmt.Errorf("%w: unknown subject_kind %q", ErrInvalidInput, kind)
+	}
+	return nil
+}
+
+// validateEvidencePayload 按 kind 校验必填坐标。
+func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage) error {
+	switch rec.Kind {
 	case EvidenceKindReplay:
-		return validateReplayPayload(runID, parentRunID, obj)
+		return validateReplayPayload(rec.RunID, rec.ParentRunID, obj)
 	case EvidenceKindCorrelation:
-		return validateCorrelationPayload(runID, obj)
+		return validateCorrelationPayload(rec.RunID, obj)
 	case EvidenceKindReuse:
-		return validateReusePayload(runID, obj)
+		return validateReusePayload(rec.RunID, obj)
 	case EvidenceKindReuseConflict:
 		return validateReuseConflictPayload(obj)
 	case EvidenceKindShadow:
-		return validateShadowPayload(runID, obj)
+		return validateShadowPayload(rec.RunID, obj)
+	case EvidenceKindSkill:
+		return validateSkillPayload(obj)
 	default:
-		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, kind)
+		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, rec.Kind)
 	}
 }
 
@@ -258,6 +346,83 @@ func validateShadowPayload(runID string, obj map[string]json.RawMessage) error {
 		if err := requireText(obj, key); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateSkillPayload 钉住技能证据的七项（ADR 0005 的 4）：
+// 技能名 / 版本、锁定参数原字节 + hash、提交人、尝试次数、终态 + 错误码、
+// 对端 core_run_id。
+//
+// `locked_params_raw` 必须是**字符串**而不是嵌套对象：原字节（含键序与数字文本）
+// 只有字符串能保住；写成对象说明调用方已经重新编码过，「原样下发」的证据就没了。
+// 同时要求 `locked_params_hash == sha256(canonical(locked_params_raw))`——两者
+// 对不上就是「说是那次口径、其实不是」。
+func validateSkillPayload(obj map[string]json.RawMessage) error {
+	for _, key := range []string{
+		"skill_name", "skill_version", "locked_params_raw", "locked_params_hash",
+		"submitted_by", "core_run_id",
+	} {
+		if err := requireText(obj, key); err != nil {
+			return err
+		}
+	}
+	raw := textValue(obj, "locked_params_raw")
+	if !json.Valid([]byte(raw)) {
+		return fmt.Errorf("%w: locked_params_raw must hold the original JSON bytes as a string", ErrInvalidInput)
+	}
+	canonical, err := Canonicalize(json.RawMessage(raw))
+	if err != nil {
+		return fmt.Errorf("%w: locked_params_raw: %v", ErrInvalidInput, err)
+	}
+	if got := hashBytes(canonical); got != textValue(obj, "locked_params_hash") {
+		return fmt.Errorf("%w: locked_params_hash %q does not match locked_params_raw (sha256 %q)",
+			ErrInvalidInput, textValue(obj, "locked_params_hash"), got)
+	}
+	attempts, err := requireInt(obj, "attempts")
+	if err != nil {
+		return err
+	}
+	if attempts < 0 {
+		return fmt.Errorf("%w: attempts must not be negative", ErrInvalidInput)
+	}
+	maxAttempts, err := requireInt(obj, "max_attempts")
+	if err != nil {
+		return err
+	}
+	if maxAttempts < 1 {
+		return fmt.Errorf("%w: max_attempts must be positive", ErrInvalidInput)
+	}
+	// 证据行只在执行真正收尾时写：今天只有成功一种（result_status 可为
+	// completed / invalid）。「还在跑」不该有终态证据。
+	if got := textValue(obj, "status"); got != string(RunCompleted) {
+		return fmt.Errorf("%w: status must be %q for skill evidence, got %q", ErrInvalidInput, RunCompleted, got)
+	}
+	switch got := ResultStatus(textValue(obj, "result_status")); got {
+	case ResultCompleted, ResultInvalid:
+	default:
+		return fmt.Errorf("%w: result_status must be completed or invalid, got %q", ErrInvalidInput, got)
+	}
+	// error_code / failure_kind 允许为空串，但**键必须在**：读侧不用猜「没有」与
+	// 「空」。成功证据上两者都是空串（错误码这条字段仍然回答「有没有错」）。
+	if err := optionalText(obj, "error_code"); err != nil {
+		return err
+	}
+	if err := optionalText(obj, "failure_kind"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// optionalText 要求键存在且是字符串（可为空串），用于「成功时为空」的字段。
+func optionalText(obj map[string]json.RawMessage, key string) error {
+	raw, ok := obj[key]
+	if !ok {
+		return fmt.Errorf("%w: %s is required (empty string when there is none)", ErrInvalidInput, key)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return fmt.Errorf("%w: %s must be a string", ErrInvalidInput, key)
 	}
 	return nil
 }

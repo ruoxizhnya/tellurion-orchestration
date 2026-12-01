@@ -95,16 +95,42 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx ON run.evidence_attempts") {
 		t.Fatal("evidence_attempts run_id index is missing")
 	}
-	// I-V24.P6 / I-V25.P4：证据词表要在**库侧**放行 reuse / reuse_conflict / shadow
-	//（Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
-	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow'))") {
-		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow")
+	// I-V24.P6 / I-V25.P4 / ADR 0005：证据词表要在**库侧**放行 reuse / reuse_conflict /
+	// shadow / skill（Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','skill'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / skill")
 	}
 	// 词表只能有**最终形态**这一版：迁移每启动重放一遍，若还留着更窄的中间态
-	// （比如只到 reuse 的那一版），库里已有 shadow 行时重放会在 ADD CONSTRAINT 上
-	// 报 `is violated by some row`，服务起不来。
-	if n := strings.Count(normalized, "ADD CONSTRAINT run_evidence_kind_check"); n != 1 {
+	// （比如只到 reuse、或只到 shadow 的那一版），库里已有更宽的 kind 行时重放会在
+	// ADD CONSTRAINT 上报 `is violated by some row`，服务起不来。老名字只许出现在
+	// DROP IF EXISTS 里；新名字（run_evidence_kind_vocab）只许 ADD 一次。
+	if n := strings.Count(normalized, "ADD CONSTRAINT run_evidence_kind_vocab"); n != 1 {
 		t.Fatalf("run_evidence kind CHECK is added %d times, want exactly 1 (narrower intermediate vocabularies break replay)", n)
+	}
+	if n := strings.Count(normalized, "ADD CONSTRAINT run_evidence_kind_check"); n != 0 {
+		t.Fatalf("legacy run_evidence_kind_check is ADDed %d times, want 0 (only DROP IF EXISTS may mention it)", n)
+	}
+	// 证据表合并（ADR 0005 重开条件已销）：主体两维 + run_id 可空 + 回填 + 成对约束。
+	if !strings.Contains(normalized, "ALTER TABLE run.run_evidence ALTER COLUMN run_id DROP NOT NULL") {
+		t.Fatal("run_evidence.run_id must become nullable (skill evidence has no backtest run)")
+	}
+	if !strings.Contains(normalized, "ALTER TABLE run.run_evidence ADD COLUMN IF NOT EXISTS subject_kind TEXT") {
+		t.Fatal("run_evidence.subject_kind column is missing")
+	}
+	if !strings.Contains(normalized, "ALTER TABLE run.run_evidence ADD COLUMN IF NOT EXISTS subject_id TEXT") {
+		t.Fatal("run_evidence.subject_id column is missing")
+	}
+	if !strings.Contains(normalized, "SET subject_kind = 'run', subject_id = run_id") {
+		t.Fatal("existing run_evidence rows must be backfilled to subject_kind='run'")
+	}
+	if !strings.Contains(normalized, "ADD CONSTRAINT run_evidence_subject_paired CHECK ((subject_kind IS NULL) = (subject_id IS NULL))") {
+		t.Fatal("run_evidence subject columns must be constrained as a pair")
+	}
+	if !strings.Contains(normalized, "ADD CONSTRAINT run_evidence_subject_kind_known CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job'))") {
+		t.Fatal("run_evidence subject_kind allowlist is missing (library-side vocabulary)")
+	}
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS run_evidence_subject_idx ON run.run_evidence") {
+		t.Fatal("run_evidence subject index is missing")
 	}
 	// 复用查询的驱动键：按 request_hash 找同一次求值的历史结论。
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS backtest_jobs_request_hash_idx ON run.backtest_jobs") {

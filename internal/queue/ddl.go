@@ -184,6 +184,9 @@ var migrations = []string{
 	// 身份双列（payload_json + payload_canonical）沿用 request_json /
 	// request_canonical 的教训：JSONB 会规范化数字文本，身份只认 TEXT 锚点。
 	// `response_text` 是上游响应的**原字节**，不重编码、不 JSONB。
+	//
+	// 这张 CREATE TABLE 已落过真库，**不得改写**：主体两维（`subject_kind` /
+	// `subject_id`）与 `run_id` 可空化在下面的 ALTER 块里前滚（2026-12-01 证据表合并）。
 	`CREATE TABLE IF NOT EXISTS run.run_evidence (
 		evidence_id       TEXT PRIMARY KEY,
 		kind              TEXT NOT NULL CHECK (kind IN ('replay','correlation')),
@@ -228,20 +231,96 @@ var migrations = []string{
 	`CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx
 		ON run.evidence_attempts (run_id, created_at ASC, attempt_id ASC)`,
 
-	// ── 2026-12-01 v2 证据词表：复用 + 影子（I-V24.P6 / I-V25.P4）━━━━━━━━━━━
+	// ── 2026-12-01 v2 证据词表：复用 + 影子 + 技能（I-V24.P6 / I-V25.P4 / ADR 0005）━━━
 	//
-	// 一次扩到现在全部的词表：`reuse`（命中既有结论）、`reuse_conflict`（同身份
-	// 多指纹的冲突留证）、`shadow`（影子对照坐标）。
+	// 一次扩到最终词表：`reuse`（命中既有结论）、`reuse_conflict`（同身份多指纹的
+	// 冲突留证）、`shadow`（影子对照坐标）、`skill`（技能宿主执行证据，证据表合并）。
 	//
-	// **只有这一对**（先是 `reuse` 版再补一对 `shadow` 版是错的）：本仓迁移没有
-	// 版本表、每次启动**整体重放**（docs/db-schema.md §4），所以任何一版较窄的
-	// CHECK 都会在「库里已有更宽词表写进来的行」时把后续启动全部卡死——实测：
+	// **只有这一版**（先 `reuse` 版、再补 `shadow` 版、最后再补 `skill` 版是错的）：
+	// 本仓迁移没有版本表、每次启动**整体重放**（docs/db-schema.md §4），所以任何一版
+	// 较窄的 CHECK 都会在「库里已有更宽词表写进来的行」时把后续启动全部卡死——实测：
 	// 先跑过 `shadow` 版之后，重放 `reuse` 版那一条会在 ADD CONSTRAINT 上
 	// 报 `is violated by some row`，服务再也起不来。词表只能往**最终形态**加，
 	// 不能留中间态。
+	//
+	// 老名字每次启动 `DROP ... IF EXISTS`（CREATE TABLE 的内联 CHECK 与本条早先的
+	// 显式命名都是它）；新名字用守卫 ADD——重放时约束已存在就跳过，不做无谓的
+	// 「删了再加」（那会让每次启动都全表校验一遍）。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
-	`ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_check
-		CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow'))`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'run_evidence_kind_vocab'
+			  AND conrelid = 'run.run_evidence'::regclass
+		) THEN
+			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','skill'));
+		END IF;
+	END $$`,
+
+	// ── 2026-12-01 证据表合并：主体两维（ADR 0005 的重开条件已销）━━━━━━━━━━━━━━
+	//
+	// 技能证据与回测证据落同一张表：主体由 `subject_kind` / `subject_id` 表达，
+	// `run_id` 退化为「主体是 run 时的外键」。
+	//
+	// 旧行仍可读可查：回填把存量行补成 `subject_kind='run'`、`subject_id=run_id`，
+	// 读面因此不需要分叉（`ListEvidence(run_id)` 与
+	// `ListEvidenceBySubject('run', run_id)` 对旧行给出同一批结果）。
+	//
+	// 每条都是**守卫式**：迁移每次启动整体重放，不可重入的写法会让第二次启动失败。
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'run' AND table_name = 'run_evidence'
+			  AND column_name = 'run_id' AND is_nullable = 'YES'
+		) THEN
+			ALTER TABLE run.run_evidence ALTER COLUMN run_id DROP NOT NULL;
+		END IF;
+	END $$`,
+	`ALTER TABLE run.run_evidence ADD COLUMN IF NOT EXISTS subject_kind TEXT`,
+	`ALTER TABLE run.run_evidence ADD COLUMN IF NOT EXISTS subject_id TEXT`,
+	// 回填存量行：外层守卫让「已回填」的库直接返回；内层 WHERE 让并发/半途失败的
+	// 重跑只补还没回填的行（两步都幂等，不留中间态）。
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM run.run_evidence WHERE subject_kind IS NULL AND run_id IS NOT NULL
+		) THEN
+			RETURN;
+		END IF;
+		UPDATE run.run_evidence
+		   SET subject_kind = 'run', subject_id = run_id
+		 WHERE subject_kind IS NULL AND run_id IS NOT NULL;
+	END $$`,
+	// 主体两列成对：只有类型没有主体（或反之）的行是半条证据，库侧也不收。
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'run_evidence_subject_paired'
+			  AND conrelid = 'run.run_evidence'::regclass
+		) THEN
+			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_subject_paired
+				CHECK ((subject_kind IS NULL) = (subject_id IS NULL));
+		END IF;
+	END $$`,
+	// 主体类型词表在库侧封闭：Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁。
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'run_evidence_subject_kind_known'
+			  AND conrelid = 'run.run_evidence'::regclass
+		) THEN
+			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_subject_kind_known
+				CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job'));
+		END IF;
+	END $$`,
+	// 按主体查证据的驱动键（技能读面走这条；run 读面仍走 run_evidence_run_idx）。
+	`CREATE INDEX IF NOT EXISTS run_evidence_subject_idx
+		ON run.run_evidence (subject_kind, subject_id, created_at ASC)`,
 
 	// 复用查询的驱动键：按 canonical RunSpec 的 hash 找「同一次求值」的历史结论。
 	// 没有它，`run_artifacts` 的联表只能全表扫 backtest_jobs。
