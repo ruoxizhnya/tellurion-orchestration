@@ -223,6 +223,9 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	}
 	if s.evidence != nil {
 		s.mux.Handle("POST /api/runs/jobs/{id}/correlation-evidence", s.requireAuth(http.HandlerFunc(s.serveCorrelationEvidence)))
+		// B1（I-V43.P5 / ADR-0006）：影子对照结论与样本外结论的写入口。
+		s.mux.Handle("POST /api/runs/jobs/{id}/shadow-comparison", s.requireAuth(http.HandlerFunc(s.recordShadowComparison)))
+		s.mux.Handle("POST /api/runs/jobs/{id}/oos-evidence", s.requireAuth(http.HandlerFunc(s.recordOOSEvidence)))
 	}
 	if s.artifacts != nil || s.evidence != nil {
 		// catch-all 而不是 `GET /api/runs/{id}/provenance`：后者与

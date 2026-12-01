@@ -45,7 +45,22 @@ const (
 	EvidenceKindReuseConflict EvidenceKind = "reuse_conflict"
 	// EvidenceKindShadow 是影子任务的对照证据（I-V25.P4）：候选（影子）run 身份 +
 	// 基线 run 身份 + 口径锁指纹。本仓只记录坐标，不做 Δ 判定。
+	//
+	// 注意：它记录的是**提交时的坐标**，不是对照结论 —— 提交时对照还没跑。
+	// 对照跑完的结论走 `kind=shadow_comparison`（B1，2026-12-01）。
 	EvidenceKindShadow EvidenceKind = "shadow"
+	// EvidenceKindShadowComparison 是影子对照的**结论**证据（I-V43.P2 的上游，B1）：
+	// 候选/基线身份 + 报告坐标与内容指纹 + 完成标志 + 指标总条数/未达标条数 + 口径。
+	//
+	// 与 `kind=shadow` 分开的原因：一个是「排了影子」，一个是「比完且有结论」。
+	// 合成一条会让闸门把「排过队」当成「对照做完了」（旧载荷正是这个形状）。
+	EvidenceKindShadowComparison EvidenceKind = "shadow_comparison"
+	// EvidenceKindOOS 是样本外结论证据（I-V24 / I-V43.P1 的上游，B1）：
+	// 报告坐标与内容指纹 + 完成标志 + 通过标志 + 折数 + 隔离带与窗口参数。
+	//
+	// 「完成」与「通过」分开：completed=true/passed=false 是一条合格的**失败**证据，
+	// 缺 completed 或 completed=false 才是不该入账的半成品。
+	EvidenceKindOOS EvidenceKind = "oos"
 	// EvidenceKindSkill 是技能宿主执行的证据（I-V40.P3 / ADR 0005 证据表合并）：
 	// 主体是 `run.skill_jobs` 的一行，**不是** backtest run。七项坐标见
 	// validateSkillPayload。
@@ -243,6 +258,10 @@ func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage
 		return validateReuseConflictPayload(obj)
 	case EvidenceKindShadow:
 		return validateShadowPayload(rec.RunID, obj)
+	case EvidenceKindShadowComparison:
+		return validateShadowComparisonPayload(rec.RunID, obj)
+	case EvidenceKindOOS:
+		return validateOOSPayload(rec.RunID, obj)
 	case EvidenceKindSkill:
 		return validateSkillPayload(obj)
 	default:
@@ -348,6 +367,135 @@ func validateShadowPayload(runID string, obj map[string]json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// validateShadowComparisonPayload 钉住影子对照的**结论**（B1，2026-12-01）。
+//
+// 与 `kind=shadow` 的分界：那条只证明「影子排过队」，这条必须证明「对照比完且有结论」。
+// 因此完成标志、指标总条数/未达标条数、口径、报告坐标与内容指纹缺一不可：
+//   - 只存 `report_ref` 字符串等于把证据变回「一个据说存在的东西」；
+//   - `complete=false` 是半成品，入账后闸门会把它当结论读，故直接拒。
+func validateShadowComparisonPayload(runID string, obj map[string]json.RawMessage) error {
+	if err := requireText(obj, "candidate_run_id"); err != nil {
+		return err
+	}
+	if got := textValue(obj, "candidate_run_id"); got != runID {
+		return fmt.Errorf("%w: candidate_run_id %q does not match evidence run_id %q", ErrInvalidInput, got, runID)
+	}
+	for _, key := range []string{
+		"baseline_run_id", "baseline_run_spec_hash", "shadow_spec_hash",
+		"report_ref", "report_hash", "basis",
+	} {
+		if err := requireText(obj, key); err != nil {
+			return err
+		}
+	}
+	if err := requireAddressableRef(obj, "report_ref"); err != nil {
+		return err
+	}
+	if basis := textValue(obj, "basis"); basis != "out_of_sample" && basis != "in_sample" {
+		return fmt.Errorf("%w: basis must be out_of_sample or in_sample, got %q", ErrInvalidInput, basis)
+	}
+	complete, err := boolValue(obj, "complete")
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("%w: complete=false 的影子对照不得作为证据入账（半成品不能冒充结论）", ErrInvalidInput)
+	}
+	total, err := intValue(obj, "metrics_total")
+	if err != nil {
+		return err
+	}
+	if total <= 0 {
+		return fmt.Errorf("%w: metrics_total must be > 0, got %d", ErrInvalidInput, total)
+	}
+	failed, err := intValue(obj, "metrics_failed")
+	if err != nil {
+		return err
+	}
+	if failed < 0 || failed > total {
+		return fmt.Errorf("%w: metrics_failed must be within [0, metrics_total=%d], got %d", ErrInvalidInput, total, failed)
+	}
+	return nil
+}
+
+// validateOOSPayload 钉住样本外结论（B1，2026-12-01）。
+//
+// 「完成」与「通过」是两个字段：completed=true/passed=false 是合格的失败证据；
+// completed=false 或缺失是半成品，直接拒。折数、隔离带、窗口参数必须为正 ——
+// 没有隔离带的样本外结论不是结论（与 core 的 gap=0 禁锁同一条口径）。
+func validateOOSPayload(runID string, obj map[string]json.RawMessage) error {
+	if err := requireText(obj, "candidate_run_id"); err != nil {
+		return err
+	}
+	if got := textValue(obj, "candidate_run_id"); got != runID {
+		return fmt.Errorf("%w: candidate_run_id %q does not match evidence run_id %q", ErrInvalidInput, got, runID)
+	}
+	for _, key := range []string{"report_ref", "report_hash"} {
+		if err := requireText(obj, key); err != nil {
+			return err
+		}
+	}
+	if err := requireAddressableRef(obj, "report_ref"); err != nil {
+		return err
+	}
+	completed, err := boolValue(obj, "completed")
+	if err != nil {
+		return err
+	}
+	if !completed {
+		return fmt.Errorf("%w: completed=false 的样本外报告不得作为证据入账（半成品不能冒充结论）", ErrInvalidInput)
+	}
+	if _, err := boolValue(obj, "passed"); err != nil {
+		return err
+	}
+	for _, key := range []string{"windows", "isolation_gap_days", "train_days", "test_days", "step_days"} {
+		v, err := intValue(obj, key)
+		if err != nil {
+			return err
+		}
+		if v <= 0 {
+			return fmt.Errorf("%w: %s must be > 0, got %d", ErrInvalidInput, key, v)
+		}
+	}
+	return nil
+}
+
+// requireAddressableRef 要求坐标是「可寻址」的：带 scheme 的 URI，而不是一个裸字符串。
+// 「别只存一个 ref 字符串」在这里落成一条可执行判据。
+func requireAddressableRef(obj map[string]json.RawMessage, key string) error {
+	ref := textValue(obj, key)
+	if !strings.Contains(ref, "://") {
+		return fmt.Errorf("%w: %s must be an addressable coordinate (scheme://...), got %q", ErrInvalidInput, key, ref)
+	}
+	return nil
+}
+
+// boolValue 解出必填布尔字段（缺失 / 类型不符都点名该字段）。
+func boolValue(obj map[string]json.RawMessage, key string) (bool, error) {
+	raw, ok := obj[key]
+	if !ok {
+		return false, fmt.Errorf("%w: %s is required", ErrInvalidInput, key)
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false, fmt.Errorf("%w: %s must be a boolean", ErrInvalidInput, key)
+	}
+	return v, nil
+}
+
+// intValue 解出必填整数字段（缺失 / 类型不符都点名该字段）。
+func intValue(obj map[string]json.RawMessage, key string) (int, error) {
+	raw, ok := obj[key]
+	if !ok {
+		return 0, fmt.Errorf("%w: %s is required", ErrInvalidInput, key)
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, fmt.Errorf("%w: %s must be an integer", ErrInvalidInput, key)
+	}
+	return v, nil
 }
 
 // validateSkillPayload 钉住技能证据的七项（ADR 0005 的 4）：
