@@ -45,7 +45,8 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/api/runs/parents` | 提交父计划（`kind = batch / walkforward`）→ `parent_job_id`；身份 = `plan_hash` |
-| GET | `/api/runs/parents/{id}` | 三值汇总 + 逐子状态 + 汇总明细 |
+| GET | `/api/runs/parents/{id}` | 三值汇总 + 逐子状态 + 汇总明细 + 窗锁 + 报告坐标 |
+| PATCH | `/api/runs/parents/{id}/report` | 写回产出报告的指针 + 内容指纹（读面算完报告后记一笔） |
 
 **`POST /api/runs/parents` 请求形状**（`kind` 二选一，两个载荷同时出现 = `invalid_params`）：
 
@@ -95,6 +96,33 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 - `GET /api/runs/parents/{id}` 响应同样带 `oos_status` / `oos_valid` / `test_window_lock`（此前只有提交回执里有）：
   异步父作业跑完之后，读的人只有这条路能回答「这份 walk-forward 报告锁没锁、锁的是哪一组折」。
 
+**报告坐标的写回（V-27.P3 读面，2026-12-01）**
+
+父作业跑完要出「逐窗指标 + 汇总 + 过拟合启发式」，但这份口径的**唯一实现**在 core
+（`walkforward.MetricsFor`，由 `POST /api/walkforward/metrics` 这个读面端点复用）。
+所以分工是：
+
+- **指标由读面算、读面存**：analytics 调 core 的读面端点算出报告，内容留在读面那一侧；
+- **编排只记坐标**：算完调 `PATCH /api/runs/parents/{id}/report` 写回
+  `{report_ref, report_hash}`，父记录从此能回答「报告在哪、是不是当初那份」。
+- 编排**不存指标内容**（存内容就是第二份口径），也**不为写这一笔去调 core**
+  ——不给编排加出网腿和超时语义。
+
+```json
+{ "report_ref": "analysis://walkforward-reports/wf-parent-1.json", "report_hash": "…64 hex…" }
+```
+
+- 两个字段**必须成对**：`report_ref` 是带 scheme 的 URI（裸路径 / 裸 id 在不同部署里
+  指向不同东西，写进记录就成了不可复核的坐标），`report_hash` 是报告内容的
+  sha256（64 位小写 hex）。缺一个、或指针没有 scheme ⇒ 400 `invalid_params` 并点名。
+- **只落一次**：同值重放 `200`（读面重试是正常的）；已指向**另一份** ⇒ 409
+  `report_conflict`，**不覆盖**——覆盖等于把两份报告并成一份，读的人再也分不清
+  哪份是当初那份（与 `artifact_conflict` 同一条纪律）。
+- 写回不动父作业的其它字段（`plan_hash` / 计数 / 窗锁判据都不变）；未知父作业 ⇒
+  404 `parent_not_found`。
+- 同一个 "指针 + 指纹" 的词汇与形状与证据包里的 `report_ref` / `report_hash`
+  一致（§「证据包」），差别只在承载位置：这里是父记录的两列，那里是证据载荷的键。
+
 **`GET /api/runs/parents/{id}` 响应形状**：
 
 ```json
@@ -110,6 +138,8 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
     { "run_id": "…", "status": "failed", "result_status": "failed", "error": "engine boom", "run_spec_hash": "…64 hex…", "created_at": "…" }
   ],
   "summary": { "…Aggregate* 的明细…": "…" },
+  "report_ref": "analysis://walkforward-reports/wf-parent-1.json",
+  "report_hash": "…64 hex…",
   "created_at": "…",
   "completed_at": null
 }
@@ -465,6 +495,7 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 | `shadow_lane_full` | 429 | 影子车道待领取达上限（`MaxShadowPending`，默认 64）。**主车道不受影响**，主车道满也不影响影子 | 退避后重试；不要把它当 `queue_full` 处理（主任务没有被挡住） |
 | `budget_exceeded` | 422 | 网格搜索：`required = planned - reused` 超过声明的 `budget.max_evaluations`（硬闸，整单拒绝） | **不要原样重试**：缩网格 / 提预算 / 等既有结论变暖；报文带 `budget` 判决（`required` / `reused` / `conflicted` / `caliber_mismatches`） |
 | `artifact_conflict` | 409 | artifact 写：同 `run_id` 但身份字段（`strategy_ref` / 三 hash / kernel / engine_version / fill_timing）不同 | 不重试；确认上游是否换了身份，换身份应换 run |
+| `report_conflict` | 409 | 父作业已指向**另一份**报告（`PATCH /api/runs/parents/{id}/report` 换了 `report_ref` 或 `report_hash`），原值不被覆盖 | 不重试；重算出来的报告若真不同，说明口径变了——先查清为什么同一父作业会产出两份报告 |
 | `artifact_not_found` | 404 | 读路径查不到 artifact 行（写路径首次写入**不**返回本码） | 先写 artifact；不重试读取 |
 | `evidence_not_stored` | 500 | 重放：子 run **已入队**但证据坐标没写进去（`run.run_evidence` 写失败 / 坐标无法编码） | run 会照常执行但没有 P1a② 坐标；**凭报文/日志里的 run id 补证**，不得当成「已重放」 |
 | `correlation_upstream_failed` | 502 | 相关性：analytics 传输失败或返回非 2xx；报文带 `upstream_status` / `upstream_code` / `attempt_id` | 按上游码决定是否修参；**没有证据落库**，不重试即成功；`attempt_id` 可在 `GET …/evidence-attempts` 查到留痕 |

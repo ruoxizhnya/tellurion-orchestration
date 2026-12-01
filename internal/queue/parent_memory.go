@@ -8,6 +8,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -108,7 +109,61 @@ func PrepareParent(rec *ParentRecord) (canonical, hash string, err error) {
 	default:
 		return "", "", fmt.Errorf("%w: unknown oos_status %q", ErrInvalidInput, rec.OOSStatus)
 	}
+	// 报告指针与指纹同样成对（V-27.P3 读面）。提交期一般是空的（报告还没产出），
+	// 有值就必须自洽——不自洽的父记录会在读出时变成「有个取不到的报告」。
+	if err := ValidateReportPointer(rec.ReportRef, rec.ReportHash); err != nil {
+		return "", "", err
+	}
 	return string(normalized), sum, nil
+}
+
+// reportRefMaxLen 是报告指针的长度上限（URI，不是内容）。
+const reportRefMaxLen = 2048
+
+// ValidateReportPointer 校验「报告指针 + 内容指纹」这一对（V-27.P3 读面）。
+//
+// 三条判据都是可核对的事实，不是风格：
+//   - **成对**：只有指针没有指纹，读的人无法判断取到的是不是当初那一份；只有指纹
+//     没有指针，没人能取到内容。两者都为空是合法的「还没有报告」。
+//   - **指针要带 scheme**（`analysis://...`、`core://...`）：裸路径 / 裸 id 在不同
+//     部署里指向不同东西，写进证据表就成了不可复核的坐标。
+//   - **指纹是 64 位小写 hex**（报告内容的 sha256）：与 plan_hash / request_hash
+//     同一条纪律，不能拿「长度随便的字符串」冒充内容指纹。
+func ValidateReportPointer(ref, hash string) error {
+	if ref == "" && hash == "" {
+		return nil
+	}
+	if ref == "" || hash == "" {
+		return fmt.Errorf("%w: report_ref and report_hash must be provided together", ErrInvalidInput)
+	}
+	if len(ref) > reportRefMaxLen {
+		return fmt.Errorf("%w: report_ref must be at most %d bytes", ErrInvalidInput, reportRefMaxLen)
+	}
+	if strings.ContainsAny(ref, " \t\r\n") {
+		return fmt.Errorf("%w: report_ref must not contain whitespace", ErrInvalidInput)
+	}
+	if i := strings.Index(ref, "://"); i <= 0 {
+		return fmt.Errorf("%w: report_ref must be a URI (scheme://...), got %q", ErrInvalidInput, ref)
+	}
+	if !isLowerHex64(hash) {
+		return fmt.Errorf("%w: report_hash must be 64 lowercase hex characters (sha256 of the report body)", ErrInvalidInput)
+	}
+	return nil
+}
+
+// isLowerHex64 报告 s 是否是 64 位小写 hex（与 hashBytes 的产出同形）。
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // EnqueueParent 幂等写入。两条判据的次序是刻意的：
@@ -194,6 +249,36 @@ func (m *MemoryParents) SaveParentSummary(_ context.Context, id string, summary 
 			rec.CompletedAt = m.now().UTC()
 		}
 	}
+	out := rec.Clone()
+	return &out, nil
+}
+
+// SetParentReport 记录报告指针与内容指纹（V-27.P3 读面）。
+//
+// 与 SaveParentSummary 分开：汇总随子 run 结论反复滚动，报告指针只能落一次
+// （见 ErrReportConflict）。同值重放是幂等的，不是冲突。
+func (m *MemoryParents) SetParentReport(_ context.Context, id, ref, hash string) (*ParentRecord, error) {
+	if err := ValidateReportPointer(ref, hash); err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, fmt.Errorf("%w: report_ref and report_hash are required", ErrInvalidInput)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.parents[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrParentNotFound, id)
+	}
+	if rec.ReportHash != "" {
+		if rec.ReportRef == ref && rec.ReportHash == hash {
+			out := rec.Clone()
+			return &out, nil
+		}
+		return nil, fmt.Errorf("%w: parent %s already points at %s (%s)", ErrReportConflict, id, rec.ReportRef, rec.ReportHash)
+	}
+	rec.ReportRef = ref
+	rec.ReportHash = hash
 	out := rec.Clone()
 	return &out, nil
 }

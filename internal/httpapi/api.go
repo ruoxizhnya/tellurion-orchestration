@@ -216,6 +216,9 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.psvc != nil {
 		s.mux.HandleFunc("POST /api/runs/parents", s.guarded(s.submitParent))
 		s.mux.HandleFunc("GET /api/runs/parents/{id}", s.guarded(s.getParent))
+		// V-27.P3 读面：读面端点算完报告后把「指针 + 指纹」写回父记录。
+		// 编排不存指标内容（唯一实现在 core），也不为写这一笔去调 core。
+		s.mux.HandleFunc("PATCH /api/runs/parents/{id}/report", s.guarded(s.setParentReport))
 		s.mux.HandleFunc("POST /api/runs/grid", s.guarded(s.submitGrid))
 	}
 	if s.shadow != nil {
@@ -516,6 +519,10 @@ func classify(err error) (int, string) {
 	case errors.Is(err, queue.ErrShadowLaneFull):
 		// 影子车道满只影响影子：主任务不受影响，调用方退避重试即可。
 		return http.StatusTooManyRequests, "shadow_lane_full"
+	case errors.Is(err, queue.ErrReportConflict):
+		// 父作业已指向另一份报告：不覆盖（覆盖等于把两份报告并成一份）。
+		// 与 artifact_conflict 同一档：这是身份漂移，不是请求格式错。
+		return http.StatusConflict, "report_conflict"
 	case errors.Is(err, queue.ErrInvalidTransition):
 		return http.StatusConflict, "invalid_transition"
 	case errors.Is(err, queue.ErrLeaseLost):

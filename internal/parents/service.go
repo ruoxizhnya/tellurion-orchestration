@@ -414,6 +414,24 @@ func (s *Service) Get(ctx context.Context, parentID string) (*queue.ParentRecord
 	return s.store.GetParent(ctx, parentID)
 }
 
+// SetReport 记录父作业产出报告的指针与内容指纹（V-27.P3 读面）。
+//
+// 本仓**不存指标内容**：逐窗 / 汇总指标的唯一实现在 core（读面端点
+// `POST /api/walkforward/metrics` 复用同一对函数），这里只记「哪一份、指纹多少」。
+// 存内容就是第二份口径，而两份口径迟早会给出两个 overfit_score。
+//
+// 校验与「不覆盖」都在 store 层（queue.ValidateReportPointer / ErrReportConflict），
+// 本方法只做一层早失败：指针与指纹必须同时给。
+func (s *Service) SetReport(ctx context.Context, parentID, ref, hash string) (*queue.ParentRecord, error) {
+	if err := queue.ValidateReportPointer(ref, hash); err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, fmt.Errorf("%w: report_ref and report_hash are required", queue.ErrInvalidInput)
+	}
+	return s.store.SetParentReport(ctx, parentID, ref, hash)
+}
+
 // ApplyBatchSummary 把批量子 run 的结论汇总并写回父记录。
 //
 // 调用方必须为**每个**子 run 交一条 outcome（未回报的用空 ResultStatus）；

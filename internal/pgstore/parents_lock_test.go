@@ -35,7 +35,8 @@ func lockTestDays() []time.Time {
 	return days
 }
 
-func windowLockFixture(t *testing.T) run.OOSLock {	t.Helper()
+func windowLockFixture(t *testing.T) run.OOSLock {
+	t.Helper()
 	return run.OOSLock{
 		Params: run.WindowParams{TrainDays: 3, TestDays: 2, StepDays: 2, MinTrainDays: 1},
 		Gap:    run.PurgeEmbargoSpec{PurgeDays: 1, EmbargoDays: 1},
@@ -177,10 +178,10 @@ func TestParentWindowLockRejectsInconsistentPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]*queue.ParentRecord{
-		"locked 却没有锁": {OOSStatus: queue.ParentOOSLocked},
-		"有锁却 unlocked": {TestWindowLock: raw, OOSStatus: queue.ParentOOSUnlocked},
+		"locked 却没有锁":                {OOSStatus: queue.ParentOOSLocked},
+		"有锁却 unlocked":               {TestWindowLock: raw, OOSStatus: queue.ParentOOSUnlocked},
 		"有锁却 valid=false 且 unlocked": {TestWindowLock: raw, OOSStatus: queue.ParentOOSUnlocked, OOSValid: true},
-		"未知状态":                    {OOSStatus: "sealed"},
+		"未知状态":                       {OOSStatus: "sealed"},
 	}
 	for name, rec := range cases {
 		t.Run(name, func(t *testing.T) {

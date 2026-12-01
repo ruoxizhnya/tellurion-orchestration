@@ -228,9 +228,17 @@ type ParentRecord struct {
 	// OOSStatus 是签发方写入的判据：`locked` / `unlocked`。本仓只搬运，不自评。
 	OOSStatus string `json:"oos_status"`
 	// OOSValid 是复判结论，同样由签发方写入。
-	OOSValid      bool      `json:"oos_valid"`
-	CreatedAt     time.Time `json:"created_at"`
-	CompletedAt   time.Time `json:"completed_at,omitempty"`
+	OOSValid bool `json:"oos_valid"`
+	// ReportRef / ReportHash 是父作业产出报告的**指针 + 内容指纹**（V-27.P3 读面）。
+	//
+	// 为什么只有指针：指标是读面产物（唯一实现在 core 的 walkforward 包里算），
+	// 父汇总存指标内容就是第二份口径。这里只回答「报告放在哪、是不是当初那一份」，
+	// 内容由读面端点按 ref 取。两者成对（校验见 ValidateReportPointer），
+	// 都为空 = 还没有报告。
+	ReportRef   string    `json:"report_ref,omitempty"`
+	ReportHash  string    `json:"report_hash,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
 }
 
 // Terminal 报告父记录是否已到终态。

@@ -172,6 +172,8 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodDelete, "/api/runs/jobs/x", "DELETE /api/runs/jobs/{id}"},
 		{http.MethodPost, "/api/runs/parents", "POST /api/runs/parents"},
 		{http.MethodGet, "/api/runs/parents/x", "GET /api/runs/parents/{id}"},
+		// V-27.P3 读面：报告指针 + 指纹的写回（读面服务调用）。
+		{http.MethodPatch, "/api/runs/parents/x/report", "PATCH /api/runs/parents/{id}/report"},
 		{http.MethodPost, "/api/runs/grid", "POST /api/runs/grid"},
 		{http.MethodPost, "/api/runs/shadow", "POST /api/runs/shadow"},
 		{http.MethodPost, "/api/runs/skills", "POST /api/runs/skills"},

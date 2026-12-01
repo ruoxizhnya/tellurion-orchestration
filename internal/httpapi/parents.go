@@ -94,8 +94,12 @@ type parentView struct {
 	TestWindowLock *run.OOSLock `json:"test_window_lock,omitempty"`
 	OOSStatus      string       `json:"oos_status"`
 	OOSValid       bool         `json:"oos_valid"`
-	CreatedAt      *time.Time   `json:"created_at"`
-	CompletedAt    *time.Time   `json:"completed_at"`
+	// 产出报告的指针 + 内容指纹（V-27.P3 读面）。没有报告时两个键都省略 ——
+	// 不写空串凑数：`"report_ref": ""` 会被读成「报告存在但没有地址」。
+	ReportRef   string     `json:"report_ref,omitempty"`
+	ReportHash  string     `json:"report_hash,omitempty"`
+	CreatedAt   *time.Time `json:"created_at"`
+	CompletedAt *time.Time `json:"completed_at"`
 }
 
 // submitParent 见 docs/api-schema.md §1「批量 / 前向」：新建 202、幂等重放 200。
@@ -350,7 +354,58 @@ func (s *Server) getParent(w http.ResponseWriter, r *http.Request) {
 		TestWindowLock: lock,
 		OOSStatus:      parent.OOSStatus,
 		OOSValid:       parent.OOSValid,
+		ReportRef:      parent.ReportRef,
+		ReportHash:     parent.ReportHash,
 		CreatedAt:      timePtr(parent.CreatedAt),
 		CompletedAt:    timePtr(parent.CompletedAt),
+	})
+}
+
+// parentReportBody 是 `PATCH /api/runs/parents/{id}/report` 的请求体。
+//
+// 只有两个字段，且**必须成对**：`report_ref` 是报告指针（`scheme://...`），
+// `report_hash` 是报告内容的 sha256。没有「只改其中一个」的语义 —— 换地址不换
+// 指纹等于让指针与内容脱钩，那正是这份记录要防的事。
+type parentReportBody struct {
+	ReportRef  string `json:"report_ref"`
+	ReportHash string `json:"report_hash"`
+}
+
+// parentReportAck 是写回的回执。复用 GET 的视图没有意义（写路径不列子 run），
+// 但坐标必须与原样回显：写的人要能对账「我写进去的是不是这条」。
+type parentReportAck struct {
+	ParentJobID string `json:"parent_job_id"`
+	ReportRef   string `json:"report_ref"`
+	ReportHash  string `json:"report_hash"`
+}
+
+// setParentReport 记录父作业产出报告的指针与内容指纹（V-27.P3 读面）。
+//
+// 为什么由编排记这一笔：父作业跑完的产物（逐窗指标 + 汇总）由**读面**按需产出，
+// 编排不该为了写这份记录去调 core、也不该把指标内容存进 `parent_jobs`。
+// 所以分工是：读面算完、自己存内容，再把「指针 + 指纹」写回父记录 ——
+// 父记录从此能回答「这份父作业的报告在哪、是不是当初那份」。
+//
+// 语义：同值重放幂等（200）；已指向另一份 → 409 `report_conflict`（不覆盖，
+// 与 artifact 的留痕同一纪律）。
+func (s *Server) setParentReport(w http.ResponseWriter, r *http.Request) {
+	var body parentReportBody
+	if err := decodeBody(w, r, &body); err != nil {
+		writeInvalidParams(w, err)
+		return
+	}
+	if body.ReportRef == "" || body.ReportHash == "" {
+		writeInvalidParams(w, errors.New("report_ref and report_hash are both required (它们成对出现：只有地址无法核对内容，只有指纹取不到内容)"))
+		return
+	}
+	parent, err := s.psvc.SetReport(r.Context(), r.PathValue("id"), body.ReportRef, body.ReportHash)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, parentReportAck{
+		ParentJobID: parent.ID,
+		ReportRef:   parent.ReportRef,
+		ReportHash:  parent.ReportHash,
 	})
 }

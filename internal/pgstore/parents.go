@@ -25,7 +25,8 @@ const parentEnqueueLockKey = int64(0x5255_4E50)
 
 // parentColumns 是读写 ParentRecord 的列清单（顺序 = rowToParent 的 Scan 顺序）。
 const parentColumns = `parent_job_id, idempotency_key, kind, plan_canonical, plan_hash, status,
-	total, completed, invalid, failed, summary_json, test_window_lock, oos_status, oos_valid, created_at, completed_at`
+	total, completed, invalid, failed, summary_json, test_window_lock, oos_status, oos_valid,
+	report_ref, report_hash, created_at, completed_at`
 
 // Parents 是 queue.ParentStore 的 PG 实现。
 type Parents struct{ pool *pgxpool.Pool }
@@ -38,20 +39,22 @@ func (s *Store) Parents() *Parents { return &Parents{pool: s.pool} }
 
 func rowToParent(row pgx.Row) (*queue.ParentRecord, error) {
 	var (
-		rec                  queue.ParentRecord
-		idemKey              sql.NullString
-		kind, planHash       string
-		status               string
-		summary, windowLock  []byte
-		oosStatus            string
-		oosValid             bool
-		createdAt            sql.NullTime
-		completedAt          sql.NullTime
-		id, planCanonical    string
-		total, comp, inv, f  int
+		rec                 queue.ParentRecord
+		idemKey             sql.NullString
+		kind, planHash      string
+		status              string
+		summary, windowLock []byte
+		oosStatus           string
+		oosValid            bool
+		reportRef, reportH  sql.NullString
+		createdAt           sql.NullTime
+		completedAt         sql.NullTime
+		id, planCanonical   string
+		total, comp, inv, f int
 	)
 	err := row.Scan(&id, &idemKey, &kind, &planCanonical, &planHash, &status,
-		&total, &comp, &inv, &f, &summary, &windowLock, &oosStatus, &oosValid, &createdAt, &completedAt)
+		&total, &comp, &inv, &f, &summary, &windowLock, &oosStatus, &oosValid,
+		&reportRef, &reportH, &createdAt, &completedAt)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: scan parent record: %w", err)
 	}
@@ -73,6 +76,8 @@ func rowToParent(row pgx.Row) (*queue.ParentRecord, error) {
 	}
 	rec.OOSStatus = oosStatus
 	rec.OOSValid = oosValid
+	rec.ReportRef = reportRef.String
+	rec.ReportHash = reportH.String
 	if createdAt.Valid {
 		rec.CreatedAt = createdAt.Time.UTC()
 	}
@@ -216,6 +221,39 @@ func (p *Parents) SaveParentSummary(ctx context.Context, id string, summary queu
 			return nil, getErr
 		}
 		return nil, fmt.Errorf("%w: summary total %d does not match the planned total", queue.ErrInvalidInput, summary.Total)
+	}
+	return p.GetParent(ctx, id)
+}
+
+// SetParentReport 记录报告指针与内容指纹（V-27.P3 读面）。
+//
+// 谓词里带 `report_hash IS NULL OR (同值)`：这是「不覆盖」的数据库兜底 —— 两个
+// 并发写入里只有一个能把空列填上，第二个会落到 RowsAffected=0，再被重读判成
+// 冲突。内存实现用互斥锁表达同一件事。
+func (p *Parents) SetParentReport(ctx context.Context, id, ref, hash string) (*queue.ParentRecord, error) {
+	if err := queue.ValidateReportPointer(ref, hash); err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, fmt.Errorf("%w: report_ref and report_hash are required", queue.ErrInvalidInput)
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE run.parent_jobs
+		SET report_ref = $2, report_hash = $3
+		WHERE parent_job_id = $1
+		  AND (report_hash IS NULL OR (report_ref = $2 AND report_hash = $3))`,
+		id, ref, hash)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: set parent report: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// 两种原因：id 不存在，或该父作业已经指向另一份报告。
+		cur, getErr := p.GetParent(ctx, id)
+		if getErr != nil {
+			return nil, getErr
+		}
+		return nil, fmt.Errorf("%w: parent %s already points at %s (%s)",
+			queue.ErrReportConflict, id, cur.ReportRef, cur.ReportHash)
 	}
 	return p.GetParent(ctx, id)
 }

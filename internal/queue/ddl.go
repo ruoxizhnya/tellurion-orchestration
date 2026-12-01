@@ -473,6 +473,32 @@ var migrations = []string{
 				CHECK (oos_status IN ('locked','unlocked'));
 		END IF;
 	END $$`,
+
+	// ── 2026-12-01 父作业产出报告的指针（V-27.P3 读面）━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 指标是**读面产物**：唯一实现在 core（`walkforward.MetricsFor`），由
+	// `POST /api/walkforward/metrics` 这类读面调用产出。所以父记录只存「报告在哪、
+	// 是不是当初那一份」，不存指标内容 —— 存内容就是第二份口径。
+	//
+	// `report_hash` 用 TEXT 而不是 CHAR(64)：`plan_hash` 的 CHAR 语义要在读侧
+	// TrimRight 补偿（见 rowToParent），新列不复制那个坑；长度由
+	// queue.ValidateReportPointer 判（64 位小写 hex）。
+	//
+	// 两列成对的约束落到数据库：只写指针不写指纹（或反之）的行读出来就是
+	// 「有个取不到 / 无法核对」的坐标，那不是可选字段，是半截证据。
+	`ALTER TABLE run.parent_jobs ADD COLUMN IF NOT EXISTS report_ref TEXT`,
+	`ALTER TABLE run.parent_jobs ADD COLUMN IF NOT EXISTS report_hash TEXT`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'parent_jobs_report_pair'
+			  AND conrelid = 'run.parent_jobs'::regclass
+		) THEN
+			ALTER TABLE run.parent_jobs ADD CONSTRAINT parent_jobs_report_pair
+				CHECK ((report_ref IS NULL) = (report_hash IS NULL));
+		END IF;
+	END $$`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

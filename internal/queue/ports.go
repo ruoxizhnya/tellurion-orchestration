@@ -106,6 +106,13 @@ type ParentStore interface {
 	// SaveParentSummary 写回三值计数 / 父状态 / 明细；未知 id → ErrParentNotFound。
 	// 计数自洽由 ParentSummary.Validate 判（settled ≤ total），越界 → ErrInvalidInput。
 	SaveParentSummary(ctx context.Context, id string, summary ParentSummary) (*ParentRecord, error)
+	// SetParentReport 记录父作业产出报告的指针与内容指纹（V-27.P3 读面）：
+	//   - ref / hash 必须成对（判据 = ValidateReportPointer），空对 → ErrInvalidInput；
+	//   - 已有**不同**的一组 → ErrReportConflict（不覆盖：覆盖等于把两份报告并成
+	//     一份，读的人再也分不清哪份是当初那份）；同值重放幂等；
+	//   - 未知 id → ErrParentNotFound。
+	// **只存指针与指纹，不存报告内容**：指标是读面产物，内容存在读面那一侧。
+	SetParentReport(ctx context.Context, id, ref, hash string) (*ParentRecord, error)
 }
 
 // ParentChildLister 是 JobQueue 的**可选能力**（docs/ARCHITECTURE.md §9.6：

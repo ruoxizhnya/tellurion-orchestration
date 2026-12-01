@@ -16,12 +16,14 @@ const AuthStatus = "all-endpoints-service"
 // analytics（父作业提交 / 查询）都用它；不是人角色。真人今天走 core 的入口，
 // 不直连本仓。策略表 ≡ 路由表由守卫测试钉住，运行时缺条目恒 fail-closed。
 var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
-	"POST /api/runs/jobs":                   {Roles: []string{"service"}},
-	"GET /api/runs/jobs":                    {Roles: []string{"service"}},
-	"GET /api/runs/jobs/{id}":               {Roles: []string{"service"}},
-	"DELETE /api/runs/jobs/{id}":            {Roles: []string{"service"}},
-	"POST /api/runs/parents":                {Roles: []string{"service"}},
-	"GET /api/runs/parents/{id}":            {Roles: []string{"service"}},
+	"POST /api/runs/jobs":        {Roles: []string{"service"}},
+	"GET /api/runs/jobs":         {Roles: []string{"service"}},
+	"GET /api/runs/jobs/{id}":    {Roles: []string{"service"}},
+	"DELETE /api/runs/jobs/{id}": {Roles: []string{"service"}},
+	"POST /api/runs/parents":     {Roles: []string{"service"}},
+	"GET /api/runs/parents/{id}": {Roles: []string{"service"}},
+	// V-27.P3 读面：报告指针 + 指纹的写回（读面服务算完报告后记一笔）。
+	"PATCH /api/runs/parents/{id}/report":   {Roles: []string{"service"}},
 	"POST /api/runs/grid":                   {Roles: []string{"service"}},
 	"POST /api/runs/shadow":                 {Roles: []string{"service"}},
 	"POST /api/runs/skills":                 {Roles: []string{"service"}},

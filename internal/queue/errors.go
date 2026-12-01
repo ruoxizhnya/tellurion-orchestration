@@ -42,4 +42,8 @@ var (
 	// 主车道深度不含影子行，所以影子满了不影响主任务提交，反之亦然
 	// （docs/adr/0004-shadow-lane-isolation.md）。
 	ErrShadowLaneFull = errors.New("queue: shadow lane full")
+	// ErrReportConflict 是父作业已指向**另一份**报告（V-27.P3 读面）。
+	// **不覆盖**：与 ErrArtifactConflict 同一条纪律——覆盖等于把两份报告并成一份，
+	// 读的人再也分不清哪份是当初那份。同值重放不是冲突。
+	ErrReportConflict = errors.New("queue: parent report already recorded with a different identity")
 )
