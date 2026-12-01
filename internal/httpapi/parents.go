@@ -188,13 +188,41 @@ func walkForwardRequest(r run.ParentSubmitRequest) (json.RawMessage, plan.Window
 		days[i] = day
 	}
 
-	cfg := plan.WindowConfig{
-		TrainDays:    wf.Windows.TrainDays,
-		TestDays:     wf.Windows.TestDays,
-		StepDays:     wf.Windows.StepDays,
-		MinTrainDays: wf.Windows.MinTrainDays,
+	cfg, err := foldWindows(wf.Windows)
+	if err != nil {
+		return nil, plan.WindowConfig{}, nil, err
 	}
 	return wf.BaseRunSpec, cfg, days, nil
+}
+
+// foldWindows 把契约的三态窗口（`*int`）折成生效窗口。
+//
+// 口径（`tellurion-contracts v0.17.0` AD-5）：`nil` = 未提供 ⇒ plan 的默认
+// （250/60/60）；显式 `0` / 负数 ⇒ 400 并点名是哪个窗口。**两件事不许互换**：
+//   - 把 nil 折成 0 再走「0 = 默认」，等于把「没填」当成「填了 0」（AD-5 废止的口径）；
+//   - 把 0 当成「未提供」，等于把一次非法的窗口请求静默跑成默认窗口——
+//     用户以为自己定义了零长度训练段，实际跑的是 250 天。
+//
+// 校验顺序也是口径的一部分：先 Validate 再折叠。反过来的话，`{train_days: 0}`
+// 会先被默认值覆盖，0 就再也看不见了。
+func foldWindows(w run.ParentWindows) (plan.WindowConfig, error) {
+	if err := w.Validate(); err != nil {
+		return plan.WindowConfig{}, fmt.Errorf("walkforward.windows: %w", err)
+	}
+	cfg := plan.DefaultWindowConfig()
+	if w.TrainDays != nil {
+		cfg.TrainDays = *w.TrainDays
+	}
+	if w.TestDays != nil {
+		cfg.TestDays = *w.TestDays
+	}
+	if w.StepDays != nil {
+		cfg.StepDays = *w.StepDays
+	}
+	if w.MinTrainDays != nil {
+		cfg.MinTrainDays = *w.MinTrainDays
+	}
+	return cfg, nil
 }
 
 // getParent 见 docs/api-schema.md §1：父记录 + 三值汇总 + 逐子状态。

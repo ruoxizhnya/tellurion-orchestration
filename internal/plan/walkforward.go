@@ -18,6 +18,21 @@ type WindowConfig struct {
 	MinTrainDays int
 }
 
+// DefaultWindowConfig 是「窗口字段未提供」时的生效参数：训练 250 / 验证 60 /
+// 步长 60 个交易日（MinTrainDays 留 0，由 Normalize 补成 TrainDays/2 = 125）。
+//
+// 这些数值不是本仓发明的：`tellurion-contracts v0.17.0` 的 AD-5 裁决写明
+// 「`nil` = 未提供 ⇒ 引擎按默认（250/60/60），显式 `0` / 负数 ⇒ 400」，而窗口
+// 切分在本仓，所以默认必须落在这里——否则「省略字段」会直接撞上 Normalize 的
+// `train_days must be positive`，等于把「未提供」与「填了 0」判成同一种输入，
+// 那正是 AD-5 要废止的口径。
+//
+// 三个长度都显式给出，**不靠零值兜底**：零值恰好是「显式 0」的表示，用它兜底
+// 就是「0 = 取默认」换了个写法。
+func DefaultWindowConfig() WindowConfig {
+	return WindowConfig{TrainDays: 250, TestDays: 60, StepDays: 60}
+}
+
 // Normalize 补默认值并校验。MinTrainDays 为空（0）= TrainDays/2，
 // 与 core 的 RunWalkForward 一致；StepDays 必须为正——core 里「StepDays==0
 // 表示 expanding window」的分支在参数校验之后永远不可达，本仓不复制这段死代码。

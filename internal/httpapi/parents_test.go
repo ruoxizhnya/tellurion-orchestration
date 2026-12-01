@@ -176,6 +176,120 @@ func TestSubmitParent_WalkForwardCountsWindowsAndNamesBadDays(t *testing.T) {
 	}
 }
 
+// TestWalkForwardWindowsTriState 钉住 contracts v0.17.0 AD-5 的三态窗口：
+// 省略 = 按默认（250/60/60）；显式 0 = 400 且点名是哪个窗口；正常值 = 逐字段
+// 进到子 run 的 run spec。
+//
+// 三条必须**分开**验证，因为最容易出的错就是把两条边界合并：
+//   - 「省略」若被折成 0 再走「0 = 默认」，本用例的窗口数会与显式默认值一样，
+//     但 `{train_days:0}` 那条会从 400 变成 202（静默跑成 250 天训练）；
+//   - 「0」若被当成「未提供」，下面的 400 断言会直接红。
+func TestWalkForwardWindowsTriState(t *testing.T) {
+	// 400 个交易日：默认窗口（250+60）能切出 2 个；3/2/2 能切出 3 个。
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	days := make([]string, 400)
+	for i := range days {
+		days[i] = start.AddDate(0, 0, i).Format(plan.DateLayout)
+	}
+	daysJSON, err := json.Marshal(days)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("省略窗口按默认跑", func(t *testing.T) {
+		s, jobs, _ := newParentServer(t)
+		body := fmt.Sprintf(`{"idempotency_key":"wf-default","kind":"walkforward","walkforward":{
+			"base_run_spec":%s,"trading_days":%s}}`, parentBaseSpec, daysJSON)
+		code, resp := do(t, s, "POST", "/api/runs/parents", body)
+		if code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202（省略窗口按默认 250/60/60）: %s", code, resp)
+		}
+		out := decodeParentSubmit(t, resp)
+		// 400 天、250+60、步长 60 ⇒ 起点 0 与 60 两个完整窗口。
+		if out.Total != 2 {
+			t.Fatalf("total windows = %d, want 2（默认 250/60/60）", out.Total)
+		}
+		kids, err := jobs.ListChildren(t.Context(), out.ParentJobID)
+		if err != nil {
+			t.Fatalf("ListChildren: %v", err)
+		}
+		if len(kids) != 4 {
+			t.Fatalf("children = %d, want 4（2 窗 × train/test）", len(kids))
+		}
+		// 默认值的可执行证据：首窗训练段起点 = 第 0 天、终点 = 第 249 天。
+		var train map[string]json.RawMessage
+		if err := json.Unmarshal(kids[0].RequestJSON, &train); err != nil {
+			t.Fatalf("decode child request: %v", err)
+		}
+		if got := string(train["start_date"]); got != `"2024-01-02"` {
+			t.Fatalf("first child start_date = %s, want 2024-01-02", got)
+		}
+		if got := string(train["end_date"]); got != `"`+days[249]+`"` {
+			t.Fatalf("first child end_date = %s, want %s（train_days=250）", got, days[249])
+		}
+	})
+
+	t.Run("显式 0 是 400 且点名窗口", func(t *testing.T) {
+		s, _, _ := newParentServer(t)
+		for _, tc := range []struct{ field, body string }{
+			{"train_days", `{"train_days":0}`},
+			{"test_days", `{"test_days":0}`},
+			{"step_days", `{"step_days":0}`},
+			{"min_train_days", `{"min_train_days":0}`},
+		} {
+			body := fmt.Sprintf(`{"idempotency_key":"wf-zero-%s","kind":"walkforward","walkforward":{
+				"base_run_spec":%s,"windows":%s,"trading_days":%s}}`, tc.field, parentBaseSpec, tc.body, daysJSON)
+			code, resp := do(t, s, "POST", "/api/runs/parents", body)
+			if code != http.StatusBadRequest {
+				t.Fatalf("%s=0: status = %d, want 400 (body %s)", tc.field, code, resp)
+			}
+			if !contains(resp, "walk_forward."+tc.field) {
+				t.Fatalf("%s=0: body = %s, want it to name walk_forward.%s", tc.field, resp, tc.field)
+			}
+		}
+	})
+
+	t.Run("正常值逐字段进 run spec", func(t *testing.T) {
+		s, jobs, _ := newParentServer(t)
+		body := fmt.Sprintf(`{"idempotency_key":"wf-explicit","kind":"walkforward","walkforward":{
+			"base_run_spec":%s,
+			"windows":{"train_days":3,"test_days":2,"step_days":2,"min_train_days":2},
+			"trading_days":%s}}`, parentBaseSpec, daysJSON)
+		code, resp := do(t, s, "POST", "/api/runs/parents", body)
+		if code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202: %s", code, resp)
+		}
+		out := decodeParentSubmit(t, resp)
+		kids, err := jobs.ListChildren(t.Context(), out.ParentJobID)
+		if err != nil {
+			t.Fatalf("ListChildren: %v", err)
+		}
+		if len(kids) < 4 {
+			t.Fatalf("children = %d, want >= 4", len(kids))
+		}
+
+		// 逐字段：训练段 3 天、验证段 2 天、窗口前进 2 天。
+		want := [][2]string{
+			{days[0], days[2]}, // 窗 1 train
+			{days[3], days[4]}, // 窗 1 test
+			{days[2], days[4]}, // 窗 2 train（前进 step_days=2）
+			{days[5], days[6]}, // 窗 2 test
+		}
+		for i, pair := range want {
+			var req map[string]json.RawMessage
+			if err := json.Unmarshal(kids[i].RequestJSON, &req); err != nil {
+				t.Fatalf("decode child %d: %v", i, err)
+			}
+			if got := string(req["start_date"]); got != `"`+pair[0]+`"` {
+				t.Fatalf("child %d start_date = %s, want %s", i, got, pair[0])
+			}
+			if got := string(req["end_date"]); got != `"`+pair[1]+`"` {
+				t.Fatalf("child %d end_date = %s, want %s", i, got, pair[1])
+			}
+		}
+	})
+}
+
 // TestGetParent_CountsAndChildrenDoNotCollapse 是「父状态不塌缩」的可执行形式：
 // 三值计数逐项保留（不是一句 completed 布尔），pending 挡住完成，failed 不被吞；
 // children 给出每个子 run 自己的 K9 结论（子 run 由提交时的入队方写入）。

@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-01
-verified-by: I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
+verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `int → *int`，nil = 默认 250/60/60、显式 0 ⇒ 400 并点名 `walk_forward.<字段>`；`TestWalkForwardWindowsTriState` 钉住三态；网格 / 影子端点无窗口参数）；I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
 ---
 
 # API Schema — tellurion-orchestration
@@ -75,7 +75,13 @@ verified-by: I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `
 - `trading_days` **由调用方传入**（`YYYY-MM-DD`，严格递增）：本仓不自造交易日历，日历属 data 服务的只读 port（`dataflow.md`）；缺省 / 非法日期 → `invalid_params` 并点名到 `walkforward.trading_days[i]`。
 - **提交即入队（施工 ⑩）**：父记录落库后，逐条把子 run 写进 `run.backtest_jobs` 并填 `parent_job_id`（batch = 每个网格点一条；walkforward = 每窗 `train` / `test` 各一条）。子 run 幂等键 = `parent:<parent_job_id>:<child_index>`（**stable**；改规则 = MAJOR），同一份计划重放（哪怕换幂等键）派生出同一批键。父记录与子 run 不在一个事务里：子 run 入队中途失败（如 429 `queue_full`）时父记录保留，**重放同一请求**按幂等键补齐即可，不会产生重复子 run。
 - **父汇总真实写回（施工 ⑪）**：worker 每次经 `POST /api/runs/jobs/{id}/result` 或 `cancel-ack` 把一条子 run 写到终态，服务端就按计划顺序重算子 run 结论并写回 `run.parent_jobs`（`parents.SyncSummary`）。`summary` 里的 `Tasks`（batch）/ `Windows`（walkforward）顺序 = 计划顺序；没有 score 时 `rank=0`（本仓不解析结果内容，不猜分数）。子 run 齐全才写：少一条即报错，漏报不会被当成完成。
-- 网格空 / 取值非标量 / 展开超过 100 / 窗口参数非法 / 区间不足 → `invalid_params`，报文点名字段（`grid`、`train_days`…）。
+- **窗口字段三态（`contracts v0.17.0` AD-5，2026-12-01）**：`train_days` / `test_days` / `step_days` / `min_train_days` 是**可选**字段——
+  - **省略**（或传 `null`）⇒ 按默认：训练 250 / 验证 60 / 步长 60 个交易日，`min_train_days` 取 `train_days / 2`（与 core 的 walk-forward 默认一致）；
+  - **显式 `0` 或负数 ⇒ 400 `invalid_params`**，报文点名到 `walk_forward.<字段>`（窗口 0 非法；旧口径「0 = 取默认」已废止）；
+  - 传正常值 ⇒ 逐字段生效（训练段 / 验证段 / 每窗前进步长 / 训练段下限）。
+  - **`nil` 与 `0` 不互换**：省略不会被折成 0 走默认，0 也不会被当成「未提供」静默跑默认窗口。判据 `go test ./internal/httpapi -run TestWalkForwardWindowsTriState`。
+  - 网格（`POST /api/runs/grid`）与影子（`POST /api/runs/shadow`）**不接受窗口参数**（它们只吃单条 run spec），故无此三态。
+- 网格空 / 取值非标量 / 展开超过 100 / 窗口参数非法 / 区间不足 → `invalid_params`，报文点名字段（`grid`、`walk_forward.train_days`…）。
 - 响应：新建 **202**，幂等重放 **200**，体为
   `{parent_job_id, kind, status, plan_hash, total, counts:{completed,invalid,failed,pending,settled}, idempotent_replay?}`。
 
