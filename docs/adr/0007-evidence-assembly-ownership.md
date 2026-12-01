@@ -27,3 +27,48 @@
   - B2/B3 完成前，core 的晋级通路**仍然恒拒**——这是预期行为，不是回归。
   - 半成品一律拒绝入账，代价是「对照跑了一半」无法留痕；需要留痕的场景应写入 `run.evidence_attempts`（既有机制），而不是伪造一条结论证据。
 - **替代关系**：无。与 ADR 0002（证据表只装上游原文）、0005（证据表合并）同口径：仍然一张 `run.run_evidence`，只追加 kind 与字段，不新建表。
+
+## B2 落地（2026-12-01）
+
+**1. 载荷收口到 `tellurion-contracts v0.18.0`（本 ADR 自己记的那条代价的解除）**
+
+- 新增 `evidence/` 包：`ShadowComparisonPayload` / `OOSPayload` + `Validate(runID)`、
+  证据包三态 `Status` / `Class` / `PackItem` / `Pack`。
+- `tellurion-analytics` 的 `BuildComparisonEvidence` 改为返回契约类型并在构造后自检；
+  `tellurion-orchestration` 的两个 `validate*` 改为解码契约类型后调 `Validate`，
+  **不再保留第二套键名与阈值**（`requireAddressableRef` / `boolValue` / `intValue` 已删）。
+- 代价如实登记：analytics 此前「零 contracts 依赖」，为这一条开了**唯一**白名单
+  （`tellurion-contracts/evidence`），裁决 ③ 的 `analysis` DTO owner 口径不变
+  （`tellurion-analytics:docs/api-schema.md` §6.4.1）。
+
+**2. 三态读面 `GET /api/runs/{id}/evidence-pack`**
+
+- 逐类给 `present`（有行且 `report_ref` 是 `scheme://`、`report_hash` 非空）/
+  `absent`（查询成功、账本无该类行）/ `unavailable`（读账失败，或行存在但坐标残缺）。
+- **任一 `unavailable` ⇒ 整体 503 `evidence_unavailable`**，响应体仍逐类说明读不到什么。
+  `absent` 是 200 里的一个明确结论，**不**产生 503。
+- **禁止** 200 + 空数组：`BuildEvidencePack` 恒为每类给条目，`Pack.Validate` 拒空 items
+  与同类重复；状态与字段互斥（`present` 不得带 reason，`absent`/`unavailable` 不得带
+  ref/hash）。
+
+**3. 覆盖范围的边界（不许冒充）**
+
+- 只覆盖账本拥有的两类：`shadow_comparison` / `oos_conclusion`。
+- `strategy_identity`（core `run_provenance`）与 `v1_elements`（文件报告）**不**由本仓
+  报 `absent` —— 那会把「我们没有这份证据」说成「这份证据不存在」。两类由 core 在
+  B3 的读取面上合并来源。
+- 同一类有多行时取最后一条（账本只追加），不把两次结论拼成一条。
+
+**判据（破坏验证，均在独立 worktree 上改坏后红、还原后绿）**
+
+| 改坏的方式 | 结果 |
+|---|---|
+| `absent` 渲染成 `unavailable` | 红：`TestEvidencePack_AbsentIsAbsentNotUnavailable` 得到 503 |
+| `unavailable` 降级成 200 + 空数组 | 红：`TestEvidencePack_LedgerDownIs503NotAbsent` 得到 200 / `items:null` |
+| 账本连不上时返回 `absent` | 红：同一用例得到 200 + `absent`；行残缺用例同样红 |
+| analytics 去掉契约自检 | 红：`TestBuildComparisonEvidence_RejectsBareRefAndUnknownBasis` 放行了裸 ref |
+
+**仍然成立的代价**：B3 之前 core 的晋级通路依旧恒拒（预期行为）；`OOSPayload` 今天只有
+orchestration 一个使用方（按 contracts「≥2 仓」门槛属提前入册，理由见 contracts 台账）；
+证据包的**消费**接线（core 把 `absent` 进 missing、`unavailable` 走 503）归 B3。
+

@@ -296,6 +296,9 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 | POST | `/api/runs/jobs/{id}/correlation-evidence` | **相关性证据**（`ORCH-V2-P1C-CORRELATION-EVIDENCE`）：调 analytics 并把响应原文落成 `kind=correlation` 证据（201） |
 | GET | `/api/runs/{id}/evidence` | **证据只读面**（两种 kind 共用）：按 run_id 取回坐标与上游原文（200） |
 | GET | `/api/runs/{id}/evidence-attempts` | **失败尝试只读面**：按 run_id 取回「做了校验但上游失败」的留痕（200；证据表保持纯净） |
+| POST | `/api/runs/jobs/{id}/shadow-comparison` | **影子对照结论入账**（B1，2026-12-01；`kind=shadow_comparison`：201 新建 / 200 幂等 / 400 半成品） |
+| POST | `/api/runs/jobs/{id}/oos-evidence` | **样本外结论入账**（B1，2026-12-01；`kind=oos`：201 / 200 / 400，`completed=false` 拒） |
+| GET | `/api/runs/{id}/evidence-pack` | **证据包三态读面**（B2，2026-12-01）：逐类 `present` / `absent` / `unavailable`；任一类读不到 ⇒ **503 `evidence_unavailable`** |
 
 **`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
 
@@ -381,6 +384,30 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 - `run.run_evidence` 里**查不到任何非上游返回的行**：传输层失败（没有上游原文）只出现在本端点；4xx 的原文也只进日志与尝试码，不写证据。
 - 未知 run → 404 `job_not_found`；没失败过 → 200 + 空数组；未装配证据门 → 本子资源不注册（404）。
 
+**`GET /api/runs/{id}/evidence-pack` 响应形状（三态，B2）**：
+
+```json
+{
+  "run_id": "…",
+  "items": [
+    { "class": "shadow_comparison", "status": "present",
+      "ref": "analytics://shadow-reports/reg-1", "hash": "…64 hex…" },
+    { "class": "oos_conclusion", "status": "absent",
+      "reason": "账本中该 run 没有这一类证据" }
+  ]
+}
+```
+
+- **三态互斥**（形状由 `tellurion-contracts/evidence.Pack` 钉住）：`present` 必带 `ref`
+  （`scheme://`）+ `hash`；`absent` / `unavailable` **不得**带 `ref`/`hash`，且必须带
+  `reason`。`absent` = 查询成功、确实没有；`unavailable` = 这次读不到（账本失败 / 行存在
+  但坐标残缺）。
+- **任一 `unavailable` ⇒ 整个请求 503**（`code=evidence_unavailable`），响应体仍带全部
+  `items` + `error` 点名读不到的类。**禁止** 200 + 空数组表示「没有」：`items` 恒非空，
+  不在包里的类 = 本仓账本不拥有（`strategy_identity` / `v1_elements` 归 core 合并，B3）。
+- 未知 run → 404 `job_not_found`；未装配证据门 → 本子资源不注册（404）。
+- 同一类有多行时取**最后一条**（账本只追加，最后一条是最新结论），不把两次结论拼成一条。
+
 ### port（给内核用，不是 HTTP）
 
 `JobQueue` / `WorkerRegistry` 的**方法集、签名、错误语义**见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §9.2；本文件不重复，避免两份签名漂移。
@@ -419,6 +446,7 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
 | `correlation_upstream_failed` | 502 | 相关性：analytics 传输失败或返回非 2xx；报文带 `upstream_status` / `upstream_code` / `attempt_id` | 按上游码决定是否修参；**没有证据落库**，不重试即成功；`attempt_id` 可在 `GET …/evidence-attempts` 查到留痕 |
 | `correlation_upstream_invalid` | 502 | 相关性：analytics 返回 2xx 但缺 `method_version`（上游未按契约扩展）；同样留一条失败尝试 | 联系 analytics；本仓 fail-closed，不回填默认口径 |
 | `evidence_attempt_not_stored` | 500 | 相关性：上游失败**且**失败尝试没写进 `run.evidence_attempts`（留痕丢失） | 告警；门禁侧此时**无法区分**「没做」与「做了但失败」，不得当成正常 502 |
+| `evidence_unavailable` | 503 | 证据包读面（B2）：至少一类证据这次读不到（账本读取失败 / 行存在但 `report_ref`、`report_hash` 残缺）。报文逐类给 `reason`，`error` 点名读不到的类 | **不得**当成「没有证据」放行或补做；按可重试错误处理（账本恢复后重读）；只有 `status=absent` 才是「确实没有」 |
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
