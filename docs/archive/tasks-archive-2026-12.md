@@ -9,7 +9,7 @@
 |---|---|---|---|---|
 | `ORCH-V2-P1D-GRID-BUDGET` | 网格搜索预算硬闸 + 结果复用（`I-V24.P6`） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/plan -run TestPlateauBudget -v`；[ADR 0003](../adr/0003-grid-budget-and-result-reuse.md) |
 | `ORCH-V2-P2B-SHADOW-JOB` | 影子任务的车道隔离 + 证据（`I-V25.P4`） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/queue -run TestShadowJob -v`；[ADR 0004](../adr/0004-shadow-lane-isolation.md) |
-| `ORCH-V2-P2D-SKILL-EXEC` | 技能宿主执行第一切片（`I-V40.P3`，解除 ⏸） | 2026-12-01 | 见下表「施工记录」 | `go test ./internal/queue -run TestSkillExecution -v`；[ADR 0005](../adr/0005-skill-host-execution.md) |
+| `ORCH-V2-P2D-SKILL-EXEC` | 技能宿主执行（`I-V40.P3`：独立车道 + 锁定参数原字节 + 证据合并 + 调度触发） | 2026-12-04（第一切片 2026-12-01） | 见下表「收口记录」 | `go test ./internal/queue -run 'TestSkillExecution\|TestSkillHostWritesMergedEvidence\|TestSkillScheduler' -v`；[ADR 0005](../adr/0005-skill-host-execution.md) |
 
 ---
 
@@ -62,7 +62,7 @@
 > - 施工中修掉的两个真缺陷：① **迁移不可重放**——前一单留下的 `reuse` 版 CHECK 词表在库里已有 `shadow` 行时，重放会在 `ADD CONSTRAINT` 上报 `is violated by some row`，服务再也起不来；改为**只有一对** DROP/ADD 且直接用最终五项词表，并在 `ddl_test.go` 加「词表只能加一次」的守卫。② `internal/pgstore/queue.go` 被写成带 UTF-8 BOM 的文件，编译报 `invalid BOM in the middle of the file`；已去 BOM 并把「本仓 Go 文件不带 BOM」当作事实核过（全仓仅此一处）。
 > - 已知欠账（不在本单）：① 影子没有独立配额计量（只有 pending 深度上限），长时间高频影子仍会与主任务争 worker 时间片；② 影子结果与基线的**自动**比对不在编排面（strategy 侧负责），本单只保证坐标可查；③ 影子车道的 `priority` 是保留值，未来若引入多级优先级需重新确认 `-1<<20` 不撞号。
 
-#### ORCH-V2-P2D-SKILL-EXEC 🔶 2026-12-01（解除 ⏸，第一切片落地）
+#### ORCH-V2-P2D-SKILL-EXEC ✅ 2026-12-04（2026-12-01 第一切片 / 证据合并 / 调度切片，2026-12-04 收口）
 
 - **① 目标**：在「领取 → 执行 → 写回」回路上加**技能宿主**分支：技能任务排得出来、跑得掉、失败可重试可告警，并且每次执行都留下能独立回答「执行了什么 / 用什么口径 / 谁提交的 / 几次尝试 / 什么终态 / 落在哪个 core run」的证据。
 - **② 上下文**：本单 2026-12-01 曾以「三条前置实测都不存在」挂起。**同日复核后三条全部过期**：`tellurion-agent` 已落 `pkg/ai/skill`（`SkillSpec` 含锁定参数 / 输入白名单 / 产物 schema / 版本，`Host.Invoke` 只经 `tools.Registry.Execute` 且审计 fail-closed；`b67bfc8`/`211903e`/`1ac6aef`）；`tellurion`（core）已在 `POST /api/backtest` 强制 `locked_params` 三键与三码（`754cfd9`）；`tellurion-contracts` 仍然没有技能 wire，但**不需要**——执行只经 core 的既有 API。另有两条架构事实决定了落点：worker 进程在 core（本仓 `internal/queue/worker.go` 只是注册表 / 心跳 / drain），`run.backtest_jobs.request_json` 必须是 `contracts.BacktestRequest`。
@@ -121,3 +121,18 @@
   - 全量：`go test ./... -count=1`（真库）→ 全部 `ok`。
 - **⑥ 破坏验证**（临时副本 `%TEMP%\orch-break-verify-schedule`，已删除）：把幂等键里的窗口改成 `time.Now().UnixNano()`（模拟「随机/时间戳」）⇒ `TestSkillSchedulerDeduplicatesWithinWindow` 红：`repeat tick 1 enqueued 1, want 0 (same window)`；还原后 `ok`。
 - **⑦ 行为边界**：固定间隔没有日历语义（做不到「收盘后」）；不补跑错过的窗口（避免把停机翻译成补跑一堆回测）；多副本都 tick，靠唯一索引去重（多出的一次是读回既有行）；调度器不领活、不看结果，执行 / 重试 / 告警仍归 `SkillHost`。证据写失败：行已 completed，补发 `evidence_not_stored` 告警并上抛错误——「证据没写进去」不再静默消失，但也不把行退回 running。
+
+##### 收口（2026-12-04，`I-V40.P3` ✅）
+
+- **① 收口判据（真跑，命令与输出照抄）**：
+  - `go test ./internal/queue -run 'TestSkillExecution|TestSkillHostWritesMergedEvidence|TestSkillScheduler' -count=1 -v` → `TestSkillExecution` 四子用例（`success_keeps_locked_params_verbatim` / `retryable_failure_returns_to_pending_then_succeeds` / `attempts_exhausted_fails_and_alarms` / `non_retryable_400_fails_immediately_with_code`）全 `PASS`；`TestSkillHostWritesMergedEvidence` `PASS`；`TestSkillSchedulerDeduplicatesWithinWindow` / `TestSkillSchedulerKeepsExplicitLaneAhead` / `TestSkillSchedulerStopsAtScheduledLaneCap` / `TestSkillSchedulerAlarmsOnKeyConflict` 全 `PASS`；`ok tellurion-orchestration/internal/queue 0.095s`。
+  - `go test ./internal/queue -run 'TestSkill|TestReapExpiredSkillJobs|TestSkillJobInputLaneValidation|TestSkillScheduleValidation|EvidenceSubject' -count=1` → `ok`。
+  - `go test ./internal/coreskill -run TestHostRetryCreatesSingleCoreRun -count=1 -v` → `PASS`（日志 `skill host: job … completed from a core replay (run core-run-1)`；假 core 两次同键，只建 1 个 run），`ok`。
+  - `go test ./internal/httpapi -run 'TestSubmitSkillHTTP|TestGetSkillHTTP|TestGetSkillEvidenceHTTP' -count=1 -v` → 202 / 200 / 400 / 409 与读面 / 404 全 `PASS`，`ok`。
+  - `ORCHESTRATION_TEST_DSN=postgres://postgres:postgres@127.0.0.1:5432/tellurion_orchestration_test?sslmode=disable go test ./internal/pgstore -run TestPGSkill -count=1 -v` → `TestPGSkillJobsLifecycle` / `TestPGSkillJobsIdempotency` / `TestPGSkillJobsRetryAndExhaustion` / `TestPGSkillJobsNonRetryableFailure` / `TestPGSkillJobsReapExpired` / `TestPGSkillJobsKeepsOtherLaneInvisible` / `TestPGSkillSchedulerDedupesAcrossInstances` 全 `PASS`，`ok … 1.200s`（真库，无 skip）。
+  - `go build ./... && go vet ./... && go test ./... -count=1`（同一 DSN）→ 全仓 `ok`：`cmd/orchestrationservice` 与 `internal/{corelock,coreskill,correlation,httpapi,parents,pgstore,plan,queue,replay}` 全绿。
+- **② 结论**：判据全绿，**未发现真缺口**；本单不改代码，`internal/queue/evidence.go` 的 `I-V43.P5` B3 未触碰。
+- **③ 破坏验证**（临时副本 `%TEMP%\orch-break-verify-skill-closeout`，非共享工作树，已删除）：
+  - `internal/queue/skilljob_memory.go` 的 `RetrySkill` 耗尽分支改成 `if false && row.Attempts >= row.MaxAttempts`（模拟「重试到预算也不落 failed」）⇒ `TestSkillExecution/attempts_exhausted_fails_and_alarms` 红：`status/failure_kind = pending/, want failed/attempts_exhausted`；还原后同命令 `ok`。
+  - `internal/queue/skilljob.go` 的 `RunOnce` 把耗尽告警改成 `return true, nil`（模拟「耗尽不告警」）⇒ 同一子用例红：`alarm events = 0, want 1`；还原后同命令 `ok`。
+- **④ 台账处置**：活跃层 `docs/TASKS.md` 只留「自 `ORCH-V2-P2D-SKILL-EXEC` 拆出的后续另立单」三条（事件触发 ⏸ 重开条件 / `I-V43.P2` / core 同步腿幂等落库）；`docs/ARCHITECTURE.md` §10 的「`E-V40-3` 宿主腿当前 ⏸」改为已落。

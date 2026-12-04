@@ -1,6 +1,6 @@
 # 0005 · 技能宿主执行：独立车道、只经 core API、锁定参数原字节下发
 
-- **状态**：已裁决（来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 `I-V40.P3`；工单 `ORCH-V2-P2D-SKILL-EXEC`，第一切片 2026-12-01；第二切片「证据表合并」2026-12-01 已销重开条件）
+- **状态**：已裁决（来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 `I-V40.P3`；工单 `ORCH-V2-P2D-SKILL-EXEC`，第一切片 2026-12-01；第二切片「证据表合并」2026-12-01 已销重开条件；2026-12-04 全套判据真跑收口 ✅）
 - **场景**：技能（`tellurion-agent:pkg/ai/skill` 的 `SkillSpec` / `SkillRun`）需要一个**宿主**把它排出来、执行掉、留下可复核的痕迹。本仓是任务域，候选宿主位置就是这里；但本仓没有引擎，执行只能落到 core 的 `POST /api/backtest`。
 - **决策**：
   1. **独立车道**：技能任务写 `run.skill_jobs`，不写 `run.backtest_jobs`。理由：后者的 `request_json` 必须是 `contracts.BacktestRequest`（worker 按它执行），技能请求是「技能身份 + 锁定参数 + 回测请求体」三件东西；塞进去只能伪造一个 run 并绕过冻结的 `JobQueue.Enqueue` 校验。独立表 ⇒ 外部 `Claim` 永远看不见技能行（外部 worker 不会拿到它不认识的请求体）。

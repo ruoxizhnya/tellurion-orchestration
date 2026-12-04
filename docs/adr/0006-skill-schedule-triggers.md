@@ -1,6 +1,6 @@
 # 0006 · 技能自动触发：先调度（窗口 + 幂等键），事件触发挂起
 
-- **状态**：已裁决（来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 `I-V40.P3`；工单 `ORCH-V2-P2D-SKILL-SCHEDULE`，2026-12-01）
+- **状态**：已裁决（来源：`tellurion-docs:docs/design/v2-0-implementation-design.md` §V-40 `I-V40.P3`；工单 `ORCH-V2-P2D-SKILL-EXEC` 的调度切片，2026-12-01；2026-12-04 随工单收口）
 - **场景**：技能宿主已经能执行，但只有 `POST /api/runs/skills` 这一条显式提交入口——「按点自动跑一次技能」没有触发源。v2 设计只定义了「技能宿主执行」，**没有**定义事件触发（门禁通过 / 外部事件）的事件源、事件身份与去重窗口。
 - **决策**：
   1. **触发源先只做调度**：`queue.SkillScheduler` 按**固定间隔窗口**把技能运行排进队列。事件触发**不实现**（见「挂起与重开条件」）——没有设计口径就不发明触发语义。

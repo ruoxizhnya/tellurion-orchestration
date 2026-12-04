@@ -458,7 +458,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **本仓增量**：按门禁调度重放、样本外、影子与前瞻 paper 对照，保留任务与证据坐标。
 - **对外契约边界**：`run.*` schema（`db-schema.md`）与任务面 / 证据面 HTTP（`api-schema.md`）。证据表保持纯净——只有上游返回的行；调用失败另记 `run.evidence_attempts`，不写进证据表（ADR 0002 补记）。v2 目标不新增解释面：`pass` 只作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支。
 - **依赖方向**：上游 `contracts`（`RunSpec` / `ResultSpec` / `JobRecord`）+ `kit`；调 core 引擎派活。被 core / agent 经 HTTP 调。v2 不改变。
-- **验收判据指向**：5 组 `V-` / 5 个 `I-` 点 / 5 条 `E-`，逐条见 §10.3。其中 `E-V40-3` 的**宿主腿**（队列重试 / 告警）在本仓，当前 ⏸。
+- **验收判据指向**：5 组 `V-` / 5 个 `I-` 点 / 5 条 `E-`，逐条见 §10.3。其中 `E-V40-3` 的**宿主腿**（队列重试 / 告警）在本仓，已落（§10.2；`I-V40.P3` 2026-12-04 收口 ✅）。
 - **门禁关联**：P1a（重放证据）、P1c、P2b（影子 → 前瞻 paper 排序）。
 - **不变边界**：不解释结果、不重算权威指标、不做风控裁决；`run` 是任务域，不含订单 / 持仓。
 
@@ -474,7 +474,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation, reuse, reuse_conflict, shadow, shadow_comparison, shadow_spec, oos, skill}`；主体 `subject_kind` / `subject_id` = `run` 或 `skill_job`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
 - **边界重申**：是否「同一冻结输入逐位一致」、相关性 `pass` 是否意味着策略去留，都由调用方 / 门禁记录拿证据判断；本仓不比较结果、不下结论（`pass` 仅作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支）。
 
-### 10.2 已落地：技能宿主执行（2026-12-01，`I-V40.P3` 第一切片）
+### 10.2 已落地：技能宿主执行（2026-12-01 第一切片，2026-12-04 收口，`I-V40.P3`）
 
 - **分层**（依赖方向仍单向）：`httpapi/skills.go`（任务面）→ `queue/skilljob*.go`（`SkillJobStore` port + `SkillHost` 回路 + 内存实现）→ `pgstore/skilljobs.go`（`run.skill_jobs`）；执行端 `internal/coreskill` 只依赖 `queue` 的 DTO（`queue` 不反向依赖它）。
 - **独立车道**：`run.skill_jobs` 与 `run.backtest_jobs` 同库不同表、各自领取。外部 `JobQueue.Claim` 看不见技能行 —— 冻结的 10 方法集与 `RunRecord` 一个字没动。
