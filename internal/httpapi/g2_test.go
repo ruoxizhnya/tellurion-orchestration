@@ -15,6 +15,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 
+	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
@@ -212,6 +213,13 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/promotions/reviews", "POST /api/promotions/reviews"},
 		{http.MethodPost, "/api/promotions/transitions", "POST /api/promotions/transitions"},
 		{http.MethodGet, "/api/promotions/x", "GET /api/promotions/{definition_hash}"},
+		// V3 M2 T7：ForwardPaper 控制面六条。
+		{http.MethodPost, "/api/forward-paper/specs", "POST /api/forward-paper/specs"},
+		{http.MethodPost, "/api/forward-paper/x/start", "POST /api/forward-paper/{paper_id}/start"},
+		{http.MethodPost, "/api/forward-paper/x/run-day", "POST /api/forward-paper/{paper_id}/run-day"},
+		{http.MethodPost, "/api/forward-paper/x/complete", "POST /api/forward-paper/{paper_id}/complete"},
+		{http.MethodPost, "/api/forward-paper/x/abort", "POST /api/forward-paper/{paper_id}/abort"},
+		{http.MethodGet, "/api/forward-paper/x", "GET /api/forward-paper/{paper_id}"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -225,6 +233,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithSkillJobs(queue.NewMemorySkills(queue.MemoryOptions{Now: clock})),
 		WithResearch(research.NewMemoryStore(), nil, nil),
 		WithPromotionLedger(promotion.NewMemoryStore(promotion.MemoryOptions{Now: clock})),
+		WithForwardPaper(forwardpaper.NewMemoryStore(), nil),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),

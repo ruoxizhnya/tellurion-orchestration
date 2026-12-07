@@ -350,6 +350,26 @@ GET /api/evidence-bundles/{definition_hash}
 
 **回退**：不查准入证据，但必须带 actor / reason；`frozen_champion` 回退的 reason 必须含解冻审计坐标（解冻执行归 strategy T4，本仓只留痕）。回退是**新增一行**，历史永久可读。
 
-**fail-closed 点位**：`forward_paper` 恒 409 `forward_paper_spec_missing`（T7 未施工，FP spec 接入是显式未做项）；`event_validated` 的迁移行 reason 固定写 `event_kernel=absent`（C-3）；三条路由只在「研究账本 + 证据门 + 晋级账本」齐时注册。
+**fail-closed 点位**：`forward_paper` / `champion_candidate` 的 FP 准入在 FP 控制面未接线或查不到相符 spec 时恒 409 `forward_paper_spec_missing`（fail-closed，见 §13）；`event_validated` 的迁移行 reason 固定写 `event_kernel=absent`（C-3）；三条路由只在「研究账本 + 证据门 + 晋级账本」齐时注册。
 
 **不变量**：两张账本 append-only、当前态派生不物化、`evidence_id` / `transition_hash` / `review_id` 一律来自 contracts 派生（不建第二本账）；准入缺口逐项点名；agent 不得 approved；分离破例必须有限期且留痕。
+
+## 13. ForwardPaper 生命周期：预注册 → 日循环 → 停止/完成 → 晋级门禁（V3 M2 T7，2026-12-07）
+
+> 上游：§12 的晋级阶梯（FP 是 `forward_paper` / `champion_candidate` 两级的准入判据来源）。形状归 `tellurion-contracts/forwardpaper`（`Spec.Validate` / `ComputeSpecHash` / `RunRecord.Validate`，本仓不复制第二份）；**控制面归 orchestration，日循环 runner 本体归 core（T8 的 `cmd/paperday`）**——本仓只留 runner 端口（`Runner` 接口 + `HTTPRunner` 客户端打 `CORE_PAPER_URL` 的 `POST /api/paper/run-day`，wire 见 api-schema §13）。
+
+**主链路**（五值闭集 `registered → running →(停止条件触发)→ stopped → completed / aborted`；`running → completed` 的 end_date 自然停由 runner 侧处理）：
+
+1. **预注册**（`POST /api/forward-paper/specs`）：spec_hash 由服务端按 contracts `ComputeSpecHash` 复算（调用方自报不一致即 400）；同 `paper_id` 同载荷幂等读回，同 id 换载荷 ⇒ 409 `paper_id_conflict`，同指纹换 id ⇒ 409 `spec_hash_conflict`（库侧主键 + 唯一索引兜底）。spec 一经 registered 不可改——改 = 新 paper_id。
+2. **启动**（`POST .../start`）：runner 端口未装配 ⇒ 503 `forward_paper_runner_unwired`（**fail-closed：不启动一个没人执行的 FP**）；未注册 ⇒ 404 `paper_not_found`；CAS `registered→running`（竞争/重复 ⇒ 409 `invalid_transition`）。
+3. **逐日**（`POST .../run-day`，body `{trading_day}`）：paper 必须 running（否则 409 `forward_paper_not_running`——**停止只触发一次**）；该日已有行 ⇒ 幂等读回（不重跑、不追加第二行）；否则调 runner 端口取当日行（失败 ⇒ 不落行：「跑失败」与「跑成功但无成交」可区分）→ 落 `run.forward_paper_runs`（`(paper_id, trading_day)` 主键幂等 upsert）。
+4. **停止条件评估**（只消费 runner 上报的 `metrics`，**本仓不重算策略指标**）：`max_drawdown` / `tracking_error` / `cost_drift` 比率类「超过阈值」、`data_gap_days` 天数类「达到阈值」；**缺测的指标如实不触发**并在判词里点名；`manual` / `max_calendar_days` 不由控制面评估。任一触发 ⇒ 当日行 `state=stopped`、`error_code=stop_condition`、`error_message` 点名 kind+threshold+实测值，paper CAS `running→stopped`，判词落 `state_reason`。
+5. **收尾**：`stopped/running → completed`（`POST .../complete`，actor 必填；`aborted` 不可 complete）；任意非终态 → `aborted`（`POST .../abort`，reason 必填，缺 ⇒ 400 `abort_reason_missing`，原因落 `state_reason` 留痕）；读面 `GET /api/forward-paper/{paper_id}` 返回 spec + 全部日循环行 + 当前态。
+
+**与 Shadow 分开**：FP 不读也不写影子车道（`POST /api/runs/shadow` 与影子证据是另一条线）；`baseline_ref` 只是坐标，不触发任何对照执行。
+
+**晋级接线（单向只读）**：promotion 通过 `ForwardPaperAdmission(definitionHash)` 查 FP 状态——`→forward_paper`：存在定义相符且 state ∈ {registered, running} 的 spec ⇒ 放行（否则 409 `forward_paper_spec_missing`）；`→champion_candidate` / `→frozen_champion`：FP 最新态 ∈ {completed, stopped} ⇒ 满足（落到既有 OOS + 复核判据），registered/running/aborted ⇒ 409 `forward_paper_not_finished`，无 spec ⇒ 原 `forward_paper_spec_missing`。**FP 的任何状态迁移都不写 promotion 账本、不自动晋级、不自动放量**——晋级只走 `POST /api/promotions/transitions`。
+
+**fail-closed 点位**：runner 未装配（`CORE_PAPER_URL` 空）⇒ Start/RunDay 503；runner 上游 5xx/网络 ⇒ 503 `forward_paper_runner_unavailable`、4xx ⇒ 502 `forward_paper_runner_rejected`（均不落行）；FP store 未装配 ⇒ 六条路由不注册（不给假读面）。
+
+**不变量**：spec registered 后不可变（指纹即身份）；run 行只追加式 upsert（同日幂等）；停止条件只消费 runner 上报值；FP 与 Shadow 零交集；FP 状态机与 promotion 账本之间只有只读探针一条边。

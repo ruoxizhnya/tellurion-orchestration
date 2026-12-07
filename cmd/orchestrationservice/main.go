@@ -3,7 +3,8 @@
 // 今天它做的五件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
 // 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 + research 7
-// = 29 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
+// + M2 T2 报告证据 3 + bundle 1 + 晋级账本 3 + M2 T7 FP 控制面 6
+// = 44 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
 // → 技能宿主 loop + （可选）技能调度触发（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
@@ -13,8 +14,11 @@
 //   - 技能宿主不是第二个引擎：它只把技能行上的**锁定参数原字节**与调用方给的
 //     回测请求体拼起来，打 core 的 `POST /api/backtest`（ADR 0005）。未配置
 //     `CORE_BACKTEST_URL` ⇒ 技能行只入队、不执行（fail-closed，不静默假装跑过）。
+//   - 不执行 FP 日循环：runner 本体归 core T8 的 `cmd/paperday`；`CORE_PAPER_URL`
+//     未配置 ⇒ FP 的 Start/RunDay 503 `forward_paper_runner_unwired`（fail-closed，
+//     不启动一个没人执行的 FP）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 29 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 44 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -40,11 +44,14 @@ import (
 	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/coreskill"
 	"tellurion-orchestration/internal/correlation"
+	"tellurion-orchestration/internal/evidencebundle"
+	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/httpapi"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
+	"tellurion-orchestration/internal/strategyclient"
 )
 
 // Deps 是装配点的依赖，字段一律用**接口类型**：写成具体类型会让
@@ -75,22 +82,36 @@ type Deps struct {
 	// nil = 未配置 core 读面 ⇒ 生产端点不注册、结论固定 inconclusive
 	//（`trade_count_unavailable` / `oos_evidence_absent`），不伪造「已验证」。
 	ResearchOOS research.OOSProducer
+
+	// V3 M2 T7：strategy 定义读面（bundle 的 `strategy_identity`）。
+	// nil = STRATEGY_SERVICE_URL 未配置 ⇒ bundle 如实
+	// `unavailable + definition_reader_unwired`，不伪造 present。
+	DefinitionReader evidencebundle.DefinitionReader
+
+	// V3 M2 T7：ForwardPaper 控制面。FPStore 随启动迁移恒装配（两张表都在
+	// queue/ddl.go）；FPRunner nil = CORE_PAPER_URL 未配置 ⇒ Start/RunDay
+	// 503 `forward_paper_runner_unwired`（fail-closed，日循环本体归 core T8）。
+	FPStore  forwardpaper.Store
+	FPRunner forwardpaper.Runner
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
 var (
-	_ queue.JobQueue            = (*pgstore.Queue)(nil)
-	_ queue.KernelAwareJobQueue = (*pgstore.Queue)(nil)
-	_ queue.ParentChildLister   = (*pgstore.Queue)(nil)
-	_ queue.CacheCompleter      = (*pgstore.Queue)(nil)
-	_ queue.ParentStore         = (*pgstore.Parents)(nil)
-	_ queue.WorkerRegistry      = (*pgstore.Registry)(nil)
-	_ queue.WorkerReaper        = (*pgstore.Registry)(nil)
-	_ queue.ArtifactStore       = (*pgstore.Artifacts)(nil)
-	_ queue.EvidenceStore       = (*pgstore.Evidence)(nil)
-	_ queue.ReuseIndex          = (*pgstore.ReuseIndex)(nil)
-	_ queue.SkillJobStore       = (*pgstore.SkillJobs)(nil)
-	_ research.Store            = (*pgstore.Research)(nil)
+	_ queue.JobQueue                  = (*pgstore.Queue)(nil)
+	_ queue.KernelAwareJobQueue       = (*pgstore.Queue)(nil)
+	_ queue.ParentChildLister         = (*pgstore.Queue)(nil)
+	_ queue.CacheCompleter            = (*pgstore.Queue)(nil)
+	_ queue.ParentStore               = (*pgstore.Parents)(nil)
+	_ queue.WorkerRegistry            = (*pgstore.Registry)(nil)
+	_ queue.WorkerReaper              = (*pgstore.Registry)(nil)
+	_ queue.ArtifactStore             = (*pgstore.Artifacts)(nil)
+	_ queue.EvidenceStore             = (*pgstore.Evidence)(nil)
+	_ queue.ReuseIndex                = (*pgstore.ReuseIndex)(nil)
+	_ queue.SkillJobStore             = (*pgstore.SkillJobs)(nil)
+	_ research.Store                  = (*pgstore.Research)(nil)
+	_ forwardpaper.Store              = (*pgstore.ForwardPaper)(nil)
+	_ forwardpaper.Runner             = (*forwardpaper.HTTPRunner)(nil)
+	_ evidencebundle.DefinitionReader = (*strategyclient.HTTPDefinitionReader)(nil)
 )
 
 func main() {
@@ -129,6 +150,14 @@ func run() error {
 		coreBacktestURL = flag.String("core-backtest-url", os.Getenv("CORE_BACKTEST_URL"),
 			"core 分析服务基地址：回测入口（/api/backtest）+ 窗口锁签发（/api/walkforward/window-lock）；"+
 				"空 = 不装配技能提交面、不启动技能宿主，且 walk-forward 提交 503 window_lock_unavailable")
+		corePaperURL = flag.String("core-paper-url", os.Getenv("CORE_PAPER_URL"),
+			"core paper 日循环基地址（V3 M2 T8 的 cmd/paperday，/api/paper/run-day）；"+
+				"空 = runner 不装配，FP 的 Start/RunDay 503 forward_paper_runner_unwired（fail-closed）")
+		strategyURL = flag.String("strategy-url", os.Getenv("STRATEGY_SERVICE_URL"),
+			"strategy 服务基地址（V3 M2 T4，/api/strategy-definitions/...）；"+
+				"空 = 定义读面不装配，bundle 的 strategy_identity 如实 definition_reader_unwired")
+		strategyToken = flag.String("strategy-token", envFirst("STRATEGY_SERVICE_TOKEN", "SERVICE_TOKEN"),
+			"调用 strategy 的 service 凭证（空 = 不带 Authorization）")
 		coreToken = flag.String("core-token", envFirst("CORE_SERVICE_TOKEN", "SERVICE_TOKEN"),
 			"调用 core 的 service 凭证（空 = 不带 Authorization）")
 		skillEvery = flag.Duration("skill-interval", time.Second,
@@ -257,6 +286,34 @@ func run() error {
 			return fmt.Errorf("research oos producer: %w", err)
 		}
 		deps.ResearchOOS = collector
+	}
+
+	// V3 M2 T7：strategy 定义读面接线（T2 留的 DefinitionReader 端口）。
+	// STRATEGY_SERVICE_URL 空 ⇒ reader 为 nil + 日志：bundle 如实
+	// `definition_reader_unwired`，不伪造 present。
+	if url := strings.TrimSpace(*strategyURL); url != "" {
+		reader, err := strategyclient.New(url, *strategyToken)
+		if err != nil {
+			return fmt.Errorf("strategy definition reader: %w", err)
+		}
+		deps.DefinitionReader = reader
+	} else {
+		log.Printf("orchestrationservice: STRATEGY_SERVICE_URL 未配置：bundle 的 strategy_identity 如实 definition_reader_unwired（不伪造 present）")
+	}
+
+	// V3 M2 T7：ForwardPaper 控制面。spec / run 两张表随启动迁移已建
+	// （queue/ddl.go 的 run.forward_paper_*），store 恒装配；runner 端口打
+	// `CORE_PAPER_URL`（日循环本体归 core T8 的 cmd/paperday），未配置 ⇒ nil，
+	// Start/RunDay 503 forward_paper_runner_unwired（fail-closed）。
+	deps.FPStore = store.ForwardPaper()
+	if url := strings.TrimSpace(*corePaperURL); url != "" {
+		runner, err := forwardpaper.NewHTTPRunner(url, *coreToken)
+		if err != nil {
+			return fmt.Errorf("forward paper runner: %w", err)
+		}
+		deps.FPRunner = runner
+	} else {
+		log.Printf("orchestrationservice: CORE_PAPER_URL 未配置：FP runner 不装配，Start/RunDay 503 forward_paper_runner_unwired（日循环本体归 core T8）")
 	}
 
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
@@ -488,11 +545,20 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	}
 	// V3 M2 T3：策略晋级账本。账本表随启动迁移已建（queue/ddl.go 的
 	// run.strategy_promotions / run.promotion_reviews），研究账本与证据门齐时
-	// 三条 promotions 路由注册；strategy 定义读面（T4）未接入不影响迁移门禁
-	// （bundle 的 strategy_identity 如实 unavailable，champion 级会被该类挡住
-	// ——fail-closed 方向正确）。
+	// 三条 promotions 路由注册；FP 探针（T7）已装配时迁移门禁据此放行
+	// forward_paper / 判 champion_candidate 的 finished。
 	if deps.Store != nil {
 		opts = append(opts, httpapi.WithPromotionLedger(deps.Store.Promotion()))
+	}
+	// V3 M2 T7：ForwardPaper 控制面六条路由 + 晋级迁移的 FP 探针（同一实例，只读）。
+	// runner 未装配不影响注册：Start/RunDay 运行期 503（fail-closed），读面照常可用。
+	if deps.FPStore != nil {
+		opts = append(opts, httpapi.WithForwardPaper(deps.FPStore, deps.FPRunner))
+	}
+	// V3 M2 T7：strategy 定义读面（T2 留的端口）。nil 时不装配：
+	// bundle 如实 definition_reader_unwired。
+	if deps.DefinitionReader != nil {
+		opts = append(opts, httpapi.WithDefinitionReader(deps.DefinitionReader))
 	}
 	return opts
 }

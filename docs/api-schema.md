@@ -519,7 +519,16 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `stage_mismatch` | 409 | 晋级迁移：请求的 `from` 不等于账本派生的当前态（同内容历史行命中时是幂等 200，不是本码） | 读 `GET /api/promotions/{definition_hash}` 取当前态再重发 |
 | `skip_level` | 409 | 晋级迁移：目标既不是 `Next(from)` 也不是 `Prev(from)`（跳级 / 多级回退）；阶梯无破例 | 按相邻一步走；该级准入不齐就补证据 |
 | `missing_evidence` | 409 | 晋级迁移：目标阶段的准入行不齐；报文**逐项点名**缺什么（bundle 类目 / 账本载荷结论 / 复核账本声明） | 按点名补齐证据与复核声明后重试；不存在「默认允许」 |
-| `forward_paper_spec_missing` | 409 | 晋级迁移：`→ forward_paper` 的 FP spec 控制面未接入（T7 未施工），fail-closed 不放行占位 | 等 T7 施工后重试；不得绕道跳级（会被 `skip_level` 拒） |
+| `forward_paper_spec_missing` | 409 | 晋级迁移：`→ forward_paper` 查不到 definition_hash 相符且 state ∈ {registered, running} 的 FP spec（或 FP 控制面未接线，T7）；`→ champion_candidate` 无该定义的 FP spec | 先走 FP 控制面注册预注册 spec（§13）再重试；不得绕道跳级（会被 `skip_level` 拒） |
+| `forward_paper_not_finished` | 409 | 晋级迁移：`→ champion_candidate` 时 FP 最新态未终结（registered/running 未完成；aborted 是中止，不得据此晋级）（M2 T7） | 等 FP 完成（completed）或按预注册停止（stopped）再重试；状态见 `GET /api/forward-paper/{paper_id}` |
+| `paper_id_conflict` | 409 | FP spec 登记：同 `paper_id` 不同载荷（spec 一经 registered 不可改，改 = 新 paper_id，M2 T7） | 换新 paper_id 重发；不得复用旧身份换内容 |
+| `spec_hash_conflict` | 409 | FP spec 登记：同 spec_hash 不同 paper_id（同一份预注册指纹只能有一个身份，M2 T7） | 确认是否重复提交；换内容 = 换指纹 = 新身份 |
+| `paper_not_found` | 404 | FP 读面 / start / run-day / complete / abort 查无此 paper（M2 T7） | 核对 paper_id；先 `POST /api/forward-paper/specs` 注册 |
+| `forward_paper_not_running` | 409 | FP run-day 时 paper 不在 running（含停止条件已触发后的重复执行：**停止只触发一次**，M2 T7） | 读当前态再决定；停止后的收尾走 complete / abort |
+| `forward_paper_runner_unwired` | 503 | FP start / run-day 时 runner 端口未装配（`CORE_PAPER_URL` 未配置，M2 T7，fail-closed：不启动一个没人执行的 FP） | 联系运维配置 runner（日循环本体归 core T8）；不得绕过闸直接写库 |
+| `forward_paper_runner_unavailable` | 503 | FP run-day：runner 上游网络失败 / 5xx（不落行，M2 T7） | 退避重试；「跑失败」与「跑成功但无成交」可区分（失败日无行） |
+| `forward_paper_runner_rejected` | 502 | FP run-day：runner 上游 4xx / 响应不可解析（M2 T7） | 查 runner 侧日志；接线 / 口径问题，不是数据问题 |
+| `abort_reason_missing` | 400 | FP abort 缺 reason（「为什么中止」是审计事实，M2 T7） | 补 reason 重试 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -573,7 +582,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 38 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3）。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 44 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6）。
 - **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：
@@ -706,6 +715,29 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 2. **准入读账本载荷**：bundle 条目只带坐标；`batch_event_diff` 的结论闭集（`consistent` / `inconsistent_attributed`，`inconclusive` 可入账不得晋级）、`shadow_comparison` 的 `basis=out_of_sample && complete && metrics_failed=0`、`oos` 的 `passed` 都从 `run.run_evidence` 最新行解出；复核账本（`run.promotion_reviews`）每身份最新声明参与 `independently_challenged` / `champion_candidate` / `frozen_champion` 判定。缺一即拒 409 `missing_evidence`，报文逐项点名。
 3. **C-3 / C-4**：`event_validated` 的迁移行 reason 固定追加 `event_kernel=absent`（装配层一致性结论，不宣称事件权威）；角色分离（同人不得占 investment reviewer / technical reviewer / approver 两个身份）破例必须**有限期**（reason + expires_at，过期即拒，沿用 `domain.SignOff` 口径）且例外事实落账留痕（`exception_reason` / `exception_expires_at`）；`agent:` 身份不得签 `approved`。
 
-**不可达级（fail-closed）**：`forward_paper` 的 FP spec 控制面未接入（T7 未施工）⇒ 恒 409 `forward_paper_spec_missing`，**不得**放行占位；`champion_candidate` / `frozen_champion` 只能经相邻一步到达，因此在 T7 施工前整条链停在 `shadow`。frozen_champion 的回退必须在 reason 里带解冻审计坐标（`scheme://`）；解冻执行归 strategy（T4），本仓只留痕。
+**不可达级（T7 施工后的现状，2026-12-07）**：`forward_paper` 与 `champion_candidate` 的 FP 判据已接入 T7 控制面（见 §13）——FP 控制面未接线、或查不到 definition_hash 相符且 state ∈ {registered, running} 的 spec 时，`forward_paper` 恒 409 `forward_paper_spec_missing`；FP 最新态未终结（registered/running/aborted）时 `champion_candidate` 409 `forward_paper_not_finished`。frozen_champion 的回退必须在 reason 里带解冻审计坐标（`scheme://`）；解冻执行归 strategy（T4），本仓只留痕。
 
 **装配边界**：三条路由只在「研究账本 + 证据门 + 晋级账本」三件装配齐时注册（同 T2 风格）——迁移门禁聚 EvidenceBundle，少一半装配就会把「读不到」伪装成「没有证据」。strategy 定义读面（T4）未接入不影响前五级迁移（bundle 的 `strategy_identity` 如实 `unavailable`），但 champion 级的 `coverage != unavailable` 判据会被该类挡住（fail-closed 方向正确）。
+
+## 13. ForwardPaper 控制面（V3 M2 T7，2026-12-07）
+
+> 形状归 **`tellurion-contracts/forwardpaper`（`v0.28.0`）**：预注册 spec 的 wire 形状与指纹（`ComputeSpecHash`，域标签 `tellurion.forwardpaper.spec/v1`）、停止条件六值闭集与日循环行的 `Validate` 全部调用契约实现，本仓只做控制面（C-5：**日循环 runner 本体归 core T8 的 `cmd/paperday`**；本仓留 `Runner` 端口 + `HTTPRunner` 客户端）。全部路由 `service` 角色。生命周期与 fail-closed 流向见 [`dataflow.md`](dataflow.md) §13。
+
+| 方法 / 路径 | 用途 | 状态码 |
+|---|---|---|
+| `POST /api/forward-paper/specs` | 登记一份预注册 spec（body = Spec JSON；`spec_hash` 由服务端复算，调用方传值不一致即 400） | 201 新建 / 200 幂等（同 paper_id 同载荷）/ 400 `invalid_params`（形状 / 停止条件）/ 409 `paper_id_conflict`、`spec_hash_conflict` |
+| `POST /api/forward-paper/{paper_id}/start` | `registered → running`（body `{actor}`） | 200 `{paper_id, state:"running"}` / 400 `invalid_params` / 404 `paper_not_found` / **503 `forward_paper_runner_unwired`（runner 未装配，fail-closed）** / 409 `invalid_transition` |
+| `POST /api/forward-paper/{paper_id}/run-day` | 执行一个交易日（body `{trading_day:"YYYY-MM-DD"}`；幂等：该日已有行 ⇒ 200 读回） | 201 新日行 / 200 幂等读回 / 400 `invalid_params` / 404 `paper_not_found` / 409 `forward_paper_not_running`、`invalid_transition` / 503 `forward_paper_runner_unwired`、`forward_paper_runner_unavailable` / 502 `forward_paper_runner_rejected` |
+| `POST /api/forward-paper/{paper_id}/complete` | `stopped / running → completed`（body `{actor}`） | 200 `{paper_id, state:"completed"}` / 400 `invalid_params` / 404 / 409 `invalid_transition`（aborted / registered 不可 complete） |
+| `POST /api/forward-paper/{paper_id}/abort` | 任意非终态 → `aborted`（body `{actor, reason}`；reason 必填） | 200 `{paper_id, state:"aborted"}` / **400 `abort_reason_missing`** / 400 `invalid_params` / 404 / 409 `invalid_transition`（终态不可中止） |
+| `GET /api/forward-paper/{paper_id}` | 读面：spec + 全部日循环行 + 当前态（含 `state_reason` 留痕） | 200 / 404 `paper_not_found` |
+
+**停止条件评估（只消费 runner 上报值，本仓不重算策略指标）**：`max_drawdown` / `tracking_error` / `cost_drift` 比率类**超过**阈值即触发、`data_gap_days` 天数类**达到**阈值即触发；缺测的指标**如实不触发**并在判词点名；`manual`（人工停止，无阈值）与 `max_calendar_days`（由 runner 侧按 end_date 自然停）不由控制面评估。任一触发 ⇒ 当日行 `state=stopped` + `error_code=stop_condition` + `error_message` 点名 kind+threshold+实测值，paper `running→stopped`（**停止只触发一次**：stopped 后再 run-day ⇒ 409 `forward_paper_not_running`）。
+
+**runner 端口的 wire（T8 落地侧）**：`HTTPRunner` 打 `POST {CORE_PAPER_URL}/api/paper/run-day`，body `{"spec": {…预注册 Spec 原文…}, "trading_day": "YYYY-MM-DD"}`，200 响应 = contracts RunRecord 字段 + `metrics` 对象（停止条件的唯一输入）。spec 原文由控制面下发（core 不持有 spec store）；runner 5xx/网络 ⇒ 503 `forward_paper_runner_unavailable`、4xx/解析失败 ⇒ 502 `forward_paper_runner_rejected`，均**不落行**。
+
+**晋级接线（单向只读）**：promotion 通过 `ForwardPaperAdmission(definitionHash)` 查 FP——`→forward_paper`：存在定义相符且 state ∈ {registered, running} 的 spec ⇒ 放行；`→champion_candidate` / `→frozen_champion`：FP 最新态 ∈ {completed, stopped} ⇒ 满足。**FP 的任何状态迁移都不写 promotion 账本**（不自动晋级、不自动放量）。
+
+**装配边界**：六条路由只在 FP store 装配时注册（`pgstore.Store.ForwardPaper()` 恒装配，两张表随启动迁移建）；runner 由 `CORE_PAPER_URL` 决定（未配 ⇒ Start/RunDay 503，读面照常可用）。strategy 定义读面（T2 留的 `DefinitionReader` 端口）由 `STRATEGY_SERVICE_URL` 接线（`internal/strategyclient` 打 T4 的 `GET /api/strategy-definitions/{strategy_id}?definition_hash=...`，200 且身份逐字相等才返回；否则 error ⇒ bundle 如实 unavailable，不降级 absent）；未配置 ⇒ bundle 如实 `definition_reader_unwired`。
+
+**FP 与 Shadow 分开**：这组端点不读也不写影子车道；`baseline_ref` 只是坐标，不触发任何对照执行。

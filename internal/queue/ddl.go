@@ -688,6 +688,65 @@ var migrations = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS promotion_reviews_definition_idx
 		ON run.promotion_reviews (definition_hash, chain, role, id DESC)`,
+
+	// ── 2026-12-07 V3.0 M2 T7：ForwardPaper 控制面（两张表）━━━━━━━━━━━━━━━━━━━
+	//
+	// 纪律（设计 v3-0-m2-implementation-design §2 C-5 / §3.4 / §6）：**控制面归
+	// orchestration，日循环 runner 本体归 core（T8）**。本仓只记 spec 与逐日行，
+	// 不重算任何策略指标——停止条件评估只消费 runner 上报的 metrics。
+	//
+	// `forward_paper_specs`：spec 一经 registered 不可改（改 = 新 paper_id）；
+	// `spec_hash` 由 contracts `forwardpaper.Spec.ComputeSpecHash` 派生（唯一索引
+	// 兜「同指纹不同 paper_id」冲突），`paper_id` 主键兜「同 id 不同载荷」冲突。
+	// `state` 是**物化的**五态（与晋级账本的「派生不物化」相反：FP 是运行态，
+	// 不是审计流水），迁移 registered→running→(stop)→stopped→completed/aborted
+	// 由服务层 CAS 判定。
+	//
+	// `state_reason`（施工单列清单之外的**唯一追加列**，2026-12-07 T7）：终态 /
+	// 中止必须留下「谁、为什么」——Abort 的 reason 必填却无处可落就是审计谎言；
+	// 停止条件触发时点名 kind+threshold+实测值。可空，registered 行为 NULL。
+	`CREATE TABLE IF NOT EXISTS run.forward_paper_specs (
+		paper_id        TEXT PRIMARY KEY,
+		definition_hash CHAR(64) NOT NULL,
+		protocol_ref    TEXT NOT NULL,
+		account_id      TEXT NOT NULL,
+		universe_ref    TEXT NOT NULL,
+		start_date      DATE NOT NULL,
+		end_date        DATE NOT NULL,
+		calendar_ref    TEXT NOT NULL,
+		cost_model_ref  TEXT NOT NULL,
+		risk_policy_ref TEXT NOT NULL,
+		baseline_ref    TEXT NOT NULL,
+		stop_conditions JSONB NOT NULL,
+		registered_by   TEXT NOT NULL,
+		registered_at   TIMESTAMPTZ NOT NULL,
+		spec_hash       CHAR(64) NOT NULL UNIQUE,
+		state           TEXT NOT NULL DEFAULT 'registered'
+		                CHECK (state IN ('registered','running','stopped','completed','aborted')),
+		state_reason    TEXT
+	)`,
+	// 晋级门禁按定义身份查 FP spec（→forward_paper / →champion_candidate 的准入判据）。
+	`CREATE INDEX IF NOT EXISTS forward_paper_specs_definition_idx
+		ON run.forward_paper_specs (definition_hash, registered_at DESC)`,
+
+	// `forward_paper_runs`：逐日一行，`(paper_id, trading_day)` 主键 = 幂等键
+	// （同日重复 RunDay 读回既有行，不追加、不重跑）。行只追加式 upsert：
+	// 已有行永不覆盖。`metrics` 是 runner 上报的原始数值（停止条件评估的唯一
+	// 消费来源，本仓不重算）；与影子车道彻底分开——不读也不写影子面。
+	`CREATE TABLE IF NOT EXISTS run.forward_paper_runs (
+		paper_id      TEXT NOT NULL REFERENCES run.forward_paper_specs (paper_id),
+		trading_day   DATE NOT NULL,
+		state         TEXT NOT NULL
+		              CHECK (state IN ('registered','running','stopped','completed','aborted')),
+		run_id        TEXT,
+		decision_id   TEXT,
+		filled        INT NOT NULL DEFAULT 0,
+		error_code    TEXT,
+		error_message TEXT,
+		metrics       JSONB,
+		created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+		PRIMARY KEY (paper_id, trading_day)
+	)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

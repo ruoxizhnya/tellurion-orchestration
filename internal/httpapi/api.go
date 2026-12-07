@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tellurion-orchestration/internal/evidencebundle"
+	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/promotion"
@@ -65,7 +66,13 @@ type Server struct {
 	promotionStore promotion.Store
 	promo          *promotion.Service
 	rsvc           *research.Service
-	mux            *http.ServeMux
+	// V3 M2 T7：ForwardPaper 控制面（store 为 nil 时六条 forward-paper 路由不
+	// 注册）。fp 在 New 收尾构造；runner 为 nil 时 Start/RunDay 运行期 503
+	// `forward_paper_runner_unwired`（fail-closed）。
+	fpStore  forwardpaper.Store
+	fpRunner forwardpaper.Runner
+	fp       *forwardpaper.Service
+	mux      *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -254,6 +261,12 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.evidence != nil {
 		s.shadow = queue.NewShadowService(s.q, s.evidence)
 	}
+	// V3 M2 T7：ForwardPaper 控制面 service。store 装配才建（runner 可缺席，
+	// Start/RunDay 运行期 503）；晋级迁移的 FP 探针同一实例（只读）。
+	if s.fpStore != nil {
+		s.fp = forwardpaper.New(forwardpaper.Deps{Store: s.fpStore, Runner: s.fpRunner})
+		s.registerForwardPaperRoutes()
+	}
 	// V3 M0-01：协议主账的 service。submitter 复用父作业 service（切窗 / 窗锁都在
 	// 那里，本包不复制），parents / evidence / trades 复用已有装配项；任一项缺失时
 	// 该能力在运行期 fail-closed（replay 503 / 结论 environment_failed / inconclusive），
@@ -363,10 +376,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	// 注册：迁移门禁聚 bundle，bundle 聚 trial 与证据——少一件就是假读面。
 	if s.promotionStore != nil && s.researchStore != nil && s.evidence != nil {
 		s.promo = promotion.New(promotion.Deps{
-			Store:       s.promotionStore,
-			Research:    s.researchStore,
-			Evidence:    s.evidence,
-			Definitions: s.definitions,
+			Store:        s.promotionStore,
+			Research:     s.researchStore,
+			Evidence:     s.evidence,
+			Definitions:  s.definitions,
+			ForwardPaper: s.fp,
 		})
 		s.mux.HandleFunc("POST /api/promotions/reviews", s.guarded(s.recordPromotionReview))
 		s.mux.HandleFunc("POST /api/promotions/transitions", s.guarded(s.applyPromotionTransition))
@@ -676,6 +690,32 @@ func classify(err error) (int, string) {
 		return http.StatusConflict, "missing_evidence"
 	case errors.Is(err, promotion.ErrForwardPaperSpecMissing):
 		return http.StatusConflict, "forward_paper_spec_missing"
+	case errors.Is(err, promotion.ErrForwardPaperNotFinished):
+		return http.StatusConflict, "forward_paper_not_finished"
+	// V3 M2 T7：ForwardPaper 控制面的具名错误（词表见 docs/api-schema.md §13）。
+	// 顺序在通用兜底之前：这些哨兵是对外承诺的 code。
+	case errors.Is(err, forwardpaper.ErrPaperIDConflict):
+		return http.StatusConflict, "paper_id_conflict"
+	case errors.Is(err, forwardpaper.ErrSpecHashConflict):
+		return http.StatusConflict, "spec_hash_conflict"
+	case errors.Is(err, forwardpaper.ErrPaperNotFound):
+		return http.StatusNotFound, "paper_not_found"
+	case errors.Is(err, forwardpaper.ErrNotRunning):
+		return http.StatusConflict, "forward_paper_not_running"
+	case errors.Is(err, forwardpaper.ErrRunnerUnwired):
+		// runner 端口未装配：不是调用方的请求错，也不能降级成「先跑起来再说」
+		// ——那等于启动一个没人执行的 FP。
+		return http.StatusServiceUnavailable, "forward_paper_runner_unwired"
+	case errors.Is(err, forwardpaper.ErrRunnerUnavailable):
+		return http.StatusServiceUnavailable, "forward_paper_runner_unavailable"
+	case errors.Is(err, forwardpaper.ErrRunnerRejected):
+		return http.StatusBadGateway, "forward_paper_runner_rejected"
+	case errors.Is(err, forwardpaper.ErrAbortReasonMissing):
+		return http.StatusBadRequest, "abort_reason_missing"
+	case errors.Is(err, forwardpaper.ErrInvalidTransition):
+		return http.StatusConflict, "invalid_transition"
+	case errors.Is(err, forwardpaper.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, promotion.ErrConflict):
 		// 同 review_id / transition_hash 不同载荷：与队列幂等键同一档语义。
 		return http.StatusConflict, "idempotency_conflict"

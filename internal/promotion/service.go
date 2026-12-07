@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ruoxizhnya/tellurion-contracts/evidence"
+	cfp "github.com/ruoxizhnya/tellurion-contracts/forwardpaper"
 	cp "github.com/ruoxizhnya/tellurion-contracts/promotion"
 	rv "github.com/ruoxizhnya/tellurion-contracts/review"
 
@@ -36,13 +37,26 @@ import (
 	"tellurion-orchestration/internal/research"
 )
 
+// ForwardPaperProbe 是 T7 的 ForwardPaper 控制面**只读探针**（V3 M2 T7 接线）。
+// 实现方是 forwardpaper.Service；promotion 通过它读 FP 状态，绝不经它写任何东西
+// （不自动晋级、不自动放量）。
+type ForwardPaperProbe interface {
+	// ForwardPaperAdmission 返回该定义的 FP 准入结论：
+	//   - active：存在 definition_hash 相符且 state ∈ {registered, running} 的 spec；
+	//   - latest：该定义最新 spec 的状态（"" = 无 spec）。
+	ForwardPaperAdmission(ctx context.Context, definitionHash string) (active bool, latest cfp.State, err error)
+}
+
 // Deps 是服务所需的端口。Store / Research / Evidence 必填；Definitions 是 strategy
-// 定义读面（bundle 的 strategy_identity；nil = 该类如实 unavailable）。
+// 定义读面（bundle 的 strategy_identity；nil = 该类如实 unavailable）；
+// ForwardPaper 是 T7 的 FP 控制面探针（nil = →forward_paper 与 →champion_candidate
+// 恒 fail-closed `forward_paper_spec_missing`）。
 type Deps struct {
-	Store       Store
-	Research    research.Store
-	Evidence    queue.EvidenceStore
-	Definitions evidencebundle.DefinitionReader
+	Store        Store
+	Research     research.Store
+	Evidence     queue.EvidenceStore
+	Definitions  evidencebundle.DefinitionReader
+	ForwardPaper ForwardPaperProbe
 	// Now 是时钟（decided_at / 例外到期判定）；nil = time.Now。
 	Now func() time.Time
 }
@@ -53,6 +67,7 @@ type Service struct {
 	research    research.Store
 	evidence    queue.EvidenceStore
 	definitions evidencebundle.DefinitionReader
+	fp          ForwardPaperProbe
 	now         func() time.Time
 }
 
@@ -67,6 +82,7 @@ func New(deps Deps) *Service {
 		research:    deps.Research,
 		evidence:    deps.Evidence,
 		definitions: deps.Definitions,
+		fp:          deps.ForwardPaper,
 		now:         now,
 	}
 }
@@ -380,7 +396,8 @@ func (s *Service) ready() error {
 }
 
 // admission 汇总目标阶段的准入缺口（逐项点名；缺一即拒）。
-// fpMissing = true 表示该级依赖 T7 的 FP 接入，必须 fail-closed。
+// fpMissing = true 表示该级依赖 T7 的 FP 接入而当前查不到相符 spec（或控制面
+// 未接线），必须 fail-closed 409 `forward_paper_spec_missing`。
 func (s *Service) admission(ctx context.Context, req TransitionRequest, bundle appliedBundle) (missing []string, fpMissing bool, err error) {
 	switch req.To {
 	case cp.StageResearchReady:
@@ -388,8 +405,30 @@ func (s *Service) admission(ctx context.Context, req TransitionRequest, bundle a
 		// 在 Build 内完成），无额外缺口。
 		return nil, false, nil
 	case cp.StageForwardPaper:
-		// FP spec 未接入（T7 未施工）：fail-closed，不得放行占位。
+		// T7 准入：查 FP spec store，存在 definition_hash 相符且
+		// state ∈ {registered, running} 的 spec ⇒ 放行；查不到（或控制面未接线）
+		// ⇒ 保留原 409 `forward_paper_spec_missing`（fail-closed，不放行占位）。
+		if s.fp == nil {
+			return nil, true, nil
+		}
+		active, _, err := s.fp.ForwardPaperAdmission(ctx, req.DefinitionHash)
+		if err != nil {
+			return nil, false, fmt.Errorf("forward_paper：FP 控制面读不到（fail-closed，不降级放行）：%w", err)
+		}
+		if active {
+			return nil, false, nil
+		}
 		return nil, true, nil
+	}
+
+	// T7 准入（champion_candidate）：FP 最新态 ∈ {completed, stopped} ⇒ 满足；
+	// registered / running / aborted ⇒ 409 `forward_paper_not_finished`；无 spec
+	//（或控制面未接线）⇒ 原 `forward_paper_spec_missing`。frozen_champion 与
+	// champion_candidate 同判据链（它只能由 champion_candidate 相邻一步到达）。
+	if req.To == cp.StageChampionCandidate || req.To == cp.StageFrozenChampion {
+		if err := s.requireFPFinished(ctx, req.DefinitionHash); err != nil {
+			return nil, false, err
+		}
 	}
 
 	rows, rowErr := s.ledgerRows(ctx, bundle)
@@ -417,6 +456,29 @@ func (s *Service) admission(ctx context.Context, req TransitionRequest, bundle a
 	default:
 		return nil, false, fmt.Errorf("%w: 阶段 %s 没有登记准入判据（fail-closed）", ErrInvalidRequest, req.To)
 	}
+}
+
+// requireFPFinished 是 →champion_candidate / →frozen_champion 的 FP 判据
+// （V3 M2 T7 接线；设计 §3.2「FP 完成或按预注册条件停止」）。
+func (s *Service) requireFPFinished(ctx context.Context, definitionHash string) error {
+	if s.fp == nil {
+		return fmt.Errorf("%w: FP 控制面未接线（champion_candidate 需要 FP 完成或按预注册停止的证明）",
+			ErrForwardPaperSpecMissing)
+	}
+	_, latest, err := s.fp.ForwardPaperAdmission(ctx, definitionHash)
+	if err != nil {
+		return fmt.Errorf("champion_candidate：FP 控制面读不到（fail-closed，不降级放行）：%w", err)
+	}
+	switch latest {
+	case "":
+		return fmt.Errorf("%w: 该定义没有 FP spec（先晋级 forward_paper 并注册预注册 spec）",
+			ErrForwardPaperSpecMissing)
+	case cfp.StateRegistered, cfp.StateRunning, cfp.StateAborted:
+		return fmt.Errorf("%w: FP 最新态是 %s（registered/running 未完成；aborted 是中止，不得据此晋级）",
+			ErrForwardPaperNotFinished, latest)
+	}
+	// completed / stopped ⇒ FP 判据满足，落到既有 OOS + 复核判据。
+	return nil
 }
 
 // missingEventValidated：diff 结论必须在 {consistent, inconsistent_attributed}

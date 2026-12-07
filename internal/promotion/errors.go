@@ -36,9 +36,15 @@ var ErrSkipLevel = errors.New("promotion: skip level")
 // ——409 `missing_evidence`。不存在「默认允许」。
 var ErrMissingEvidence = errors.New("promotion: missing evidence")
 
-// ErrForwardPaperSpecMissing：→ forward_paper 的准入依赖 T7 的 FP spec 接入，
-// 未接入即 fail-closed 拒绝（不得放行占位）——409 `forward_paper_spec_missing`。
+// ErrForwardPaperSpecMissing：→ forward_paper 的准入查不到 definition_hash 相符
+// 且 state ∈ {registered, running} 的 FP spec（或 FP 控制面未接线）——fail-closed
+// 拒绝（不得放行占位）——409 `forward_paper_spec_missing`。
 var ErrForwardPaperSpecMissing = errors.New("promotion: forward paper spec missing")
+
+// ErrForwardPaperNotFinished：→ champion_candidate 时该定义的 FP 最新态未终结
+// （registered / running 未完成；aborted 是中止、不得据此晋级）。完成（completed）
+// 或按预注册停止（stopped）才算 finished —— 409 `forward_paper_not_finished`。
+var ErrForwardPaperNotFinished = errors.New("promotion: forward paper not finished")
 
 // ErrConflict 是账本层的身份冲突：同 review_id 不同载荷（内容派生身份不允许
 // 「换内容重用身份」）——409 `idempotency_conflict`（与队列幂等键同一档语义）。

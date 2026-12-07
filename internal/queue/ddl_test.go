@@ -14,9 +14,11 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatalf("first statement must create the run schema, got %q", stmts[0])
 	}
 
-	// 十四张表（docs/db-schema.md §1；research_specs / research_protocols /
+	// 十六张表（docs/db-schema.md §1；research_specs / research_protocols /
 	// research_trials 是 V3 M0-01 协议主账新增，strategy_promotions /
-	// promotion_reviews 是 V3 M2 T3 晋级账本新增）：少一张就是没落地，多一张要走 ADR。
+	// promotion_reviews 是 V3 M2 T3 晋级账本新增，forward_paper_specs /
+	// forward_paper_runs 是 V3 M2 T7 FP 控制面新增）：少一张就是没落地，
+	// 多一张要走 ADR。
 	want := []string{
 		"run.backtest_jobs",
 		"run.run_artifacts",
@@ -32,6 +34,8 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		"run.research_trials",
 		"run.strategy_promotions",
 		"run.promotion_reviews",
+		"run.forward_paper_specs",
+		"run.forward_paper_runs",
 	}
 	joined := strings.Join(stmts, "\n")
 	for _, table := range want {

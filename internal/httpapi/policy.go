@@ -61,6 +61,14 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/promotions/reviews":          {Roles: []string{"service"}},
 	"POST /api/promotions/transitions":      {Roles: []string{"service"}},
 	"GET /api/promotions/{definition_hash}": {Roles: []string{"service"}},
+	// V3 M2 T7：ForwardPaper 控制面（预注册 / 启停 / 逐日 / 读面）。全部 service
+	// 角色（生产者 = FP 控制面调用方；消费者 = 晋级门禁与审计）。
+	"POST /api/forward-paper/specs":               {Roles: []string{"service"}},
+	"POST /api/forward-paper/{paper_id}/start":    {Roles: []string{"service"}},
+	"POST /api/forward-paper/{paper_id}/run-day":  {Roles: []string{"service"}},
+	"POST /api/forward-paper/{paper_id}/complete": {Roles: []string{"service"}},
+	"POST /api/forward-paper/{paper_id}/abort":    {Roles: []string{"service"}},
+	"GET /api/forward-paper/{paper_id}":           {Roles: []string{"service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

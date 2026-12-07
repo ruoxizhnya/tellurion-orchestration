@@ -19,6 +19,7 @@ var runTablesForFingerprint = []string{
 	"backtest_jobs", "run_artifacts", "batch_runs", "walk_forward_reports", "worker_registry", "parent_jobs",
 	"run_evidence", "evidence_attempts",
 	"strategy_promotions", "promotion_reviews",
+	"forward_paper_specs", "forward_paper_runs",
 }
 
 // TestPGMigrationsAreReplayable 同一 DSN 上跑两遍 Migrate，比对 schema 指纹：

@@ -65,12 +65,14 @@ func Setup(ctx context.Context, dsn string, wait time.Duration) (*Harness, error
 // Store 返回已建好表的 Store。
 func (h *Harness) Store() *pgstore.Store { return h.store }
 
-// Reset 清空 run schema 的全部十四张表。
+// Reset 清空 run schema 的全部十六张表。
 //
-// 一次列全十四张表：run_artifacts / run_evidence / evidence_attempts 对
-// backtest_jobs 有 FK、backtest_jobs.parent_job_id 对 parent_jobs 有 FK，只清父表
+// 一次列全十六张表：run_artifacts / run_evidence / evidence_attempts 对
+// backtest_jobs 有 FK、backtest_jobs.parent_job_id 对 parent_jobs 有 FK、
+// forward_paper_runs 对 forward_paper_specs 有 FK（V3 M2 T7），只清父表
 // 会被约束挡住。skill_jobs 是独立车道（无 FK），research_* 是协议主账、
-// strategy_promotions / promotion_reviews 是晋级账本（V3 M2 T3）——都是本仓的表，
+// strategy_promotions / promotion_reviews 是晋级账本（V3 M2 T3）、
+// forward_paper_* 是 FP 控制面（V3 M2 T7）——都是本仓的表，
 // 漏了任何一张用例之间都会互相看见。
 // 只能在持锁期间调用——否则会把别的测试进程的行一起清掉（本包存在的理由）。
 func (h *Harness) Reset(ctx context.Context) error {
@@ -78,7 +80,8 @@ func (h *Harness) Reset(ctx context.Context) error {
 		run.backtest_jobs, run.run_artifacts, run.run_evidence, run.evidence_attempts, run.batch_runs,
 		run.walk_forward_reports, run.worker_registry, run.parent_jobs, run.skill_jobs,
 		run.research_specs, run.research_protocols, run.research_trials,
-		run.strategy_promotions, run.promotion_reviews`)
+		run.strategy_promotions, run.promotion_reviews,
+		run.forward_paper_specs, run.forward_paper_runs`)
 	if err != nil {
 		return fmt.Errorf("testdb: truncate run schema: %w", err)
 	}

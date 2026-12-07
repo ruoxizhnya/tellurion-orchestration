@@ -13,6 +13,7 @@ package promotion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	cp "github.com/ruoxizhnya/tellurion-contracts/promotion"
 	rv "github.com/ruoxizhnya/tellurion-contracts/review"
 
+	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
 )
@@ -37,12 +39,14 @@ const (
 
 var baseTime = time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 
-// harness 是一张干净的账本 + 研究账本 + 证据账本 + 定义读面。
+// harness 是一张干净的账本 + 研究账本 + 证据账本 + 定义读面 + FP 控制面（T7 接线）。
 type harness struct {
 	svc  *Service
 	rs   *research.MemoryStore
 	ev   *queue.MemoryEvidence
 	st   *MemoryStore
+	fp   *forwardpaper.Service
+	fpst *forwardpaper.MemoryStore
 	run1 string
 	run2 string
 }
@@ -54,12 +58,15 @@ func newHarness(t *testing.T) *harness {
 	ev := queue.NewMemoryEvidence(m, queue.MemoryOptions{Now: clock})
 	rs := research.NewMemoryStore()
 	st := NewMemoryStore(MemoryOptions{Now: clock})
+	fpst := forwardpaper.NewMemoryStore()
+	fp := forwardpaper.New(forwardpaper.Deps{Store: fpst, Runner: &stubFPRunner{}})
 	svc := New(Deps{
-		Store:       st,
-		Research:    rs,
-		Evidence:    ev,
-		Definitions: stubReader{},
-		Now:         clock,
+		Store:        st,
+		Research:     rs,
+		Evidence:     ev,
+		Definitions:  stubReader{},
+		ForwardPaper: fp,
+		Now:          clock,
 	})
 	if _, err := rs.SaveProtocol(context.Background(), research.StoredProtocol{
 		ProtocolID: "m2-promo", Version: "v1", ContentHash: protoHash,
@@ -70,7 +77,46 @@ func newHarness(t *testing.T) *harness {
 	run2 := submitRun(t, m, "promo-run-2")
 	bindTrial(t, rs, "t1", run1, def)
 	bindTrial(t, rs, "t2", run2, def)
-	return &harness{svc: svc, rs: rs, ev: ev, st: st, run1: run1, run2: run2}
+	return &harness{svc: svc, rs: rs, ev: ev, st: st, fp: fp, fpst: fpst, run1: run1, run2: run2}
+}
+
+// stubFPRunner 是 FP runner 的桩（Start 需要 runner 装配；日循环本体归 core T8）。
+type stubFPRunner struct{}
+
+func (stubFPRunner) RunDay(_ context.Context, _ forwardpaper.Spec, _ string) (forwardpaper.RunRecord, error) {
+	// 控制面会补齐 paper_id / trading_day / state（空态折成 running）。
+	return forwardpaper.RunRecord{}, nil
+}
+
+// registerFP 为 def 注册一份预注册 spec（T7 接线用例的种子；registered_at = baseTimeStr）。
+func registerFP(t *testing.T, h *harness, paperID string) {
+	t.Helper()
+	registerFPAt(t, h, paperID, baseTimeStr)
+}
+
+// registerFPAt 同上，但可指定 registered_at（它进 spec_hash，也是「最新 spec」的排序键）。
+func registerFPAt(t *testing.T, h *harness, paperID, registeredAt string) {
+	t.Helper()
+	spec, created, err := h.fp.RegisterSpec(context.Background(), forwardpaper.Spec{
+		PaperID:        paperID,
+		DefinitionHash: def,
+		ProtocolRef:    "research://protocol/m2-promo/v1@" + protoHash,
+		AccountID:      "paper-acct-test",
+		UniverseRef:    "universe://csi300/pit-v1",
+		StartDate:      "2026-12-08",
+		EndDate:        "2027-03-31",
+		CalendarRef:    "calendar://csi/ashare-v1",
+		CostModelRef:   "fees://ashare/default-v1",
+		RiskPolicyRef:  "risk://policy/default-v1",
+		BaselineRef:    "strategy://baseline/equal-weight-v1",
+		StopConditions: []forwardpaper.StopCondition{{Kind: forwardpaper.StopMaxDrawdown, Threshold: 0.2}},
+		RegisteredBy:   "carol.ops",
+		RegisteredAt:   registeredAt,
+	})
+	if err != nil || !created {
+		t.Fatalf("register FP spec %s: created=%v err=%v", paperID, created, err)
+	}
+	_ = spec
 }
 
 func submitRun(t *testing.T, m *queue.Memory, key string) string {
@@ -310,8 +356,15 @@ func TestChampionCandidateRejectsApproverSameAsReviewer(t *testing.T) {
 	saveRow(t, h, h.run1, queue.EvidenceKindShadowComparison, shadowBody(h.run1))
 	saveRow(t, h, h.run2, queue.EvidenceKindOOS, oosBody(h.run2, true))
 	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
-	// T7 未施工 ⇒ forward_paper 不可经真实链路到达；champion 准入用种子迁移行
-	// 制造当前态（T7 施工后这些种子会被真实链路取代，判据不变）。
+	// T7 接线后：champion_candidate 的 FP 判据要 FP 完成——注册一份 spec 并走完
+	// registered → running → completed（真实链路，不再种子）。
+	registerFP(t, h, "fp-champ")
+	if _, err := h.fp.Start(context.Background(), "fp-champ", "alice"); err != nil {
+		t.Fatalf("fp start: %v", err)
+	}
+	if _, err := h.fp.Complete(context.Background(), "fp-champ", "carol"); err != nil {
+		t.Fatalf("fp complete: %v", err)
+	}
 	seedTransition(t, h, cp.StageShadow, cp.StageForwardPaper)
 	// approver 与 investment reviewer 同人（alice）：直接入账种子行，绕过服务层
 	// 分离闸——模拟「历史遗留的同人声明」。
@@ -475,7 +528,92 @@ func TestForwardPaperFailsClosed(t *testing.T) {
 	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
 	_, _, err := h.svc.ApplyTransition(context.Background(), req(cp.StageShadow, cp.StageForwardPaper, "alice", "想进前瞻 paper"))
 	if err == nil || !strings.Contains(err.Error(), "forward_paper_spec_missing") && !strings.Contains(err.Error(), "FP spec") {
-		t.Fatalf("FP spec 未接入应 fail-closed，得到 %v", err)
+		t.Fatalf("无相符 FP spec 应 fail-closed，得到 %v", err)
+	}
+}
+
+// TestForwardPaperFailsClosedWhenUnwired：FP 控制面**未接线**（T7 装配缺席）时，
+// →forward_paper 恒 409 `forward_paper_spec_missing`——不放行占位。
+func TestForwardPaperFailsClosedWhenUnwired(t *testing.T) {
+	h := newHarness(t)
+	unwired := New(Deps{
+		Store:       h.st,
+		Research:    h.rs,
+		Evidence:    h.ev,
+		Definitions: stubReader{},
+		Now:         func() time.Time { return baseTime },
+	})
+	pathToChallenged(t, h)
+	saveRow(t, h, h.run1, queue.EvidenceKindShadowComparison, shadowBody(h.run1))
+	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
+	_, _, err := unwired.ApplyTransition(context.Background(), req(cp.StageShadow, cp.StageForwardPaper, "alice", "控制面没接线"))
+	if !errors.Is(err, ErrForwardPaperSpecMissing) {
+		t.Fatalf("FP 未接线应 fail-closed forward_paper_spec_missing，得到 %v", err)
+	}
+}
+
+// TestForwardPaperAdmitsActiveSpec（T7 接线判据 ①）：存在 definition_hash 相符且
+// state ∈ {registered, running} 的 spec ⇒ 放行。
+func TestForwardPaperAdmitsActiveSpec(t *testing.T) {
+	h := newHarness(t)
+	pathToChallenged(t, h)
+	saveRow(t, h, h.run1, queue.EvidenceKindShadowComparison, shadowBody(h.run1))
+	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
+	registerFP(t, h, "fp-active") // state = registered ⇒ active
+	_, created, err := h.svc.ApplyTransition(context.Background(), req(cp.StageShadow, cp.StageForwardPaper, "alice", "FP spec 已预注册"))
+	if err != nil || !created {
+		t.Fatalf("有 active FP spec 应放行：created=%v err=%v", created, err)
+	}
+	if stageOf(t, h) != cp.StageForwardPaper {
+		t.Fatalf("stage = %s, want forward_paper", stageOf(t, h))
+	}
+}
+
+// TestChampionCandidateRequiresFinishedFP（T7 接线判据 ②）：FP 最新态
+// registered / running ⇒ 409 `forward_paper_not_finished`；completed ⇒ 判据满足，
+// 落到既有 OOS + 复核判据（缺 approver ⇒ 点名 approver，不再点名 FP）。
+func TestChampionCandidateRequiresFinishedFP(t *testing.T) {
+	h := newHarness(t)
+	pathToChallenged(t, h)
+	saveRow(t, h, h.run1, queue.EvidenceKindShadowComparison, shadowBody(h.run1))
+	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
+	registerFP(t, h, "fp-running")
+	advance(t, h, cp.StageShadow, cp.StageForwardPaper)
+	if _, err := h.fp.Start(context.Background(), "fp-running", "alice"); err != nil {
+		t.Fatalf("fp start: %v", err)
+	}
+
+	// running ⇒ 未 finished，409 forward_paper_not_finished。
+	_, _, err := h.svc.ApplyTransition(context.Background(), req(cp.StageForwardPaper, cp.StageChampionCandidate, "alice", "FP 还在跑"))
+	if !errors.Is(err, ErrForwardPaperNotFinished) {
+		t.Fatalf("FP running 应 forward_paper_not_finished，得到 %v", err)
+	}
+
+	// aborted 同样不得晋级（中止不是完成）。
+	if _, err := h.fp.Abort(context.Background(), "fp-running", "alice", "定义缺陷"); err != nil {
+		t.Fatalf("fp abort: %v", err)
+	}
+	_, _, err = h.svc.ApplyTransition(context.Background(), req(cp.StageForwardPaper, cp.StageChampionCandidate, "alice", "FP 中止了"))
+	if !errors.Is(err, ErrForwardPaperNotFinished) {
+		t.Fatalf("FP aborted 应 forward_paper_not_finished，得到 %v", err)
+	}
+
+	// completed ⇒ FP 判据满足；此时既无 OOS 证据也无 approver，落到既有判据
+	// （点名 oos / approver，而不是 FP）。fp-done 的 registered_at 更晚 ⇒ 它是
+	// 「最新 spec」，completed 决定 latest。
+	registerFPAt(t, h, "fp-done", "2026-12-07T11:00:00Z")
+	if _, err := h.fp.Start(context.Background(), "fp-done", "alice"); err != nil {
+		t.Fatalf("fp start: %v", err)
+	}
+	if _, err := h.fp.Complete(context.Background(), "fp-done", "carol"); err != nil {
+		t.Fatalf("fp complete: %v", err)
+	}
+	_, _, err = h.svc.ApplyTransition(context.Background(), req(cp.StageForwardPaper, cp.StageChampionCandidate, "alice", "FP 完成"))
+	if err == nil || strings.Contains(err.Error(), "forward_paper") {
+		t.Fatalf("FP 完成后应落到既有判据（不得再报 FP 缺口），得到 %v", err)
+	}
+	if !strings.Contains(err.Error(), "oos") && !strings.Contains(err.Error(), "approver") {
+		t.Fatalf("应点名既有判据的缺口（oos / approver），得到 %v", err)
 	}
 }
 
@@ -523,6 +661,14 @@ func TestFrozenChampionRequiresChampionAdmission(t *testing.T) {
 		t.Fatalf("carol approver: %v", err)
 	}
 	advance(t, h, cp.StageIndependentlyChallenged, cp.StageShadow)
+	// T7 接线后：FP 判据（champion_candidate 与 frozen_champion 同链）要 FP 完成。
+	registerFP(t, h, "fp-frozen")
+	if _, err := h.fp.Start(context.Background(), "fp-frozen", "alice"); err != nil {
+		t.Fatalf("fp start: %v", err)
+	}
+	if _, err := h.fp.Complete(context.Background(), "fp-frozen", "carol"); err != nil {
+		t.Fatalf("fp complete: %v", err)
+	}
 	seedTransition(t, h, cp.StageShadow, cp.StageForwardPaper)
 	seedTransition(t, h, cp.StageForwardPaper, cp.StageChampionCandidate)
 	// frozen_champion 的准入 = champion 准入仍成立 + approver approved ⇒ 放行。
