@@ -70,6 +70,11 @@ type Deps struct {
 	ResearchResolver research.Resolver
 	ResearchCalendar research.CalendarSource
 	ResearchUniverse research.UniverseMemberResolver
+
+	// V3 M0-01 C3：OOS 证据的**生产者**（同时是成交数来源与 run 定位门）。
+	// nil = 未配置 core 读面 ⇒ 生产端点不注册、结论固定 inconclusive
+	//（`trade_count_unavailable` / `oos_evidence_absent`），不伪造「已验证」。
+	ResearchOOS research.OOSProducer
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -236,6 +241,22 @@ func run() error {
 	}
 	if calendar != nil {
 		deps.ResearchCalendar = calendar
+	}
+
+	// V3 M0-01 C3：OOS 证据生产者。读的是**同一个** core 分析服务（报告读面
+	// `/api/backtest/{id}/report` 与聚合 `/api/walkforward/metrics`），所以同样复用
+	// `CORE_BACKTEST_URL`，不多开第二个基地址开关。基地址空 ⇒ 不装配：生产端点
+	// 不注册、结论停在 inconclusive（读不到），绝不假装「已经跑过样本外」。
+	if url := strings.TrimSpace(*coreBacktestURL); url != "" {
+		core, err := research.NewHTTPCore(url, *coreToken)
+		if err != nil {
+			return fmt.Errorf("research core source: %w", err)
+		}
+		collector, err := research.NewOOSCollector(deps.Parents, jobs, core, deps.Evidence, deps.Artifacts)
+		if err != nil {
+			return fmt.Errorf("research oos producer: %w", err)
+		}
+		deps.ResearchOOS = collector
 	}
 
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
@@ -459,6 +480,10 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 		opts = append(opts, httpapi.WithResearch(deps.ResearchStore, deps.ResearchResolver, deps.ResearchCalendar))
 		if deps.ResearchUniverse != nil {
 			opts = append(opts, httpapi.WithResearchUniverseMembers(deps.ResearchUniverse))
+		}
+		if deps.ResearchOOS != nil {
+			// 生产者同时是成交数来源与 run 定位门（同一个采集器的三张脸）。
+			opts = append(opts, httpapi.WithResearchOOS(deps.ResearchOOS))
 		}
 	}
 	return opts

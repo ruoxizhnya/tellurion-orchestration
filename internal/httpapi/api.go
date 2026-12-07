@@ -54,6 +54,7 @@ type Server struct {
 	researchSubmitter research.WalkForwardSubmitter
 	researchTrades    research.TradeCountSource
 	researchUniverse  research.UniverseMemberResolver
+	researchOOS       research.OOSProducer
 	rsvc              *research.Service
 	mux               *http.ServeMux
 }
@@ -227,7 +228,7 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		if submitter == nil {
 			submitter = s.psvc
 		}
-		s.rsvc = research.New(s.researchStore, research.Options{
+		opts := research.Options{
 			Resolver:        s.researchResolver,
 			Submitter:       submitter,
 			Calendar:        s.researchCalendar,
@@ -235,7 +236,14 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 			Parents:         s.parentStore,
 			Evidence:        s.evidence,
 			Trades:          s.researchTrades,
-		})
+		}
+		// 回写腿同时是 locator：replay 只记父作业，结论要靠它把父作业折成
+		// 「哪条子 run 上的证据」。用可选接口断言而不是新增装配项——同一个
+		// 采集器装两遍只会让人以为有两个生产者。
+		if locator, ok := s.researchOOS.(research.OOSLocator); ok {
+			opts.OOSLocator = locator
+		}
+		s.rsvc = research.New(s.researchStore, opts)
 	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
@@ -296,6 +304,13 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		s.mux.HandleFunc("POST /api/research/protocols/{id}/{version}/replay", s.guarded(s.replayResearchProtocol))
 		s.mux.HandleFunc("GET /api/research/protocols/{id}/{version}/trials", s.guarded(s.listResearchTrials))
 		s.mux.HandleFunc("GET /api/research/trials/{trial_id}", s.guarded(s.getResearchTrial))
+		if s.researchOOS != nil {
+			// C3：OOS 证据的**生产者**端点（与既有 `POST /api/runs/jobs/{id}/oos-evidence`
+			// 的自报写入口并存，但这一条不接请求体：坐标全部来自父作业的锁 +
+			// core 的指标读面）。未装配生产者时不注册——注册一个永远 503 的端点
+			// 会让调用方把「没接 core」读成「证据还没产出」。
+			s.mux.HandleFunc("POST /api/research/trials/{trial_id}/oos-evidence", s.guarded(s.collectResearchOOSEvidence))
+		}
 	}
 	return s
 }
@@ -584,6 +599,24 @@ func classify(err error) (int, string) {
 		return http.StatusConflict, "universe_unavailable"
 	case errors.Is(err, research.ErrUniverseNotResearchOnly):
 		return http.StatusConflict, "universe_not_research_only"
+	// C3：OOS 证据生产者侧。core 读不到 / 拒绝是依赖面问题（503 / 502）；
+	// 「子 run 还没跑完」「锁没复判」「缺 version_hash」是状态问题（409）。
+	case errors.Is(err, research.ErrCoreUnavailable):
+		return http.StatusServiceUnavailable, "core_unavailable"
+	case errors.Is(err, research.ErrCoreRejected):
+		return http.StatusBadGateway, "core_rejected"
+	case errors.Is(err, research.ErrRunNotReady):
+		return http.StatusConflict, "run_not_ready"
+	case errors.Is(err, research.ErrRunNotFound):
+		return http.StatusConflict, "run_not_found"
+	case errors.Is(err, research.ErrReplayNotReady):
+		return http.StatusConflict, "replay_not_ready"
+	case errors.Is(err, research.ErrWindowLockIncomplete):
+		return http.StatusConflict, "window_lock_incomplete"
+	case errors.Is(err, research.ErrVersionHashUnavailable):
+		return http.StatusConflict, "version_hash_unavailable"
+	case errors.Is(err, research.ErrOOSProducerUnavailable):
+		return http.StatusServiceUnavailable, "oos_producer_unavailable"
 	case errors.Is(err, research.ErrInvalidInput):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, plan.ErrBudgetExceeded):

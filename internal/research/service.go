@@ -92,6 +92,13 @@ type Options struct {
 	Evidence queue.EvidenceStore
 	// Trades 是逐折成交数来源（nil ⇒ 结论 inconclusive：`trade_count_unavailable`）。
 	Trades TradeCountSource
+	// OOSLocator 按父作业定位承载 OOS 证据的 run（nil ⇒ 只能按 trial 行上的
+	// run_id / 调用方给的 run_id 定位；两者都空时结论为 inconclusive）。
+	//
+	// replay 只记父作业（trial 行不写 run_id），所以真实链路必须靠它把
+	// 「父作业」折成「哪条子 run 上的证据」。定位读失败 ⇒ environment_failed
+	// （优先级在证据缺失之前），定位不到 ⇒ inconclusive `oos_evidence_absent`。
+	OOSLocator OOSLocator
 }
 
 // Service 是协议主账的编排入口。
@@ -455,6 +462,21 @@ func (s *Service) Conclusion(ctx context.Context, trialID, runID string) (Conclu
 	// 依赖可用性优先：证据门未装配 / 账本读失败 ⇒ environment_failed。
 	if s.o.Evidence == nil {
 		conc.Status, conc.Reason = EnvironmentConclusion("evidence_store_unconfigured")
+		return conc, nil
+	}
+	// trial 行不写 run_id（replay 只知道父作业）：按父作业定位承载证据的子 run。
+	// 定位读失败是依赖故障（environment_failed，优先于证据缺失）；定位不到是
+	// 条目级 absent（inconclusive）。
+	if coordinate == "" && s.o.OOSLocator != nil {
+		found, err := s.o.OOSLocator.LocateOOSRun(ctx, latest.ParentJobID)
+		if err != nil {
+			conc.Status, conc.Reason = EnvironmentConclusion("evidence_ledger_unreachable")
+			return conc, nil
+		}
+		coordinate = strings.TrimSpace(found)
+	}
+	if coordinate == "" {
+		conc.Status, conc.Reason = StatusInconclusive, "oos_evidence_absent"
 		return conc, nil
 	}
 	rows, err := s.o.Evidence.ListEvidence(ctx, coordinate)

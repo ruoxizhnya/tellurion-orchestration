@@ -14,7 +14,9 @@ package httpapi
 // 身份、幂等、计数、结论映射全部在 internal/research。
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 
 	"tellurion-orchestration/internal/research"
 )
@@ -36,6 +38,25 @@ func WithResearchTrades(trades research.TradeCountSource) Option {
 // 缺省 fail-closed：replay 503 `universe_resolver_unavailable`。
 func WithResearchUniverseMembers(members research.UniverseMemberResolver) Option {
 	return func(s *Server) { s.researchUniverse = members }
+}
+
+// WithResearchOOS 装配 OOS 证据的**生产者**（C3）与结论侧的 run 定位门。
+//
+// 同一个采集器同时是 `research.TradeCountSource` / `research.OOSLocator` /
+// `research.OOSProducer`（见 `research.OOSCollector`）：装配它就一并接上
+// 「逐折成交数从 core 读」与「按父作业定位承载证据的 run」。未装配时
+// 结论固定为 inconclusive（`trade_count_unavailable` / `oos_evidence_absent`），
+// 且生产者端点不注册——不注册假端点。
+func WithResearchOOS(producer research.OOSProducer) Option {
+	return func(s *Server) {
+		if producer == nil {
+			return
+		}
+		s.researchOOS = producer
+		if trades, ok := producer.(research.TradeCountSource); ok {
+			s.researchTrades = trades
+		}
+	}
 }
 
 // ResearchOption 装配协议主账（store 非 nil 才注册这七条路由）。
@@ -283,4 +304,53 @@ func (s *Server) getResearchTrial(w http.ResponseWriter, r *http.Request) {
 		ProtocolRef: record.ProtocolRef, TrialID: record.TrialID,
 		Attempts: record.Attempts, Conclusion: conclusion,
 	})
+}
+
+// collectResearchOOSEvidence 见 docs/api-schema.md §9（OOS 证据的**生产**入口）。
+//
+// 与 `POST /api/runs/jobs/{id}/oos-evidence`（调用方自报）分工不同：这里**没有入参**，
+// 载荷的每一项都由生产者从既有坐标取——折边界取父记录上 core 签发的窗锁、逐窗四指标
+// 取 core 报告、`overall_pass` 取 core 的 metrics 响应、`candidate_version_hash` 取
+// `run.run_artifacts.version_hash`。调用方传任何字段都会被拒（400），因为那等于
+// 允许「自报一个样本外结论」。
+//
+// 主体坐标是路径里的 trial_id：取该 trial **最新 attempt** 的 `parent_job_id`
+// （重试后旧 attempt 的父作业仍可另行取证，但本端点只认最新一次执行）。
+// 201 = 新写入一行；200 = 同载荷幂等重放（不追加第二行）。
+func (s *Server) collectResearchOOSEvidence(w http.ResponseWriter, r *http.Request) {
+	if s.researchOOS == nil {
+		writeError(w, research.ErrOOSProducerUnavailable)
+		return
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		var none struct{}
+		if err := decodeBody(w, r, &none); err != nil {
+			writeInvalidParams(w, err)
+			return
+		}
+	}
+	record, err := s.rsvc.GetTrial(r.Context(), r.PathValue("trial_id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	parentJobID := ""
+	if len(record.Attempts) > 0 {
+		parentJobID = strings.TrimSpace(record.Attempts[len(record.Attempts)-1].ParentJobID)
+	}
+	if parentJobID == "" {
+		writeError(w, fmt.Errorf("%w: trial %s has no parent_job_id（replay 还没提交成功）",
+			research.ErrReplayNotReady, record.TrialID))
+		return
+	}
+	saved, created, err := s.researchOOS.Collect(r.Context(), parentJobID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, saved)
 }
