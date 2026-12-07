@@ -236,7 +236,9 @@ var migrations = []string{
 	// 一次扩到最终词表：`reuse`（命中既有结论）、`reuse_conflict`（同身份多指纹的
 	// 冲突留证）、`shadow`（影子对照坐标）、`shadow_comparison`（对照结论）、
 	// `shadow_spec`（core 上报的口径锁档）、`oos`（样本外结论）、`skill`（技能宿主
-	// 执行证据，证据表合并）。
+	// 执行证据，证据表合并）；V3 M2 T2 再补 `batch_event_diff` / `investment_validation` /
+	// `technical_validation`（策略级报告证据，2026-12-07）—— 表、列、索引一个都不动，
+	// 只加宽 kind 词表。
 	//
 	// **只有这一版**（先 `reuse` 版、再补 `shadow` 版、最后再补 `skill` 版是错的）：
 	// 本仓迁移没有版本表、每次启动**整体重放**（docs/db-schema.md §4），所以任何一版
@@ -255,6 +257,10 @@ var migrations = []string{
 	// 修法不是再加一条 `ADD CONSTRAINT`（会与旧约束打架），而是把守卫从「存在即跳过」
 	// 升级为「**已是最终词表才跳过**」：先读 `pg_get_constraintdef`，缺任一新增值就
 	// 换成最终形态。只前滚、不改原 `CREATE TABLE` 文本，重放时若已是终态则零动作。
+	//
+	// **2026-12-07 补 `batch_event_diff` / `investment_validation` / `technical_validation`
+	// （V3 M2 T2）**：同一条守卫、同一张表；负载是三份策略级报告证据。判据列表一并加宽，
+	// 否则存量 9 值库永远升不上来（同 V-25.P2 的盲区）。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
 	// 第一步：存量库若还带着更窄的词表，把它删掉（只在「不是最终词表」时动作，
 	// 终态库零动作，避免每次启动都全表校验）。
@@ -272,6 +278,9 @@ var migrations = []string{
 				position('shadow_comparison' in have) > 0
 				AND position('shadow_spec' in have) > 0
 				AND position('''oos''' in have) > 0
+				AND position('batch_event_diff' in have) > 0
+				AND position('investment_validation' in have) > 0
+				AND position('technical_validation' in have) > 0
 		   ) THEN
 			-- 更窄的词表收不进新 kind，所以库里不可能存在「超出最终词表」的行，
 			-- 换成更宽的一版不会因存量行而失败（这正是先前只 ADD 不换的盲区）。
@@ -287,7 +296,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
-				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill'));
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation'));
 		END IF;
 	END $$`,
 

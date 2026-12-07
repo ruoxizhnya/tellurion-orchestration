@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
@@ -55,8 +56,11 @@ type Server struct {
 	researchTrades    research.TradeCountSource
 	researchUniverse  research.UniverseMemberResolver
 	researchOOS       research.OOSProducer
-	rsvc              *research.Service
-	mux               *http.ServeMux
+	// V3 M2 T2：strategy 定义读面（bundle 的 `strategy_identity`）。nil = 未装配，
+	// bundle 如实报 `unavailable + definition_reader_unwired`，不伪造 present。
+	definitions evidencebundle.DefinitionReader
+	rsvc        *research.Service
+	mux         *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -152,6 +156,17 @@ func WithSkillJobs(store queue.SkillJobStore) Option {
 	return func(s *Server) {
 		if store != nil {
 			s.skills = store
+		}
+	}
+}
+
+// WithDefinitionReader 装配 strategy 的定义读面（V3 M2 T2，bundle 的
+// `strategy_identity`）。nil = 不装配：bundle 如实报
+// `unavailable + definition_reader_unwired`，不得用「读面没接」伪造 present。
+func WithDefinitionReader(reader evidencebundle.DefinitionReader) Option {
+	return func(s *Server) {
+		if reader != nil {
+			s.definitions = reader
 		}
 	}
 }
@@ -280,6 +295,13 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 		s.mux.Handle("POST /api/runs/jobs/{id}/shadow-comparison", s.requireAuth(http.HandlerFunc(s.recordShadowComparison)))
 		s.mux.Handle("POST /api/runs/jobs/{id}/oos-evidence", s.requireAuth(http.HandlerFunc(s.recordOOSEvidence)))
 	}
+	// V3 M2 T2：三类策略级报告证据的写入口。证据门或研究账本缺席时不注册——
+	// 写入口做不了 `definition_hash` 绑定校验，注册只会给一个绕过身份的假通道。
+	if s.evidence != nil && s.rsvc != nil {
+		s.mux.HandleFunc("POST /api/runs/jobs/{id}/batch-event-diff", s.guarded(s.recordBatchEventDiff))
+		s.mux.HandleFunc("POST /api/runs/jobs/{id}/investment-validation", s.guarded(s.recordInvestmentValidation))
+		s.mux.HandleFunc("POST /api/runs/jobs/{id}/technical-validation", s.guarded(s.recordTechnicalValidation))
+	}
 	if s.artifacts != nil || s.evidence != nil {
 		// catch-all 而不是 `GET /api/runs/{id}/provenance`：后者与
 		// `GET /api/runs/parents/{id}` 在 `/api/runs/parents/provenance` 上冲突
@@ -311,6 +333,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 			// 会让调用方把「没接 core」读成「证据还没产出」。
 			s.mux.HandleFunc("POST /api/research/trials/{trial_id}/oos-evidence", s.guarded(s.collectResearchOOSEvidence))
 		}
+	}
+	// V3 M2 T2：EvidenceBundle 读面。研究账本或证据门缺席时不注册——bundle 要
+	// 聚 7 类（含 trial 计数），少一半装配就会把「读不到」伪装成「没有」。
+	if s.researchStore != nil && s.evidence != nil {
+		s.mux.HandleFunc("GET /api/evidence-bundles/{definition_hash}", s.guarded(s.evidenceBundle))
 	}
 	return s
 }
@@ -589,6 +616,19 @@ func classify(err error) (int, string) {
 		return http.StatusBadRequest, "definition_hash_invalid"
 	case errors.Is(err, research.ErrStrategyDefinitionMismatch):
 		return http.StatusConflict, "strategy_definition_mismatch"
+	// V3 M2 T2：报告证据的定义归属三态。查不到（run 没 trial 行 / M0 遗留 NULL）
+	// 是**结论**（409），查不了（账本读失败 / 装配缺席）是**读不到**（503）——
+	// 两者不得互相冒充，错误码分开登记。
+	case errors.Is(err, research.ErrDefinitionUnbound):
+		return http.StatusConflict, "definition_unbound"
+	case errors.Is(err, research.ErrDefinitionReaderUnavailable):
+		return http.StatusServiceUnavailable, "definition_reader_unavailable"
+	// V3 M2 T2：EvidenceBundle 读面的具名错误。协议不存在是 404（读模型对
+	// 「这份协议」无话可说）；装配/入参不完整是 400，不塌成 500。
+	case errors.Is(err, evidencebundle.ErrProtocolNotFound):
+		return http.StatusNotFound, "protocol_not_found"
+	case errors.Is(err, evidencebundle.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, research.ErrRefNotFound):
 		return http.StatusNotFound, "ref_not_found"
 	case errors.Is(err, research.ErrRefHashMismatch):

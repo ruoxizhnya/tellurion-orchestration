@@ -80,6 +80,12 @@ var (
 	ErrDefinitionHashRequired     = errors.New("research: definition_hash is required")
 	ErrDefinitionHashInvalid      = errors.New("research: definition_hash must be 64 lowercase hex characters")
 	ErrStrategyDefinitionMismatch = errors.New("research: strategy definition does not match the trial's bound definition")
+	// V3 M2 T2：报告证据的定义归属。`ErrDefinitionUnbound` = 查不到（run 没有
+	// research trial 行，或那一行是 M0 遗留的 NULL）——这是**结论**，409；
+	// `ErrDefinitionReaderUnavailable` = 查不了（store 没有坐标查询能力 / 账本读失败）
+	// ——这是**读不到**，503。两者不得互相冒充（readmodel 的 fail-closed 口径）。
+	ErrDefinitionUnbound           = errors.New("research: the run is not bound to a strategy definition")
+	ErrDefinitionReaderUnavailable = errors.New("research: the research trial ledger cannot resolve the run's definition binding")
 	// C1：replay 前的票池成员解析门（判据见 universe.go）。
 	ErrUniverseResolverUnavailable = errors.New("research: universe member resolver is not available")
 	ErrUniverseUnavailable         = errors.New("research: universe membership is unavailable or incomplete")

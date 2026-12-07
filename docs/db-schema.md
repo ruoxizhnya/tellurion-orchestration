@@ -131,3 +131,5 @@ verified-by: 代码-文档对齐审计（2026-11-11：六表 DDL 与 `internal/q
 ## 6. 待定
 
 - `cmd/dualrun`（K15 双跑）**已裁决留 core**（2026-10-20）：它的产物（成交明细与对齐报告）不落 `run` schema，本仓不承接它的状态与结果。
+
+> **策略级报告证据三 kind（V3 M2 T2，2026-12-07）**：`run.run_evidence` 的 kind 词表由九值扩到十二值（新增 `batch_event_diff` / `investment_validation` / `technical_validation`），**表、列、索引一个都不动**——仍是同一版「最终形态」约束替换（守卫式：先 `pg_get_constraintdef` 判「缺任一新值才换」）。三类的写面是三个专用端点（`POST /api/runs/jobs/{id}/batch-event-diff` 等），载荷带 `definition_hash` 且写入前做 run 绑定比对（见 `api-schema.md` §11）；读面除 per-run 证据包外，新增策略级聚合 `GET /api/evidence-bundles/{definition_hash}`（实时读模型，不落表）。bundle 不新增任何表。

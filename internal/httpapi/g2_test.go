@@ -202,6 +202,11 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/research/protocols/x/v1/replay", "POST /api/research/protocols/{id}/{version}/replay"},
 		{http.MethodGet, "/api/research/protocols/x/v1/trials", "GET /api/research/protocols/{id}/{version}/trials"},
 		{http.MethodGet, "/api/research/trials/x", "GET /api/research/trials/{trial_id}"},
+		// V3 M2 T2：三类策略级报告证据 + EvidenceBundle 读面。
+		{http.MethodPost, "/api/runs/jobs/x/batch-event-diff", "POST /api/runs/jobs/{id}/batch-event-diff"},
+		{http.MethodPost, "/api/runs/jobs/x/investment-validation", "POST /api/runs/jobs/{id}/investment-validation"},
+		{http.MethodPost, "/api/runs/jobs/x/technical-validation", "POST /api/runs/jobs/{id}/technical-validation"},
+		{http.MethodGet, "/api/evidence-bundles/x", "GET /api/evidence-bundles/{definition_hash}"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})

@@ -27,10 +27,16 @@ import (
 
 // RecordReportEvidence 把一条报告类证据写进账本。
 //
-// 接受 `shadow_comparison` / `oos` 两种**结论**证据，以及 core worker 完成上报时
-// 带来的 `shadow_spec`（V-25.P2 的口径锁档）：三者都要「同 kind 同载荷幂等」，
-// 重复投递（worker 重试上报）不追加第二行。其它 kind 有自己的专用写入路径
-// （replay 走重放服务、shadow 走影子提交），从这个口子写会绕过它们的自洽检查。
+// 接受 `shadow_comparison` / `oos` 两种**结论**证据，core worker 完成上报时
+// 带来的 `shadow_spec`（V-25.P2 的口径锁档），以及 V3 M2 T2 的三类策略级报告
+// （`batch_event_diff` / `investment_validation` / `technical_validation`）；四类
+// 结论证据都要「同 kind 同载荷幂等」，重复投递（worker 重试上报）不追加第二行。
+// 其它 kind 有自己的专用写入路径（replay 走重放服务、shadow 走影子提交），从这个
+// 口子写会绕过它们的自洽检查。
+//
+// 三类策略级报告的 `definition_hash` 比对**不在**这里：它要用研究账本的绑定判据
+// （`research.AssertReportDefinition`），写入口在同一事务面（HTTP handler）里先跑
+// 那一步再调本函数。本函数仍会按 kind 校验载荷形状，防的是「形状不合格也写进去」。
 //
 // 幂等：同一 run 上已有同 kind 同规范载荷时返回旧行与 created=false（不追加第二行）。
 func RecordReportEvidence(ctx context.Context, store EvidenceStore, runID string, kind EvidenceKind, payload json.RawMessage) (*EvidenceRecord, bool, error) {
@@ -41,10 +47,12 @@ func RecordReportEvidence(ctx context.Context, store EvidenceStore, runID string
 		return nil, false, fmt.Errorf("%w: run_id is required", ErrInvalidInput)
 	}
 	switch kind {
-	case EvidenceKindShadowComparison, EvidenceKindOOS, EvidenceKindShadowSpec:
+	case EvidenceKindShadowComparison, EvidenceKindOOS, EvidenceKindShadowSpec,
+		EvidenceKindBatchEventDiff, EvidenceKindInvestmentValidation, EvidenceKindTechnicalValidation:
 	default:
-		return nil, false, fmt.Errorf("%w: kind %q is not a report evidence kind (want %q, %q or %q)",
-			ErrInvalidInput, kind, EvidenceKindShadowComparison, EvidenceKindOOS, EvidenceKindShadowSpec)
+		return nil, false, fmt.Errorf("%w: kind %q is not a report evidence kind (want %q, %q, %q, %q, %q or %q)",
+			ErrInvalidInput, kind, EvidenceKindShadowComparison, EvidenceKindOOS, EvidenceKindShadowSpec,
+			EvidenceKindBatchEventDiff, EvidenceKindInvestmentValidation, EvidenceKindTechnicalValidation)
 	}
 
 	rec := &EvidenceRecord{Kind: kind, RunID: runID, Payload: payload}

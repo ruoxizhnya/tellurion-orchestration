@@ -18,6 +18,10 @@ package queue
 //  3. 只给账本拥有的两类（`shadow_comparison` / `oos`）。`strategy_identity` 来自 core
 //     的 `run_provenance`、`v1_elements` 只有文件报告 —— 本仓**不得**用 `absent`
 //     冒充「我们没有那份证据」，它们由 core 在自己的读取面上合并（B3）。
+//
+// V3 M2 T2（2026-12-07）起本文件还导出 `EvidenceItemOf`：同一份「载荷 → 三态条目」
+// 折法给**策略级** bundle 复用（多出三类策略级报告）。run 级 `Pack` 的类目**不变**
+// —— bundle 专有类目进 run 包会被契约 `Pack.Validate` 点名拒绝。
 
 import (
 	"context"
@@ -104,6 +108,74 @@ func packItemOf(class evidence.Class, row *EvidenceRecord, runID string) evidenc
 		}
 	}
 	return item
+}
+
+// EvidenceItemOf 把一条账本载荷折成「三态条目 + 结论本体」（run 级包与策略级 bundle 共用）。
+//
+// `runID` 是这一行的主体 run（shadow / oos 的结论要自洽比对）。
+// `definitionHash` 是**聚合主体**（bundle）的策略定义身份；三类策略级报告（M2 T2）
+// 必须逐字等于它 —— 不等的行属于「另一版策略的报告」，不得冒充这一版的结论，
+// 因此折不成 present（调用方把它记成 `unavailable` 并点名，不降级成 absent）。
+//
+// 只接受账本拥有的 5 类；`strategy_identity` / `trial_counts` 不是账本行，调用方自己造。
+func EvidenceItemOf(class evidence.Class, payload json.RawMessage, definitionHash, runID string) (evidence.PackItem, error) {
+	switch class {
+	case evidence.ClassShadowComparison, evidence.ClassOOSConclusion:
+		return conclusionItemOf(class, payload, runID)
+	case evidence.ClassBatchEventDiff:
+		var p BatchEventDiffPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return evidence.PackItem{}, fmt.Errorf("payload 不是合法 JSON：%v", err)
+		}
+		return reportItemOf(class, reportPayload(p), definitionHash)
+	case evidence.ClassInvestmentValidation:
+		var p InvestmentValidationPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return evidence.PackItem{}, fmt.Errorf("payload 不是合法 JSON：%v", err)
+		}
+		return reportItemOf(class, reportPayload(p), definitionHash)
+	case evidence.ClassTechnicalValidation:
+		var p TechnicalValidationPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return evidence.PackItem{}, fmt.Errorf("payload 不是合法 JSON：%v", err)
+		}
+		return reportItemOf(class, reportPayload(p), definitionHash)
+	default:
+		return evidence.PackItem{}, fmt.Errorf("class %s 不归本账本所有", class)
+	}
+}
+
+// reportItemOf 把三类策略级报告的载荷折成 present 条目。
+//
+// 判据与写入侧同一份（`Validate`），再加一条**聚合侧**比对：行的 `definition_hash`
+// 必须等于 bundle 的 `definition_hash`。写入口已经拦过一道，这里再拦是因为账本里
+// 可能有手工补录 / 旧版本写入的行 —— 读面不得替它们把身份「对上台」。
+func reportItemOf(class evidence.Class, p reportPayload, definitionHash string) (evidence.PackItem, error) {
+	if err := validateReportPayload(string(class), p, conclusionsOf(class)); err != nil {
+		return evidence.PackItem{}, err
+	}
+	if strings.TrimSpace(definitionHash) != "" && p.DefinitionHash != strings.TrimSpace(definitionHash) {
+		return evidence.PackItem{}, fmt.Errorf("报告绑定的定义身份 %s 与聚合主体 %s 不一致（不得拿别的策略版本的报告当自己的结论）",
+			p.DefinitionHash, definitionHash)
+	}
+	item := evidence.PackItem{
+		Class:  class,
+		Status: evidence.StatusPresent,
+		Ref:    strings.TrimSpace(p.ReportRef),
+		Hash:   strings.TrimSpace(p.ReportHash),
+	}
+	if err := item.Validate(); err != nil {
+		return evidence.PackItem{}, err
+	}
+	return item, nil
+}
+
+// conclusionsOf 返回某类报告接受的结论闭集（与写入侧同一词表）。
+func conclusionsOf(class evidence.Class) []string {
+	if class == evidence.ClassBatchEventDiff {
+		return diffConclusions
+	}
+	return reviewConclusions
 }
 
 // conclusionItemOf 把账本载荷解码成「坐标 + 结论本体」。

@@ -50,6 +50,12 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/research/protocols/{id}/{version}/replay": {Roles: []string{"service"}},
 	"GET /api/research/protocols/{id}/{version}/trials":  {Roles: []string{"service"}},
 	"GET /api/research/trials/{trial_id}":                {Roles: []string{"service"}},
+	// V3 M2 T2：三类策略级报告证据写入口 + EvidenceBundle 读面。全部 service 角色
+	// （生产者 = analytics 读面服务 / e2e 采集腿；消费者 = 迁移门禁与读面）。
+	"POST /api/runs/jobs/{id}/batch-event-diff":      {Roles: []string{"service"}},
+	"POST /api/runs/jobs/{id}/investment-validation": {Roles: []string{"service"}},
+	"POST /api/runs/jobs/{id}/technical-validation":  {Roles: []string{"service"}},
+	"GET /api/evidence-bundles/{definition_hash}":    {Roles: []string{"service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

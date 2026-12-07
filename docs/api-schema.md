@@ -343,6 +343,10 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | GET | `/api/runs/{id}/evidence-attempts` | **失败尝试只读面**：按 run_id 取回「做了校验但上游失败」的留痕（200；证据表保持纯净） |
 | POST | `/api/runs/jobs/{id}/shadow-comparison` | **影子对照结论入账**（B1，2026-12-01；`kind=shadow_comparison`：201 新建 / 200 幂等 / 400 半成品） |
 | POST | `/api/runs/jobs/{id}/oos-evidence` | **样本外结论入账**（B1，2026-12-01；`kind=oos`：201 / 200 / 400，`completed=false` 拒） |
+| POST | `/api/runs/jobs/{id}/batch-event-diff` | **Batch/Event 差异归因结论入账**（M2 T2，2026-12-07；`kind=batch_event_diff`：201 / 200 / 400 / 409 `strategy_definition_mismatch` / 409 `definition_unbound`；写入前做定义归属闸） |
+| POST | `/api/runs/jobs/{id}/investment-validation` | **投资验证报告入账**（M2 T2；`kind=investment_validation`：同上，结论闭集 = 复核四态） |
+| POST | `/api/runs/jobs/{id}/technical-validation` | **技术验证报告入账**（M2 T2；`kind=technical_validation`：同上） |
+| GET | `/api/evidence-bundles/{definition_hash}?strategy_ref=&protocol_id=&protocol_version=` | **策略级证据聚合读面**（M2 T2，实时聚合、不落表）：7 类逐类 `present`/`absent`/`unavailable` + trial 计数 + `coverage` + `unresolved`；非协议 run ⇒ 200 全类 `unavailable + not_protocol_run`；协议不存在 ⇒ 404 `protocol_not_found` |
 | GET | `/api/runs/{id}/evidence-pack` | **证据包三态读面**（B2，2026-12-01）：逐类 `present` / `absent` / `unavailable`；任一类读不到 ⇒ **503 `evidence_unavailable`**。B4 起 `present` 带结论本体（`shadow` / `oos`）与版本绑定；结论缺字段 ⇒ 该类 `unavailable` 并点名 |
 
 **`POST /api/runs/replays` 请求体**（本地 DTO `plan.ReplayRequest`，严格解码、未知字段 = 400）：
@@ -506,7 +510,10 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
 | `definition_hash_required` | 400 | research replay 缺 `definition_hash`（或为空） | 补 64 位小写 hex 的定义身份后重试；**不得**用空串 / 默认定义补齐 |
 | `definition_hash_invalid` | 400 | `definition_hash` 非 64 位小写 hex（长度 / 大写 / 非 hex 字符） | 修正取值；本仓只记账、不重算（算法归 strategy） |
-| `strategy_definition_mismatch` | 409 | 同 `(protocol_hash, trial_id)` 已有非 NULL `definition_hash`，新 attempt 换了定义；或注入的解析器与行内值不一致 | **不重试**：换策略定义 = 换了实验，应开新 trial；复核客户端带错定义身份 |
+| `strategy_definition_mismatch` | 409 | 同 `(protocol_hash, trial_id)` 已有非 NULL `definition_hash`，新 attempt 换了定义；或注入的解析器与行内值不一致；或报告证据声明的定义 ≠ run 绑定的定义（M2 T2） | **不重试**：换策略定义 = 换了实验，应开新 trial；复核客户端带错定义身份 |
+| `definition_unbound` | 409 | run 没有 research trial 行（或最新行 `definition_hash` 是 M0 遗留 NULL）——报告证据找不到绑定定义（M2 T2） | **不重试**：先走协议 replay 建立绑定；不得用空串补身份 |
+| `definition_reader_unavailable` | 503 | 研究账本读不到 / store 无坐标查询能力 / 未装配——**查不了**不是「未绑定」（M2 T2） | 稍后重试；修复账本或装配 |
+| `protocol_not_found` | 404 | bundle 读面查不到 `(protocol_id, protocol_version)`（M2 T2） | 修正协议坐标 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -670,3 +677,9 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 **不覆盖（边界）**：worker 打活面（claim）与技能读面（`/api/runs/skills/*`）不是 M0 的
 「旧 run / artifact / evidence」集合，本次不加标记；写入口（`POST …/artifacts`、
 `POST …/oos-evidence` 等）也不改。
+
+## 11. 策略级证据聚合与报告证据（V3 M2 T2，2026-12-07）
+
+**三类报告证据**（`run.run_evidence` 新 kind，只追加）：`batch_event_diff`（差异归因三态：`consistent` / `inconsistent_attributed` / `inconclusive`）、`investment_validation` / `technical_validation`（复核四态：`approved` / `rejected` / `challenged` / `incomplete`）。载荷四要件：`report_ref`（`scheme://` 可寻址）、`report_hash`（64 hex）、`conclusion`（闭集）、`definition_hash`（64 hex）+ `completed=true`（半成品不得入账）。**定义归属闸**：写入前 `research.AssertReportDefinition` 校验「报告声明的定义 == run 在 `research_trials` 绑定的定义」，不等 ⇒ 409 `strategy_definition_mismatch`，查不到 ⇒ 409 `definition_unbound`，查不了 ⇒ 503 `definition_reader_unavailable`（三者互斥，不互相冒充）。
+
+**EvidenceBundle 读面**（`GET /api/evidence-bundles/{definition_hash}`）：策略级实时聚合，**不落表、不重算指标**（ADR-053 D10）。聚合口径：按 `(protocol_id, protocol_version)` 定位协议 → 取该协议下 `definition_hash` 逐字相符的 trial → 逐 run 读证据账本，每类取 `created_at` 最新一行；有行但结论不可读（含绑定别人的定义）⇒ 该类 `unavailable`；部分 run 可读且无该类 ⇒ `absent`；全部 run 读不到 ⇒ `unavailable`。`strategy_identity` 走 strategy 定义读面（`DefinitionReader` 端口注入；未装配 ⇒ `unavailable + definition_reader_unwired`，不伪造 present）。`trial_counts` 口径：`attempts`=全部 attempt 行数；failed/inconclusive/environment_failed/uncovered 按**每 trial 最新 attempt** 的状态计 trial 数；`amendments` = 行数 − 不同 trial 数。响应含 `evidence_id`（稳定身份）与 `content_hash`（内容指纹，算法归 contracts，本仓不复制）；`coverage` 与 `unresolved` 由 items 机械派生。**C-2 边界**：非协议 run 整体 `unavailable + not_protocol_run`，不得造空 bundle。

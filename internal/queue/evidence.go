@@ -72,6 +72,20 @@ const (
 	// 「完成」与「通过」分开：completed=true/passed=false 是一条合格的**失败**证据，
 	// 缺 completed 或 completed=false 才是不该入账的半成品。
 	EvidenceKindOOS EvidenceKind = "oos"
+	// EvidenceKindBatchEventDiff 是 Batch/Event 差异归因的**结论**（V3 M2 T2）：
+	// 报告坐标与内容指纹 + 三态归因 + 完成标志 + 出具报告时依凭的**策略定义身份**。
+	//
+	// 与 `kind=shadow` / `kind=oos` 同一条纪律：坐标说「报告在哪」，结论说「差在哪」。
+	// `definition_hash` 是本期新增的防伪面：它必须等于该 run 在 `research_trials`
+	// 上绑定的定义，否则就是「拿别人的报告给自己晋级」（写入侧比对，见
+	// `research.AssertReportDefinition`）。
+	EvidenceKindBatchEventDiff EvidenceKind = "batch_event_diff"
+	// EvidenceKindInvestmentValidation 是投资验证报告（V3 M2 T2）：复核四态结论 +
+	// 报告坐标 + 完成标志 + 策略定义身份（理由同上）。
+	EvidenceKindInvestmentValidation EvidenceKind = "investment_validation"
+	// EvidenceKindTechnicalValidation 是技术验证报告（V3 M2 T2）：与投资验证同形，
+	// 分链记账是为了让「两条链各自签」在账本里可区分，而不是合成一条「复核过了」。
+	EvidenceKindTechnicalValidation EvidenceKind = "technical_validation"
 	// EvidenceKindSkill 是技能宿主执行的证据（I-V40.P3 / ADR 0005 证据表合并）：
 	// 主体是 `run.skill_jobs` 的一行，**不是** backtest run。七项坐标见
 	// validateSkillPayload。
@@ -275,6 +289,12 @@ func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage
 		return validateShadowSpecPayload(obj)
 	case EvidenceKindOOS:
 		return validateOOSPayload(rec.RunID, rec.Payload)
+	case EvidenceKindBatchEventDiff:
+		return validateBatchEventDiffPayload(rec.Payload)
+	case EvidenceKindInvestmentValidation:
+		return validateInvestmentValidationPayload(rec.Payload)
+	case EvidenceKindTechnicalValidation:
+		return validateTechnicalValidationPayload(rec.Payload)
 	case EvidenceKindSkill:
 		return validateSkillPayload(obj)
 	default:

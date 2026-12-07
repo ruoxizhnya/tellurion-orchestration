@@ -311,3 +311,27 @@ GET /api/research/trials/{trial_id}
 
 **不变量**（可被测试钉住）：旧对象的每一条旧读面都带 `registration` 且 `legacy && unfrozen`；
 research 对象不被误标；判定失败不改状态码。判据与字段见 `api-schema.md` §10。
+
+## 11. 策略级证据聚合：报告入账 → bundle 读模型（V3 M2 T2，2026-12-07）
+
+```
+analytics（差异归因 / 复核报告）
+    │  POST /api/runs/jobs/{id}/batch-event-diff|investment-validation|technical-validation
+    │  载荷 = report_ref + report_hash + conclusion + definition_hash + completed
+    ▼
+[定义归属闸] research.AssertReportDefinition
+    │  绑定不等 ⇒ 409 strategy_definition_mismatch
+    │  查不到 ⇒ 409 definition_unbound；查不了 ⇒ 503 definition_reader_unavailable
+    ▼
+run.run_evidence（kind = batch_event_diff / investment_validation / technical_validation，只追加）
+    │
+    ▼
+GET /api/evidence-bundles/{definition_hash}
+    ├─ research_trials（按 protocol_hash × definition_hash 圈定 trial/run）
+    ├─ 逐 run ListEvidence → 每类取 created_at 最新一行 → 三态条目
+    ├─ strategy_identity ← DefinitionReader（strategy 定义读面；未装配 ⇒ unavailable）
+    └─ trial_counts ← trial 行计数（attempts / 各状态 / amendments）
+         ⇒ Bundle{items[7], counts, coverage, unresolved, evidence_id, content_hash}
+```
+
+**不变量**：bundle 不落表、不重算；`unavailable` 不降级 `absent`；非协议 run 全类 `unavailable + not_protocol_run`；读面聚合只引用账本行与定义读面，不产生新事实。
