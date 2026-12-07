@@ -1,0 +1,66 @@
+# M0-01（orchestration 腿）· `-race` 与覆盖率实测留档
+
+任务：`ORCH-V3-M0-C3-REAL-REPLAY` 的补做腿（C4 报告登记的缺口 ②：`-race` / 覆盖率未跑）。
+工作树：`m0-closeout` @ `c78c55f`（含本单的 gofmt 修复）；共享 main checkout 未触碰。
+
+## 环境
+
+```
+go version go1.26.11 windows/amd64
+go env CGO_ENABLED = 1
+go env CC         = gcc
+gcc.exe (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.2.0
+```
+
+（旧 shell 若仍是 `CGO_ENABLED=0`，须显式把
+`C:\Users\ruoxi\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin`
+加进 PATH。）
+
+## 1. `-race`
+
+| 命令 | 结果 | 退出码 | 耗时 |
+|---|---|---|---|
+| `go test ./... -race -count=1`（无 DSN） | 全部 `ok`（DB 腿按设计 skip） | 0 | 9s |
+| `go test ./... -race -count=1 -p 1` + `ORCHESTRATION_TEST_DSN=postgres://postgres:postgres@127.0.0.1:18332/tellurion_orchestration_test?sslmode=disable` | 全部 `ok`（含 `internal/pgstore` 19.2s 真库腿） | 0 | 47s |
+
+**全量**，不是缩到 M0 相关包；`-p 1` 是带 DSN 时必须的（真库腿共享同一 `run.*` schema，跨包并行会互相污染）。
+
+## 2. 覆盖率
+
+| 命令 | total（语句加权） | 退出码 | 耗时 |
+|---|---|---|---|
+| `go test ./... -count=1 -coverprofile=coverage.out`（无 DSN） | **55.6%** | 0 | 5s |
+| `go test ./... -count=1 -p 1 -coverprofile=coverage_dsn.out`（带 DSN） | **69.0%** | 0 | 26s |
+
+逐包（无 DSN → 带 DSN）：
+
+| 包 | 无 DSN | 带 DSN |
+|---|---|---|
+| `cmd/orchestrationservice` | 37.3% | 37.3% |
+| `internal/corelock` | 83.3% | 83.3% |
+| `internal/coreskill` | 83.1% | 83.1% |
+| `internal/correlation` | 95.7% | 95.7% |
+| `internal/httpapi` | 83.7% | 83.7% |
+| `internal/parents` | 73.1% | 73.1% |
+| `internal/pgstore` | **1.5%**（DB 腿 skip） | **83.0%** |
+| `internal/plan` | 87.6% | 87.6% |
+| `internal/queue` | 86.4% | 86.3% |
+| `internal/replay` | 100.0% | 100.0% |
+| `internal/research` | 80.3% | 80.3% |
+| `internal/researche2e` | `[no statements]`（纯测试包） | 同 |
+| `internal/plansuite` / `internal/qtest` / `internal/testdb` | 0.0%（无生产语句或无测试文件） | 同 |
+
+门（`ORCH-CI-GATES`，阈值 **51%**）：两档都**高于**门。
+
+**如实注（台账漂移）**：`AGENTS.md` 记的「漏配 DSN 时实测 43.0% < 51% 直接红」是 2026-11-13 的数；
+C1/C3 补测试后本机无 DSN 实测已是 **55.6% > 51%**。这条历史数字已过期，本单未改 `AGENTS.md`（不在范围内），留给 C4 决定是否订正。
+
+## 3. 未跑 / 边界
+
+- **CI 本身未跑**（Linux + `postgres:16` service 的 job）：本机只跑了同款命令，未验证 CI 环境。
+- `govulncheck` / `staticcheck` 未跑（不在本单范围）。
+- 带 DSN 的腿用的是 C3 隔离栈 PG（`127.0.0.1:18332`）上**已存在**的 `tellurion_orchestration_test` 库，
+  **未新建库、未改动 `tellurion` 库**。
+- `internal/researche2e` 的真栈腿（`C3_REAL_ORCHESTRATION_URL`）本次未设 ⇒ 按设计 skip（不是通过）；
+  它在 C3 那轮已真跑通过（见 `docs/TASKS.md` 的 C3 落账）。
+- 覆盖率产物 `coverage.out` / `coverage_dsn.out` 是本地临时文件，**不入库**。

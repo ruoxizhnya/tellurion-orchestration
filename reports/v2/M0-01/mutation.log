@@ -1,0 +1,113 @@
+# M0-01（orchestration 腿）· C3 破坏验证复做与 SHA256 留档
+
+任务：`ORCH-V3-M0-C3-REAL-REPLAY` 的补做腿（C4 报告登记的缺口 ①：四条破坏验证当时没有逐条 SHA256 留档）。
+
+**纪律**：四条改坏全部在**独立 worktree**（`git worktree add --detach …\m0-mutation-verify origin/main` @ `c78c55f`）里做，
+提交用的 `m0-closeout` 工作树只承载还原后的内容；共享 main checkout 未被触碰。
+
+判据包：`internal/research`（`go test ./internal/research/... -count=1`）。
+
+## 基线（改坏前，worktree `m0-mutation-verify` @ `c78c55f`）
+
+| 文件 | sha256 | `git hash-object` |
+|---|---|---|
+| `internal/research/spec.go` | `e9302c64a4946d34101b841b596c2a74a419347c426298e33fca4da2f31f2742` | `f744b35c8aebebfc475e1369aa83cebefd6c0f57` |
+| `internal/research/store.go` | `bb38f331161a2de439a4d2dff13dd80cf5269ff8cbb386502187be1a663ec61b` | `c82d35afdada6f9ea50f95731ce99bf6a8a43466` |
+| `internal/research/conclusion.go` | `b0826be5f4e89950503b0b09eb8500d96572137923903dd5a0d604342539d4d3` | `70c5a3187000f0218c5bfadbb81197def8762912` |
+
+```
+$ go test ./internal/research/... -count=1
+ok  	tellurion-orchestration/internal/research	0.082s
+exit 0
+```
+
+---
+
+## M1 hash 校验短路（要求：声明 hash 与重算不一致必须红）
+
+改动：`VerifySpecHash` / `VerifyProtocolHash` 的比对条件短路（`if got != s.ContentHash` → `if false && got != s.ContentHash`，协议侧同）。
+改坏后 sha256 = `981fd86ad1d74fe7ce608c2db17fade8ecc6add56badf2b770f2bc702e8bbf99`。
+
+```
+--- FAIL: TestHashMismatchRejected (0.00s)
+    research_test.go:135: VerifySpecHash = <nil>, want ErrHashMismatch
+FAIL
+FAIL	tellurion-orchestration/internal/research	0.085s
+FAIL
+exit 1
+```
+
+**还原**：`spec.go` 回到 `e9302c64a4946d34101b841b596c2a74a419347c426298e33fca4da2f31f2742` /
+`git hash-object` = `f744b35c8aebebfc475e1369aa83cebefd6c0f57`（与基线逐字节一致），复跑 `ok 0.082s`、exit 0。
+**如实注**：两条短路都改了，但用例在第一个断言（`VerifySpecHash`）就 `Fatalf`，协议侧那条断言未被执行到——红是真的，
+只是没有第二段独立输出。
+
+## M2 预算按 trial_id 去重（要求：重试 = 新 attempt，占预算，必须红）
+
+改动：`MemoryStore.CountAttempts` 从「数 attempt 行」改成「按 `trial_id` 去重计数」。
+改坏后 sha256 = `b3f7ea9b8b884bd5c1b21c41ed1185edec41bd6573977f3d903399e11ba787aa`。
+
+```
+--- FAIL: TestBudgetCountsAttempts (0.00s)
+    design_delta_test.go:117: attempt 3 = <nil>, want ErrTrialBudgetExhausted
+--- FAIL: TestTrialRetryCounts (0.00s)
+    research_test.go:479: attempt count = 1, want 2（重试 = 新 attempt，预算按 attempt 计）
+FAIL
+FAIL	tellurion-orchestration/internal/research	0.096s
+FAIL
+exit 1
+```
+
+**还原**：`store.go` 回到 `bb38f331161a2de439a4d2dff13dd80cf5269ff8cbb386502187be1a663ec61b` /
+`c82d35afdada6f9ea50f95731ce99bf6a8a43466`（与基线逐字节一致），复跑 `ok 0.088s`、exit 0。
+
+## M3 `legacy/unfrozen` 放行（要求：没有 registration 身份的证据永不可晋级）
+
+改动：`CheckPromotionEligibility` 的空身份拒绝分支短路（`if registrationMode == "" || eligibility == ""` → `if false && (...)`）。
+改坏后 sha256 = `a535556c5fb4532fb310a8ca99fd40666dd5ae059e8507fbce285c9ab0ab6161`。
+
+```
+--- FAIL: TestLegacyUnfrozenCannotBePromoted (0.00s)
+    research_test.go:244: legacy = <nil>, want ErrLegacyUnfrozen
+FAIL
+FAIL	tellurion-orchestration/internal/research	0.085s
+FAIL
+exit 1
+```
+
+**还原**：`conclusion.go` 回到 `b0826be5f4e89950503b0b09eb8500d96572137923903dd5a0d604342539d4d3` /
+`70c5a3187000f0218c5bfadbb81197def8762912`（与基线逐字节一致），复跑 `ok 0.085s`、exit 0。
+
+## M4 成交数读不到仍判 passed（要求：读不到成交数 ≠ 有成交，必须红）
+
+改动：`ClassifyOOS` 的 `case r.Trades == nil` 分支改为「`Passed` 为真就返回 `passed/overall_pass`」（不落到 `trade_count_unavailable`）。
+改坏后 sha256 = `d93d5a3c74afd3ebdc9a702838b3960d33f061447be038d07ce9a5cf4e3cec93`。
+
+```
+--- FAIL: TestTradeCountMustComeFromSource (0.00s)
+    design_delta_test.go:186: unknown trades = passed/overall_pass
+--- FAIL: TestConclusionMapping (0.00s)
+    --- FAIL: TestConclusionMapping/unknown_trades_is_inconclusive (0.00s)
+        research_test.go:229: classify = passed/overall_pass, want inconclusive/trade_count_unavailable
+FAIL
+FAIL	tellurion-orchestration/internal/research	0.088s
+FAIL
+exit 1
+```
+
+**还原**：`conclusion.go` 回到 `b0826be5f4e89950503b0b09eb8500d96572137923903dd5a0d604342539d4d3` /
+`70c5a3187000f0218c5bfadbb81197def8762912`（与基线逐字节一致），复跑 `ok 0.083s`、exit 0。
+
+---
+
+## 复绿与收尾自证
+
+```
+$ go test ./internal/research/... -count=1
+ok  	tellurion-orchestration/internal/research	0.083s
+exit 0
+```
+
+四轮结束后三个文件的 sha256 与基线**逐字节一致**（`e9302c64…` / `bb38f331…` / `b0826be5…`，
+`git hash-object` 亦回到 `f744b35c…` / `c82d35af…` / `70c5a318…`）；`git status --porcelain` 在该 worktree 为空（无残留）。
+验证用 worktree 在留档后删除（`git worktree remove`），共享 main checkout 全程未触碰。
