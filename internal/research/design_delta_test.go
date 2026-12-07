@@ -74,15 +74,6 @@ func numberScalar(t *testing.T, v float64) Scalar {
 	return s
 }
 
-func stringScalar(t *testing.T, v string) Scalar {
-	t.Helper()
-	s, err := NewStringScalar(v)
-	if err != nil {
-		t.Fatalf("NewStringScalar(%q): %v", v, err)
-	}
-	return s
-}
-
 func TestRefTypingDistinctions(t *testing.T) {
 	bad := ObjectRef{ID: "u", Version: "v2", ContentHash: strings.Repeat("a", 64)}
 	if err := ValidateObjectRef("universe_ref", bad); !errors.Is(err, ErrInvalidInput) {

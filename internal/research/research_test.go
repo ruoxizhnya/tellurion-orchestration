@@ -21,8 +21,6 @@ import (
 	"tellurion-orchestration/internal/queue"
 )
 
-const testLockedParams = `{"fill_timing":"next_open","slippage_rate":0.00030,"commission_rate":0.0003}`
-
 func intPtr(v int) *int { return &v }
 
 var fixedNow = time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)

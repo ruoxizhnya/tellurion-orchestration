@@ -1,0 +1,173 @@
+# M0-01（orchestration 腿）· 出口 #4 `registration` 标记的破坏验证（阶段门 #6 收尾）
+
+判据来源：C4 终判 —— M0 出口 5 条已全 done，阶段门 7 条里只有 #6 仍 partial，因为 `7bf832a`
+新增的 `legacy`/`unfrozen` 标记验收只有正常用例与真栈对照，缺「改坏 → 真红 → 逐字节还原 → 复绿」。
+
+**纪律**：六条改坏全部在**独立 worktree**（`git worktree add --detach …\m0-registration-verify origin/main`
+@ `7bf832a`）里做；提交用的 `m0-registration-mutation` 工作树只承载还原后的内容；共享 main checkout 未触碰。
+
+判据包：`internal/research` + `internal/httpapi`（`-run 'TestRegistration|TestLegacyUnfrozen'`），
+M6 另加 `internal/pgstore` 真库腿（`ORCHESTRATION_TEST_DSN`）。
+
+## 基线（改坏前，worktree `m0-registration-verify` @ `7bf832a`）
+
+| 文件 | sha256 | `git hash-object` |
+|---|---|---|
+| `internal/research/registration.go` | `7d2e70338b578dfabb8db4c7d706e8a6e6db34d1c52335bd1fc75c7fd5707bd7` | `04a7411ca5c4fa91946fbf2f4973493250baf470` |
+| `internal/research/conclusion.go` | `b0826be5f4e89950503b0b09eb8500d96572137923903dd5a0d604342539d4d3` | `70c5a3187000f0218c5bfadbb81197def8762912` |
+| `internal/httpapi/registration.go` | `5ca2a78accd9774256723e475ab59f8554fd741e889a616f7214e90be477056d` | `9c616d92effdf03a13ab9ee885b9084bf45a4303` |
+| `internal/pgstore/research.go` | `3b4ef93702f385ffac0c59274267505d6479ce9ad9485d590c4a7ed1f5603da0` | `a03bc80e261109a7d21fe0dff121ceafe0394d7d` |
+
+```
+$ go test ./internal/research/... ./internal/httpapi/... -count=1 -run 'TestRegistration|TestLegacyUnfrozen'
+ok  	tellurion-orchestration/internal/research	0.058s
+ok  	tellurion-orchestration/internal/httpapi	0.071s
+exit 0
+```
+
+---
+
+## M1 坐标命中判定反转（要求：命中研究账本的对象不得被标 legacy）
+
+改动：`Registrations` 的 `if !hit {` → `if hit {`（命中也当没命中，落 legacy）。
+改坏后 sha256 = `38b20441fa34b38d1f6b69653ec873b7978ce2d7f789b36c1de78ca2dd5dffa4`。
+
+```
+--- FAIL: TestRegistration_LegacyCoordinateIsMarkedLegacyUnfrozen (0.00s)
+    registration_test.go:73: reason = "research_protocol_unreachable", want "no_research_registration"
+--- FAIL: TestRegistration_ResearchCoordinateIsNotMislabeled (0.00s)
+    registration_test.go:93: research child = {RegistrationMode:legacy_unfrozen … Legacy:true Unfrozen:true …}, want legacy=false
+--- FAIL: TestRegistration_FollowsLatestAttempt (0.00s)
+    registration_test.go:133: trial_id = "", want the latest attempt t-new
+--- FAIL: TestRegistration_ProtocolUnreachableIsConservative (0.00s)
+--- FAIL: TestRegistration_BatchKeepsOrderAndDefaults (0.00s)
+FAIL	tellurion-orchestration/internal/research	0.058s
+--- FAIL: TestRegistration_LegacyObjectIsMarkedOnEveryReadFace (0.00s)
+    --- FAIL: …/job  …/provenance  …/evidence  …/evidence-attempts  …/evidence-pack  …/parent
+--- FAIL: TestRegistration_ResearchObjectIsNotMislabeled (0.00s)
+    registration_test.go:187: research 对象被误标成 legacy：{RegistrationMode:legacy_unfrozen …}
+FAIL	tellurion-orchestration/internal/httpapi	0.068s
+exit 1
+```
+
+**还原**：`registration.go` 回到 `7d2e70338b578dfabb8db4c7d706e8a6e6db34d1c52335bd1fc75c7fd5707bd7` /
+`git hash-object` = `04a7411ca5c4fa91946fbf2f4973493250baf470`（与基线逐字节一致），复跑两包 `ok`、exit 0。
+**如实注**：本条还原时我先 `cp` 了一份**同名 basename 的错备份**（`internal/httpapi/registration.go` 与
+`internal/research/registration.go` 都叫 `registration.go`），当场被「found packages research … and httpapi」
+的编译错误拦下，随即用 `git checkout -- internal/research/registration.go`（**本验证专用 detached worktree**，
+非共享树）纠正，并逐字节核回基线；之后的备份一律带目录前缀命名。
+
+## M2 旧对象的 `legacy` / `unfrozen` 落值被翻转（要求：旧对象必须显式标）
+
+改动：`LegacyRegistration` 的 `Legacy: true` / `Unfrozen: true` → `false` / `false`。
+改坏后 sha256 = `535d3a614664f511facc94ec97bfccced3828746b3de7929df948a400eadd9b5`。
+
+```
+--- FAIL: TestRegistration_LegacyCoordinateIsMarkedLegacyUnfrozen (0.00s)
+    registration_test.go:64: legacy coordinate = {RegistrationMode:legacy_unfrozen … Legacy:false Unfrozen:false …}, want legacy && unfrozen
+--- FAIL: TestRegistration_StoreWithoutCoordinateLookupIsConservative (0.00s)
+--- FAIL: TestRegistration_LedgerFailureIsConservativeAndDistinguishable (0.00s)
+--- FAIL: TestRegistration_ProtocolUnreachableIsConservative (0.00s)
+--- FAIL: TestRegistration_BatchKeepsOrderAndDefaults (0.00s)
+FAIL	tellurion-orchestration/internal/research	0.056s
+--- FAIL: TestRegistration_LegacyObjectIsMarkedOnEveryReadFace (0.00s)
+    --- FAIL: …/job  …/provenance  …/evidence  …/evidence-attempts  …/evidence-pack  …/parent
+--- FAIL: TestRegistration_ResearchObjectIsNotMislabeled (0.00s)
+--- FAIL: TestRegistration_LedgerFailureKeepsReadFaceReadable (0.00s)
+FAIL	tellurion-orchestration/internal/httpapi	0.073s
+exit 1
+```
+
+**还原**：回到 `7d2e7033…` / `04a7411c…`（逐字节一致），复跑 `ok`、exit 0。
+
+## M3 晋级闸整体旁路（要求：`promotion_eligible` 与 409 `legacy_unfrozen` 必须同源）
+
+改动：`CheckPromotionEligibility` 开头插 `if true { return nil }`（判据整体放行）。
+改坏后 sha256 = `f6dbd8a5325fdcdcf29ee5ced3a68bc77c44ab9020fedb65a3afe42800a57222`。
+
+```
+--- FAIL: TestRegistration_ResearchCoordinateIsNotMislabeled (0.00s)
+    registration_test.go:104: research_only must not be promotion eligible: {… PromotionEligible:true TrialID:t1 Reason:research_registered}
+--- FAIL: TestLegacyUnfrozenCannotBePromoted (0.00s)
+    research_test.go:244: legacy = <nil>, want ErrLegacyUnfrozen
+FAIL	tellurion-orchestration/internal/research	0.056s
+--- FAIL: TestRegistration_ResearchObjectIsNotMislabeled (0.00s)
+    registration_test.go:187: M0 的 research_only 不得可晋级：{… PromotionEligible:true TrialID:trial-c3 Reason:research_registered}
+FAIL	tellurion-orchestration/internal/httpapi	0.061s
+exit 1
+```
+
+**这一条是「同源」的正面证据**：同一次改坏同时打红**读面标记**（`promotion_eligible`）与**晋级闸单测**
+（`TestLegacyUnfrozenCannotBePromoted`，即 409 `legacy_unfrozen` 的判据）——两者不是两份实现。
+**还原**：`conclusion.go` 回到 `b0826be5f4e89950503b0b09eb8500d96572137923903dd5a0d604342539d4d3` /
+`70c5a3187000f0218c5bfadbb81197def8762912`（逐字节一致），复跑 `ok`、exit 0。
+
+## M4 账本不可达不再保守（要求：读不到 ≠ 预注册，且读面仍 200）
+
+改动：`Registrations` 的 `err != nil` 分支从「保守 legacy」改成「按预注册对象落值」。
+改坏后 sha256 = `db323aaa90508f85f44d7d603fedf7cc4ae0d8d6e0af3c8dab48f3d927bc1112`。
+
+```
+--- FAIL: TestRegistration_LedgerFailureIsConservativeAndDistinguishable (0.00s)
+    registration_test.go:169: = {RegistrationMode:retrospective_replay EvidenceEligibility:research_only Legacy:false Unfrozen:false PromotionEligible:true …}, want legacy/unfrozen
+FAIL	tellurion-orchestration/internal/research	0.056s
+--- FAIL: TestRegistration_LedgerFailureKeepsReadFaceReadable (0.00s)
+    registration_test.go:234: registration = {… PromotionEligible:true …}, want legacy && unfrozen
+FAIL	tellurion-orchestration/internal/httpapi	0.073s
+exit 1
+```
+
+**注**：红的是**标记**不是状态码——两条用例里的 `GET` 仍是 200，正是「旧读面必须永久可读、
+账本坏了只降级标记」这条纪律的边界（读面不塌，标记不许反向洗白）。
+**还原**：回到 `7d2e7033…` / `04a7411c…`（逐字节一致），复跑 `ok`、exit 0。
+
+## M5 未装配研究账本时不再保守（要求：「没有账本」不等于「这些对象是预注册的」）
+
+改动：`httpapi.registrationOf` 的 `s.rsvc == nil` 分支改成返回 research 身份。
+改坏后 sha256 = `f51983c0aedf84a72f2fd071c2bf3a6c7d5bbf89cee15a1256eb256d5d98ab5e`。
+
+```
+--- FAIL: TestRegistration_WithoutResearchStoreIsConservative (0.00s)
+    registration_test.go:252: registration = {RegistrationMode:retrospective_replay EvidenceEligibility:research_only Legacy:false Unfrozen:false …}, want legacy && unfrozen
+FAIL	tellurion-orchestration/internal/httpapi	0.063s
+exit 1
+```
+
+**还原**：`internal/httpapi/registration.go` 回到 `5ca2a78accd9774256723e475ab59f8554fd741e889a616f7214e90be477056d` /
+`9c616d92effdf03a13ab9ee885b9084bf45a4303`（逐字节一致），复跑 `ok`、exit 0。
+
+## M6 真库坐标查询的 run 轴被旁路（要求：PG 实现与内存实现同判据）
+
+改动：`TrialsByCoordinates` 的 SQL 把 run 轴条件改成恒假（`run_id = ANY($1) AND false`），只留父作业轴。
+改坏后 sha256 = `acd9f061550145544683588c75bc11f8013c1f3746987c0e397c536f0f17afca`。
+
+```
+$ ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore/... -count=1 -run TestPGResearchTrialsByCoordinates
+--- FAIL: TestPGResearchTrialsByCoordinates (0.20s)
+    research_coordinates_test.go:49: rows = [{… TrialID:t-parent Attempt:1 ParentJobID:parent-coord …}], want t-parent + t-run
+FAIL	tellurion-orchestration/internal/pgstore	0.384s
+exit 1
+```
+
+**还原**：`git checkout -- internal/pgstore/research.go`（本验证专用 detached worktree）⇒
+`3b4ef93702f385ffac0c59274267505d6479ce9ad9485d590c4a7ed1f5603da0` /
+`a03bc80e261109a7d21fe0dff121ceafe0394d7d`（逐字节一致），复跑 `ok`、exit 0。
+
+---
+
+## 复绿与收尾自证
+
+```
+$ go test ./internal/research/... ./internal/httpapi/... -count=1 -run 'TestRegistration|TestLegacyUnfrozen'
+ok  	tellurion-orchestration/internal/research	0.056s
+ok  	tellurion-orchestration/internal/httpapi	0.068s
+exit 0
+
+$ ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore/... -count=1 -run TestPGResearchTrialsByCoordinates
+ok  	tellurion-orchestration/internal/pgstore	0.383s
+exit 0
+```
+
+六轮结束后四个文件的 sha256 与 `git hash-object` **全部回到基线**
+（`7d2e7033…`/`04a7411c…`、`b0826be5…`/`70c5a318…`、`5ca2a78a…`/`9c616d92…`、`3b4ef937…`/`a03bc80e…`），
+该 worktree `git status --porcelain` 为空（无残留）。验证 worktree 在留档后删除，共享 main checkout 全程未触碰。
