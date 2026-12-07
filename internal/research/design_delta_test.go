@@ -93,17 +93,17 @@ func TestRefTypingDistinctions(t *testing.T) {
 
 func TestBudgetCountsAttempts(t *testing.T) {
 	h := newReplayHarness(t, 2, nil)
-	first, err := h.svc.Replay(t.Context(), ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "k1"})
+	first, err := h.svc.Replay(t.Context(), ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "k1"})
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	if _, err := h.svc.Replay(t.Context(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "k2", TrialID: first.Trial.TrialID,
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "k2", TrialID: first.Trial.TrialID,
 	}); err != nil {
 		t.Fatalf("retry (attempt 2) at budget 2: %v", err)
 	}
 	if _, err := h.svc.Replay(t.Context(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "k3", TrialID: first.Trial.TrialID,
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "k3", TrialID: first.Trial.TrialID,
 	}); !errors.Is(err, ErrTrialBudgetExhausted) {
 		t.Fatalf("attempt 3 = %v, want ErrTrialBudgetExhausted", err)
 	}

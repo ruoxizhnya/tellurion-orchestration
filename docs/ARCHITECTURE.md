@@ -487,7 +487,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 
 ### 10.4 已落地：V3 M0 协议化研究主账（2026-12-06）
 
-- **分层**：`httpapi/research.go`（七条 `/api/research/*`）→ `internal/research`（`Store` port + service：登记 / 冻结 / replay 折装 / 预算 / 三态映射）→ `pgstore/research.go`（`run.research_*`）；形状来自 **`tellurion-contracts/research v0.25.1`**（本仓零复制）。
+- **分层**：`httpapi/research.go`（七条 `/api/research/*`）→ `internal/research`（`Store` port + service：登记 / 冻结 / replay 折装 / 预算 / 三态映射）→ `pgstore/research.go`（`run.research_*`）；形状来自 **`tellurion-contracts/research v0.26.1`**（本仓零复制）。
 - **主账不可变**：`run.research_specs` / `research_protocols` 只插不改（同身份换内容 ⇒ 409）；`run.research_trials` 只追加（PK `(protocol_hash, trial_id, attempt)`，重试 = 新 attempt）。
 - **replay 复用既有切窗**：service 把冻结协议的 `BaseRunSpec`（JSON 编码）交给 `parents.SubmitWalkForward`，窗锁签发、切窗、子 run 入队、指标计算全在 plan / parents / core；请求体只有幂等键与可选 `trial_id`，没有可覆盖冻结字段的入口（未知字段 400）。
 - **预算按 attempt**：`count(attempt)+1 > max_trials` ⇒ 409 `trial_budget_exhausted`（重试也占预算，trial_id 去重不算数）。

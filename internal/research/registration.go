@@ -51,6 +51,13 @@ type Registration struct {
 	PromotionEligible   bool   `json:"promotion_eligible"`
 	TrialID             string `json:"trial_id,omitempty"`
 	Reason              string `json:"reason,omitempty"`
+	// T6（additive）：这条坐标绑定的策略定义身份与绑定状态。字段缺省按三态填，
+	// 既有字段与 JSON 语义不动（设计 §10.1 additive）。
+	DefinitionHash string       `json:"definition_hash,omitempty"`
+	BindingState   BindingState `json:"binding_state,omitempty"`
+	BindingReason  string       `json:"binding_reason,omitempty"`
+	// EventKernel 恒 false：本仓没有事件引擎（capability.go 的 absent 单一出口）。
+	EventKernel bool `json:"event_kernel"`
 }
 
 // LegacyRegistration 造一个旧对象标记（reason 说明为什么判成 legacy）。
@@ -61,6 +68,11 @@ func LegacyRegistration(reason string) Registration {
 		Unfrozen:          true,
 		PromotionEligible: false,
 		Reason:            reason,
+		// 旧对象没有 research trial 行可绑定义身份：按 M0 遗留口径，
+		// 只能是 unbound_legacy，绝不是 verified。
+		BindingState:  BindingUnboundLegacy,
+		BindingReason: reason,
+		EventKernel:   EventKernelAvailable(),
 	}
 }
 
@@ -149,7 +161,7 @@ func (s *Service) Registrations(ctx context.Context, coords []Coordinate) []Regi
 			out[i] = LegacyRegistration(ReasonProtocolUnreachable)
 			continue
 		}
-		out[i] = registrationOfTrial(t, proto)
+		out[i] = s.registrationOfTrial(ctx, t, proto)
 	}
 	return out
 }
@@ -177,7 +189,11 @@ func (s *Service) protocolOf(ctx context.Context, cache map[string]*StoredProtoc
 //
 // 晋级资格走 `CheckPromotionEligibility` —— 这条判据今天是**唯一**的晋级闸，
 // 读面把它显式暴露出来，调用方不必自己再实现一遍（也不必猜）。
-func registrationOfTrial(t Trial, proto *StoredProtocol) Registration {
+//
+// 策略定义绑定**经唯一 accessor 的同一判定实现**（bindingOf）：行内 NULL ⇒
+// unbound_legacy；无解析器 ⇒ unverified；解析器与行内不一致 / 读失败 ⇒ unverified
+// 且 reason 写明（本读面不返回 error——旧读面必须可读，但仍绝不写 verified）。
+func (s *Service) registrationOfTrial(ctx context.Context, t Trial, proto *StoredProtocol) Registration {
 	mode := string(proto.Protocol.RegistrationMode)
 	elig := string(proto.Protocol.EvidenceEligibility)
 	reg := Registration{
@@ -187,6 +203,16 @@ func registrationOfTrial(t Trial, proto *StoredProtocol) Registration {
 		Unfrozen:            false,
 		TrialID:             t.TrialID,
 		Reason:              ReasonResearchRegistered,
+		EventKernel:         EventKernelAvailable(),
+	}
+	if bound, err := s.bindingOf(ctx, t, proto); err != nil {
+		reg.DefinitionHash = t.DefinitionHash
+		reg.BindingState = BindingUnverified
+		reg.BindingReason = err.Error()
+	} else {
+		reg.DefinitionHash = bound.DefinitionHash
+		reg.BindingState = bound.State
+		reg.BindingReason = bound.Reason
 	}
 	if err := CheckPromotionEligibility(mode, elig); err != nil {
 		reg.PromotionEligible = false

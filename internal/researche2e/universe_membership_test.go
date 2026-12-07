@@ -245,7 +245,7 @@ func (h *c1Harness) replayPool(t *testing.T, protocolID string) []string {
 		TrialID string `json:"trial_id"`
 	}
 	postInto(t, h.server, "/api/research/protocols/"+protocolID+"/v1/replay",
-		map[string]string{"idempotency_key": "k-" + protocolID}, http.StatusAccepted, &out)
+		map[string]string{"idempotency_key": "k-" + protocolID, "definition_hash": e2eDefinitionHash}, http.StatusAccepted, &out)
 	if out.TrialID == "" {
 		t.Fatalf("replay %s: empty trial_id", protocolID)
 	}
@@ -362,7 +362,7 @@ func TestC1UniverseFailurePaths(t *testing.T) {
 		h.registerProtocol(t, p, http.StatusCreated)
 		var out map[string]any
 		postInto(t, h.server, "/api/research/protocols/"+p.ProtocolID+"/v1/replay",
-			map[string]string{"idempotency_key": "k1"}, http.StatusConflict, &out)
+			map[string]string{"idempotency_key": "k1", "definition_hash": e2eDefinitionHash}, http.StatusConflict, &out)
 		if !strings.Contains(mustJSON(t, out), "universe_unavailable") {
 			t.Fatalf("body = %v, want universe_unavailable（缺 listing 不得默认放行）", out)
 		}
@@ -381,7 +381,7 @@ func TestC1UniverseFailurePaths(t *testing.T) {
 		h.registerProtocol(t, p, http.StatusCreated)
 		var out map[string]any
 		postInto(t, h.server, "/api/research/protocols/"+p.ProtocolID+"/v1/replay",
-			map[string]string{"idempotency_key": "k1"}, http.StatusServiceUnavailable, &out)
+			map[string]string{"idempotency_key": "k1", "definition_hash": e2eDefinitionHash}, http.StatusServiceUnavailable, &out)
 		if !strings.Contains(mustJSON(t, out), "universe_resolver_unavailable") {
 			t.Fatalf("body = %v, want universe_resolver_unavailable", out)
 		}

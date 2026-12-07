@@ -21,7 +21,7 @@ import (
 
 func TestReplayResolvesMembersAndInjectsStockPool(t *testing.T) {
 	h := newReplayHarness(t, 3, nil)
-	req := ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1"}
+	req := ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1"}
 	if _, err := h.svc.Replay(context.Background(), req); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestReplayResolvesMembersAndInjectsStockPool(t *testing.T) {
 func TestReplayRequiresMemberResolver(t *testing.T) {
 	h := newReplayHarnessWith(t, 3, nil, func(o *Options) { o.UniverseMembers = nil })
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r",
 	}); !errors.Is(err, ErrUniverseResolverUnavailable) {
 		t.Fatalf("replay without resolver = %v, want ErrUniverseResolverUnavailable", err)
 	}
@@ -93,7 +93,7 @@ func TestReplayRejectsIncompleteListing(t *testing.T) {
 				o.UniverseMembers = &fakeUniverseMembers{res: res}
 			})
 			if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-				ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r",
+				ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r",
 			}); !errors.Is(err, ErrUniverseUnavailable) {
 				t.Fatalf("replay = %v, want ErrUniverseUnavailable（缺 listing 不得默认放行）", err)
 			}
@@ -126,7 +126,7 @@ func TestReplayRejectsNonResearchOnly(t *testing.T) {
 				o.UniverseMembers = &fakeUniverseMembers{res: res}
 			})
 			if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-				ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r",
+				ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r",
 			}); !errors.Is(err, ErrUniverseNotResearchOnly) {
 				t.Fatalf("replay = %v, want ErrUniverseNotResearchOnly（消费侧必须自拒非研究档）", err)
 			}
@@ -156,7 +156,7 @@ func TestReplayRejectsResolutionIdentityDrift(t *testing.T) {
 				o.UniverseMembers = &fakeUniverseMembers{res: res}
 			})
 			if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-				ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r",
+				ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r",
 			}); !errors.Is(err, c.want) {
 				t.Fatalf("replay = %v, want %v", err, c.want)
 			}
@@ -172,7 +172,7 @@ func TestReplayResolverFailureDoesNotCount(t *testing.T) {
 		o.UniverseMembers = &fakeUniverseMembers{err: ErrUniverseResolverUnavailable}
 	})
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r",
 	}); !errors.Is(err, ErrUniverseResolverUnavailable) {
 		t.Fatalf("replay = %v, want ErrUniverseResolverUnavailable", err)
 	}

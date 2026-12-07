@@ -48,8 +48,11 @@ type Trial struct {
 	ParentJobID     string `json:"parent_job_id,omitempty"`
 	RunID           string `json:"run_id,omitempty"`
 	AgentRunID      string `json:"agent_run_id,omitempty"`
-	Status          string `json:"status"`
-	Reason          string `json:"reason,omitempty"`
+	// DefinitionHash 是本行绑定的策略定义身份（M1 T6；64 位小写 hex）。
+	// 空 = M0 遗留行没有定义身份（DB 里是 NULL），**不是**「默认定义」。
+	DefinitionHash string `json:"definition_hash,omitempty"`
+	Status         string `json:"status"`
+	Reason         string `json:"reason,omitempty"`
 	// IdempotencyKey 是 replay 提交的幂等键（唯一索引；空 = 非 replay 行）。
 	IdempotencyKey string    `json:"-"`
 	CreatedAt      time.Time `json:"created_at"`
@@ -215,11 +218,24 @@ func (m *MemoryStore) AppendTrial(ctx context.Context, t Trial) (bool, error) {
 			}
 			// 同键同 attempt 但载荷不同 ⇒ 冲突（幂等不等于允许覆盖）。
 			if existing.ParentJobID != t.ParentJobID || existing.RunID != t.RunID ||
+				existing.DefinitionHash != t.DefinitionHash ||
 				existing.Status != t.Status || existing.Reason != t.Reason {
 				return false, fmt.Errorf("%w: idempotency key %q replayed with a different payload",
 					ErrConflict, key)
 			}
 			return false, nil
+		}
+	}
+	// T6：同一 (protocol_hash, trial_id) 已有非 NULL definition_hash 时，新 attempt
+	// 必须相等；不同定义 = 换了实验。legacy NULL 不约束（也不被回填）。
+	if bound := strings.TrimSpace(t.DefinitionHash); bound != "" {
+		for i := range m.trials {
+			e := m.trials[i]
+			if e.ProtocolHash == t.ProtocolHash && e.TrialID == t.TrialID &&
+				strings.TrimSpace(e.DefinitionHash) != "" && e.DefinitionHash != bound {
+				return false, fmt.Errorf("%w: trial %s is bound to %s, attempt carries %s",
+					ErrStrategyDefinitionMismatch, t.TrialID, e.DefinitionHash, bound)
+			}
 		}
 	}
 	for i := range m.trials {
@@ -228,7 +244,9 @@ func (m *MemoryStore) AppendTrial(ctx context.Context, t Trial) (bool, error) {
 			continue
 		}
 		// 同一个 attempt 只允许一条：载荷不同 ⇒ 冲突（不许覆盖旧 attempt）。
-		if e.ParentJobID != t.ParentJobID || e.RunID != t.RunID || e.Status != t.Status || e.Reason != t.Reason {
+		if e.ParentJobID != t.ParentJobID || e.RunID != t.RunID ||
+			e.DefinitionHash != t.DefinitionHash ||
+			e.Status != t.Status || e.Reason != t.Reason {
 			return false, fmt.Errorf("%w: attempt %s#%d already recorded with different payload",
 				ErrConflict, t.TrialID, t.Attempt)
 		}

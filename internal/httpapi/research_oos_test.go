@@ -96,7 +96,7 @@ func registerAndReplay(t *testing.T, s *Server, key string) string {
 	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols", protoBody); code != http.StatusCreated {
 		t.Fatalf("protocol = %d (%s), want 201", code, resp)
 	}
-	code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", fmt.Sprintf(`{"idempotency_key":%q}`, key))
+	code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", fmt.Sprintf(`{"idempotency_key":%q,"definition_hash":%q}`, key, researchDefinitionHash))
 	if code != http.StatusAccepted {
 		t.Fatalf("replay = %d (%s), want 202", code, resp)
 	}
@@ -197,7 +197,7 @@ func TestResearchOOSEvidenceWithoutParentJobIs409(t *testing.T) {
 		t.Fatalf("protocol = %d (%s), want 201", code, resp)
 	}
 	// 提交失败：attempt 仍入账（计数不丢），但没有父作业。
-	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"oos-http-3"}`); code == http.StatusAccepted {
+	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", fmt.Sprintf(`{"idempotency_key":"oos-http-3","definition_hash":%q}`, researchDefinitionHash)); code == http.StatusAccepted {
 		t.Fatalf("replay = %d (%s), want failure", code, resp)
 	}
 	code, resp := do(t, s, http.MethodGet, "/api/research/protocols/m0-replay-01/v1/trials", "")

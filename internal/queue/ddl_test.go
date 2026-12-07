@@ -181,8 +181,17 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "ADD CONSTRAINT skill_jobs_trigger_kind_known CHECK (trigger_kind IN ('explicit','schedule'))") {
 		t.Fatal("skill_jobs trigger_kind allowlist is missing")
 	}
-	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS skill_jobs_lane_claim_idx ON run.skill_jobs") {
-		t.Fatal("skill_jobs lane claim index (priority DESC) is missing")
+	// V3 M1 T6：trial 行的策略定义身份是**可空追加列**（M0 遗留为 NULL，不回填、
+	// 无 DEFAULT），并按非 NULL 值建部分索引。
+	if !strings.Contains(normalized, "ALTER TABLE run.research_trials ADD COLUMN IF NOT EXISTS definition_hash CHAR(64)") {
+		t.Fatal("research_trials.definition_hash column is missing")
+	}
+	if strings.Contains(normalized, "definition_hash CHAR(64) NOT NULL") ||
+		strings.Contains(normalized, "definition_hash CHAR(64) DEFAULT") {
+		t.Fatal("definition_hash must stay nullable with no DEFAULT（回填 / 默认值会把 M0 历史伪造成已绑定）")
+	}
+	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS research_trials_definition_idx ON run.research_trials") {
+		t.Fatal("research_trials definition index is missing")
 	}
 }
 

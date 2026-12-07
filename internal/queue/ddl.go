@@ -588,6 +588,19 @@ var migrations = []string{
 				  AND evidence_eligibility IN ('research_only'));
 		END IF;
 	END $$`,
+
+	// ── 2026-12-07 V3.0 M1 T6：trial 行的策略定义身份 ────────────────────────
+	//
+	// **可空**：M0 遗留行没有策略定义身份（NULL = 这次试验没有 definition_hash）。
+	// **不回填、不给 DEFAULT** —— 回填会把历史伪造成「已绑定」；新行由 replay 写入
+	// 请求自带的 definition_hash（本仓只记账，不重算：算法归 strategy）。
+	//
+	// 列宽 CHAR(64) 与 content_hash 同先例，读侧 TrimSpace 后比较（列宽是存储事实，
+	// 不是语义）。
+	`ALTER TABLE run.research_trials ADD COLUMN IF NOT EXISTS definition_hash CHAR(64)`,
+	// 读面按定义身份查「哪些 trial 用了这份策略定义」；NULL 行不建索引。
+	`CREATE INDEX IF NOT EXISTS research_trials_definition_idx
+		ON run.research_trials (definition_hash) WHERE definition_hash IS NOT NULL`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

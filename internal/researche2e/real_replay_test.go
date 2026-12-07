@@ -342,7 +342,7 @@ func TestRealReplayAgainstStack(t *testing.T) {
 	var replay realReplayBody
 	raw = stack.call(t, http.MethodPost,
 		"/api/research/protocols/"+protocolID+"/v1/replay",
-		map[string]string{"idempotency_key": firstKey},
+		map[string]string{"idempotency_key": firstKey, "definition_hash": e2eDefinitionHash},
 		http.StatusAccepted, http.StatusOK)
 	if err := json.Unmarshal(raw, &replay); err != nil {
 		t.Fatalf("decode replay: %v (%s)", err, string(raw))
@@ -405,7 +405,7 @@ func TestRealReplayAgainstStack(t *testing.T) {
 	var retry realReplayBody
 	raw = stack.call(t, http.MethodPost,
 		"/api/research/protocols/"+protocolID+"/v1/replay",
-		map[string]string{"idempotency_key": protocolID + "-a2", "trial_id": replay.TrialID},
+		map[string]string{"idempotency_key": protocolID + "-a2", "definition_hash": e2eDefinitionHash, "trial_id": replay.TrialID},
 		http.StatusAccepted, http.StatusOK)
 	if err := json.Unmarshal(raw, &retry); err != nil {
 		t.Fatalf("decode retry: %v (%s)", err, string(raw))

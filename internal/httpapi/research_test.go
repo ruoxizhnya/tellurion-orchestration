@@ -20,6 +20,9 @@ import (
 	"tellurion-orchestration/internal/research"
 )
 
+// researchDefinitionHash 是 T6 请求侧必填的合法定义身份（64 位小写 hex）。
+const researchDefinitionHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // ownerFixture 是 data / analytics 的契约级 httptest 夹具：只回身份三元组。
 // 身份键按**真实 owner wire** 走：data 回 `universe_id`，analytics 回 `label_id`
 // （C1 联调订正——旧夹具回 `id`，会让按 `id` 解码的客户端假绿）。
@@ -343,7 +346,7 @@ func TestResearchReplayHTTP(t *testing.T) {
 	}
 	mustDecode(t, resp, &protoReg)
 
-	replayBody := `{"idempotency_key":"replay-1"}`
+	replayBody := `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"replay-1"}`
 	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", replayBody)
 	if code != http.StatusAccepted {
 		t.Fatalf("replay = %d (%s), want 202", code, resp)
@@ -376,14 +379,14 @@ func TestResearchReplayHTTP(t *testing.T) {
 	}
 
 	// 覆盖冻结字段：请求里塞日期 ⇒ 传输层 400（不是「被忽略」）。
-	override := `{"idempotency_key":"replay-2","start_date":"2020-01-01"}`
+	override := `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"replay-2","start_date":"2020-01-01"}`
 	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", override); code != http.StatusBadRequest {
 		t.Fatalf("override = %d (%s), want 400", code, resp)
 	}
 
 	// 重试：同 trial_id 新 attempt ⇒ 202，attempt=2；预算（max_trials=2）不因此耗尽。
 	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay",
-		fmt.Sprintf(`{"idempotency_key":"replay-1-retry","trial_id":%q}`, first.TrialID))
+		fmt.Sprintf(`{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"replay-1-retry","trial_id":%q}`, first.TrialID))
 	if code != http.StatusAccepted || !strings.Contains(resp, `"attempt":2`) {
 		t.Fatalf("retry = %d (%s), want 202 attempt 2", code, resp)
 	}
@@ -395,11 +398,11 @@ func TestResearchReplayHTTP(t *testing.T) {
 	}
 
 	// 第二 trial 用尽预算（max_trials=2 ⇒ 还能再开一个），第三个 ⇒ 409。
-	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"replay-3"}`)
+	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"replay-3"}`)
 	if code != http.StatusAccepted {
 		t.Fatalf("second trial = %d (%s), want 202", code, resp)
 	}
-	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"replay-4"}`)
+	code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"replay-4"}`)
 	if code != http.StatusConflict || !strings.Contains(resp, "trial_budget_exhausted") {
 		t.Fatalf("budget = %d (%s), want 409 trial_budget_exhausted", code, resp)
 	}
@@ -426,7 +429,7 @@ func TestResearchMissingCalendarIs503(t *testing.T) {
 	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols", protoBody); code != http.StatusCreated {
 		t.Fatalf("protocol = %d (%s)", code, resp)
 	}
-	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"k1"}`); code != http.StatusServiceUnavailable || !strings.Contains(resp, "calendar_unavailable") {
+	if code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"k1"}`); code != http.StatusServiceUnavailable || !strings.Contains(resp, "calendar_unavailable") {
 		t.Fatalf("replay without calendar = %d (%s), want 503", code, resp)
 	}
 }
@@ -501,7 +504,7 @@ func TestResearchReplayUniverseFailureCodes(t *testing.T) {
 			}
 			mustDecode(t, resp, &protoReg)
 
-			code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"k1"}`)
+			code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"definition_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","idempotency_key":"k1"}`)
 			if code != c.wantCode || !strings.Contains(resp, c.wantBody) {
 				t.Fatalf("replay = %d (%s), want %d %s", code, resp, c.wantCode, c.wantBody)
 			}
@@ -511,6 +514,35 @@ func TestResearchReplayUniverseFailureCodes(t *testing.T) {
 			count, err := store.CountAttempts(context.Background(), protoReg.ContentHash)
 			if err != nil || count != 0 {
 				t.Fatalf("attempt count = %d / %v, want 0（提交前失败不占预算）", count, err)
+			}
+		})
+	}
+}
+
+// TestReplayRequiresDefinitionHash 钉住 T6 的请求侧硬闸：缺 ⇒ 400
+// definition_hash_required；非 64 位小写 hex ⇒ 400 definition_hash_invalid。
+// 校验在查主账之前（不注册协议也应先撞这两个码）。
+func TestReplayRequiresDefinitionHash(t *testing.T) {
+	s, store := newResearchServer(t, &fakeWFSubmitter{}, nil, calendarStub(nil))
+	cases := []struct {
+		name string
+		body string
+		code string
+	}{
+		{"missing", `{"idempotency_key":"k1"}`, "definition_hash_required"},
+		{"empty", `{"idempotency_key":"k1","definition_hash":""}`, "definition_hash_required"},
+		{"too_short", `{"idempotency_key":"k1","definition_hash":"abc"}`, "definition_hash_invalid"},
+		{"uppercase", `{"idempotency_key":"k1","definition_hash":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}`, "definition_hash_invalid"},
+		{"non_hex", `{"idempotency_key":"k1","definition_hash":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}`, "definition_hash_invalid"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, resp := do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", c.body)
+			if code != http.StatusBadRequest || !strings.Contains(resp, c.code) {
+				t.Fatalf("replay = %d (%s), want 400 %s", code, resp, c.code)
+			}
+			if count, err := store.CountAttempts(context.Background(), ""); err != nil || count != 0 {
+				t.Fatalf("attempt count = %d / %v, want 0（不得落没身份的行）", count, err)
 			}
 		})
 	}

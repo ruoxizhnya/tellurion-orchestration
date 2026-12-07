@@ -25,6 +25,9 @@ func intPtr(v int) *int { return &v }
 
 var fixedNow = time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
 
+// testDefinitionHash 是 T6 请求侧必填的合法定义身份（64 位小写 hex）。
+const testDefinitionHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // fixtureSpec 构造一份通过校验的 ResearchSpec（hash 由实现算出，测试只比较稳定性）。
 func fixtureSpec(t *testing.T) ResearchSpec {
 	t.Helper()
@@ -423,7 +426,7 @@ func newReplayHarnessWith(t *testing.T, maxTrials int, days []time.Time, tune fu
 
 func TestReplayIdempotent(t *testing.T) {
 	h := newReplayHarness(t, 3, nil)
-	req := ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1"}
+	req := ReplayRequest{ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1"}
 	first, err := h.svc.Replay(context.Background(), req)
 	if err != nil {
 		t.Fatalf("first replay: %v", err)
@@ -447,13 +450,13 @@ func TestReplayIdempotent(t *testing.T) {
 func TestTrialRetryCounts(t *testing.T) {
 	h := newReplayHarness(t, 3, nil)
 	first, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1",
 	})
 	if err != nil {
 		t.Fatalf("first replay: %v", err)
 	}
 	retry, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1-retry",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1-retry",
 		TrialID: first.Trial.TrialID,
 	})
 	if err != nil {
@@ -481,12 +484,12 @@ func TestTrialRetryCounts(t *testing.T) {
 func TestTrialBudgetExhausted(t *testing.T) {
 	h := newReplayHarness(t, 1, nil)
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1",
 	}); err != nil {
 		t.Fatalf("first replay: %v", err)
 	}
 	_, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-2",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-2",
 	})
 	if !errors.Is(err, ErrTrialBudgetExhausted) {
 		t.Fatalf("second trial = %v, want ErrTrialBudgetExhausted", err)
@@ -494,7 +497,7 @@ func TestTrialBudgetExhausted(t *testing.T) {
 	// 重试也占预算（设计 §5.2：重试 = 新 attempt，attempt 计数）。max_trials=1 ⇒
 	// 第二次尝试（无论新 trial 还是重试）都超预算。
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-3",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-3",
 		TrialID: strings.Repeat("0", 32),
 	}); !errors.Is(err, ErrTrialBudgetExhausted) {
 		t.Fatalf("retry at budget = %v, want ErrTrialBudgetExhausted（重试也占预算）", err)
@@ -505,7 +508,7 @@ func TestReplayUsesFrozenPlan(t *testing.T) {
 	days := []time.Time{time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)}
 	h := newReplayHarness(t, 3, days)
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-1",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-1",
 	}); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -540,14 +543,14 @@ func TestReplayUsesFrozenPlan(t *testing.T) {
 func TestReplayRejectsUnknownTrialIDAndMissingCalendar(t *testing.T) {
 	h := newReplayHarness(t, 3, nil)
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r", TrialID: "not-a-trial",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r", TrialID: "not-a-trial",
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("unknown trial = %v, want ErrInvalidInput", err)
 	}
 	h2 := newReplayHarness(t, 3, nil)
 	h2.svc.o.Calendar = nil
 	if _, err := h2.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "r2",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "r2",
 	}); !errors.Is(err, ErrCalendarUnavailable) {
 		t.Fatalf("missing calendar = %v, want ErrCalendarUnavailable", err)
 	}
@@ -557,7 +560,7 @@ func TestReplayFailureStillCounts(t *testing.T) {
 	h := newReplayHarness(t, 3, nil)
 	h.submit.fail = errors.New("core unreachable")
 	if _, err := h.svc.Replay(context.Background(), ReplayRequest{
-		ProtocolID: "m0-replay-01", Version: V1, IdempotencyKey: "replay-fail",
+		ProtocolID: "m0-replay-01", Version: V1, DefinitionHash: testDefinitionHash, IdempotencyKey: "replay-fail",
 	}); err == nil {
 		t.Fatal("replay with failing submitter returned nil error")
 	}

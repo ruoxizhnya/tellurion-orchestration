@@ -1,7 +1,7 @@
 // Package research 是 V3.0 M0-01 在 orchestration 的编排腿：协议主账、不可变版本、
 // trial 操作计数与三态结论映射。
 //
-// 形状一律来自 `tellurion-contracts/research`（v0.25.1，已发布 tag）：本包**不再
+// 形状一律来自 `tellurion-contracts/research`（v0.26.1，已发布 tag）：本包**不再
 // 自带一份 wire 形状**——两个仓各写一份 canonical/hash，会让「同一条协议在两个仓
 // 算出两个 hex」成为常态。这里只保留编排独有的事：
 //
@@ -76,6 +76,10 @@ var (
 	ErrCalendarUnavailable  = errors.New("research: trading calendar source is not available")
 	ErrSubmitterUnavailable = errors.New("research: walk-forward submitter is not configured")
 	ErrReplayAttemptFailed  = errors.New("research: the idempotent replay refers to a failed attempt")
+	// T6：策略定义身份的请求侧校验与坐标侧一致性（三态见 binding.go）。
+	ErrDefinitionHashRequired     = errors.New("research: definition_hash is required")
+	ErrDefinitionHashInvalid      = errors.New("research: definition_hash must be 64 lowercase hex characters")
+	ErrStrategyDefinitionMismatch = errors.New("research: strategy definition does not match the trial's bound definition")
 	// C1：replay 前的票池成员解析门（判据见 universe.go）。
 	ErrUniverseResolverUnavailable = errors.New("research: universe member resolver is not available")
 	ErrUniverseUnavailable         = errors.New("research: universe membership is unavailable or incomplete")

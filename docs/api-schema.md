@@ -504,6 +504,9 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `evidence_attempt_not_stored` | 500 | 相关性：上游失败**且**失败尝试没写进 `run.evidence_attempts`（留痕丢失） | 告警；门禁侧此时**无法区分**「没做」与「做了但失败」，不得当成正常 502 |
 | `evidence_unavailable` | 503 | 证据包读面（B2）：至少一类证据这次读不到（账本读取失败 / 行存在但 `report_ref`、`report_hash` 残缺）。报文逐类给 `reason`，`error` 点名读不到的类 | **不得**当成「没有证据」放行或补做；按可重试错误处理（账本恢复后重读）；只有 `status=absent` 才是「确实没有」 |
 | `auth_unavailable` | 503 | 受保护路由未装配鉴权闸，或无 `JWT_SECRET` 时访问写端点（第 2 态） | 联系运维；补 secret 或改用只读面，不重试业务 |
+| `definition_hash_required` | 400 | research replay 缺 `definition_hash`（或为空） | 补 64 位小写 hex 的定义身份后重试；**不得**用空串 / 默认定义补齐 |
+| `definition_hash_invalid` | 400 | `definition_hash` 非 64 位小写 hex（长度 / 大写 / 非 hex 字符） | 修正取值；本仓只记账、不重算（算法归 strategy） |
+| `strategy_definition_mismatch` | 409 | 同 `(protocol_hash, trial_id)` 已有非 NULL `definition_hash`，新 attempt 换了定义；或注入的解析器与行内值不一致 | **不重试**：换策略定义 = 换了实验，应开新 trial；复核客户端带错定义身份 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -571,7 +574,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
   `TestLogAuthPosture`（第 3 态 WARN 两件事齐）、`TestAuthState3NonLoopbackServesWrites`（非回环 + 显式声明 → 能起且写面 202）。
 ## 9. 协议化研究（V3 M0-01，2026-12-06）
 
-> 形状归 **`tellurion-contracts/research`（`v0.25.1` 已发布）**：本仓不复制第二份 wire 形状，canonical/hash 与 Validate 全部调用契约实现（`internal/research` 只保留存储、replay 折装、预算与三态映射）。全部路由 `service` 角色。
+> 形状归 **`tellurion-contracts/research`（`v0.26.1` 已发布）**：本仓不复制第二份 wire 形状，canonical/hash 与 Validate 全部调用契约实现（`internal/research` 只保留存储、replay 折装、预算与三态映射）。全部路由 `service` 角色。
 
 | 方法 / 路径 | 用途 | 状态码 |
 |---|---|---|
@@ -579,7 +582,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `GET /api/research/specs/{id}/{version}` | 读回 identity + canonical | 200 / 404 `research_not_found` |
 | `POST /api/research/protocols` | 登记协议（创建即冻结；校验全部 refs） | 201 / 200 / 400 / 404 `ref_not_found` / 409 `ref_hash_mismatch` / 409 `research_conflict` |
 | `GET /api/research/protocols/{id}/{version}` | 读回 identity + canonical + 冻结身份 | 200 / 404 |
-| `POST /api/research/protocols/{id}/{version}/replay` | 按冻结协议启动 replay | 202 新建 attempt / 200 幂等重放 / 400 / 409 `trial_budget_exhausted` / 503 `calendar_unavailable` / 503 `walkforward_unavailable` / 503 `universe_resolver_unavailable` / 409 `universe_unavailable` / 409 `universe_not_research_only` |
+| `POST /api/research/protocols/{id}/{version}/replay` | 按冻结协议启动 replay（`definition_hash` **必填**） | 202 新建 attempt / 200 幂等重放 / 400 `definition_hash_required` / 400 `definition_hash_invalid` / 409 `strategy_definition_mismatch` / 400 `invalid_params` / 409 `trial_budget_exhausted` / 503 `calendar_unavailable` / 503 `walkforward_unavailable` / 503 `universe_resolver_unavailable` / 409 `universe_unavailable` / 409 `universe_not_research_only` |
 | `GET /api/research/protocols/{id}/{version}/trials` | trial / attempt 列表 + 计数 | 200 / 404 |
 | `GET /api/research/trials/{trial_id}` | 单 trial 全部 attempt + 三态结论 | 200 / 404 |
 | `POST /api/research/trials/{trial_id}/oos-evidence` | **生产**该 trial 最新 attempt 的 OOS 证据（**无入参**） | 201 新建 / 200 同载荷幂等 / 409 `replay_not_ready` / 409 `window_lock_incomplete` / 409 `run_not_ready` / 409 `run_not_found` / 409 `version_hash_unavailable` / 502 `core_rejected` / 503 `core_unavailable` / 503 `oos_producer_unavailable` |
@@ -588,7 +591,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 
 **C3 错误码补充（OOS 生产者侧，2026-12-07）**：core 读不到 / 拒绝是依赖面问题（`503 core_unavailable` / `502 core_rejected`）；「子 run 还没跑完」「锁没复判」「缺 version_hash」是状态问题（`409 run_not_ready` / `409 window_lock_incomplete` / `409 version_hash_unavailable`）；trial 还没有 `parent_job_id` ⇒ `409 replay_not_ready`；生产端点未装配 ⇒ `503 oos_producer_unavailable`。
 
-**入参纪律**：`replay` 只接受 `{idempotency_key, trial_id?}`——**没有**日期 / 票池 / 成本 / 参数；未知字段由 `DisallowUnknownFields` 直接 400（「传个日期想覆盖冻结值」在传输层就失败）。`GET trial` 的结论**不接受**调用方自报成交数或环境故障：`overall_pass` 来自 core 指标、逐折成交数来自 core 逐窗 `total_trades`（`research.TradeCountSource`），读不到 ⇒ `inconclusive`（`trade_count_unavailable`）。
+**入参纪律**：`replay` 只接受 `{idempotency_key, definition_hash, trial_id?}`——`definition_hash` 是**必填**的 64 位小写 hex（T6，2026-12-07；空 ⇒ 400 `definition_hash_required`，坏 hex ⇒ 400 `definition_hash_invalid`）；**没有**日期 / 票池 / 成本 / 参数；未知字段由 `DisallowUnknownFields` 直接 400（「传个日期想覆盖冻结值」在传输层就失败）。同 `(protocol_hash, trial_id)` 换定义 ⇒ 409 `strategy_definition_mismatch`（换定义 = 换实验，不是重试）；读回 NULL 的 M0 遗留行只能报 `unbound_legacy`，**绝不**报 verified。`GET trial` 的结论**不接受**调用方自报成交数或环境故障：`overall_pass` 来自 core 指标、逐折成交数来自 core 逐窗 `total_trades`（`research.TradeCountSource`），读不到 ⇒ `inconclusive`（`trade_count_unavailable`）。
 
 **三态优先级**：依赖不可用（core / data / DB / 账本连接失败 / 门未装配）⇒ `environment_failed`，高于 `inconclusive`；账本可达但该类证据缺失或坐标残缺 ⇒ `inconclusive`；未执行 ⇒ `uncovered`；`failed` 一旦成立不被后续环境故障改判。M0 的 `passed` 也只是 `research_only`，**不产生 champion 资格**（`legacy/unfrozen` 与 `retrospective_replay` 均不可晋级）。
 

@@ -581,6 +581,14 @@ func classify(err error) (int, string) {
 	// `ErrInvalidInput` 之类的兜底吞成 invalid_params。
 	case errors.Is(err, research.ErrHashMismatch):
 		return http.StatusBadRequest, "hash_mismatch"
+	// T6：定义身份请求侧校验 / 坐标侧一致性。顺序在 ErrInvalidInput 之前，
+	// 让 400 的具名码不被兜底吞成 invalid_params。
+	case errors.Is(err, research.ErrDefinitionHashRequired):
+		return http.StatusBadRequest, "definition_hash_required"
+	case errors.Is(err, research.ErrDefinitionHashInvalid):
+		return http.StatusBadRequest, "definition_hash_invalid"
+	case errors.Is(err, research.ErrStrategyDefinitionMismatch):
+		return http.StatusConflict, "strategy_definition_mismatch"
 	case errors.Is(err, research.ErrRefNotFound):
 		return http.StatusNotFound, "ref_not_found"
 	case errors.Is(err, research.ErrRefHashMismatch):

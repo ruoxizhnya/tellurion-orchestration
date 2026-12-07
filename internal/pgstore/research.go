@@ -210,11 +210,12 @@ func scanTrial(row pgx.Row) (research.Trial, error) {
 		t               research.Trial
 		parentJobID     sql.NullString
 		runID, agentID  sql.NullString
+		definitionHash  sql.NullString
 		reason, idemKey sql.NullString
 		createdAt       time.Time
 	)
 	err := row.Scan(&t.ProtocolHash, &t.ProtocolID, &t.ProtocolVersion, &t.TrialID, &t.Attempt,
-		&parentJobID, &runID, &agentID, &t.Status, &reason, &idemKey, &createdAt)
+		&parentJobID, &runID, &agentID, &definitionHash, &t.Status, &reason, &idemKey, &createdAt)
 	if err != nil {
 		return t, err
 	}
@@ -222,6 +223,7 @@ func scanTrial(row pgx.Row) (research.Trial, error) {
 	t.ParentJobID = parentJobID.String
 	t.RunID = runID.String
 	t.AgentRunID = agentID.String
+	t.DefinitionHash = strings.TrimSpace(definitionHash.String)
 	t.Reason = reason.String
 	t.IdempotencyKey = idemKey.String
 	t.CreatedAt = createdAt.UTC()
@@ -229,7 +231,7 @@ func scanTrial(row pgx.Row) (research.Trial, error) {
 }
 
 const trialColumns = `protocol_hash, protocol_id, protocol_version, trial_id, attempt,
-	parent_job_id, run_id, agent_run_id, status, reason, idempotency_key, created_at`
+	parent_job_id, run_id, agent_run_id, definition_hash, status, reason, idempotency_key, created_at`
 
 // AppendTrial 见 research.Store 的契约注释。
 func (r *Research) AppendTrial(ctx context.Context, t research.Trial) (bool, error) {
@@ -247,13 +249,15 @@ func (r *Research) AppendTrial(ctx context.Context, t research.Trial) (bool, err
 				storedAttempt int
 				storedParent  sql.NullString
 				storedRun     sql.NullString
+				storedHash    sql.NullString
 				storedStatus  string
 				storedReason  sql.NullString
 			)
 			scanErr := tx.QueryRow(ctx, `
-				SELECT trial_id, attempt, parent_job_id, run_id, status, reason FROM run.research_trials
+				SELECT trial_id, attempt, parent_job_id, run_id, definition_hash, status, reason
+				FROM run.research_trials
 				WHERE idempotency_key = $1`, key).
-				Scan(&storedTrial, &storedAttempt, &storedParent, &storedRun, &storedStatus, &storedReason)
+				Scan(&storedTrial, &storedAttempt, &storedParent, &storedRun, &storedHash, &storedStatus, &storedReason)
 			switch {
 			case scanErr == nil:
 				if storedTrial != t.TrialID || storedAttempt != t.Attempt {
@@ -262,6 +266,7 @@ func (r *Research) AppendTrial(ctx context.Context, t research.Trial) (bool, err
 				}
 				// 同键同 attempt 但载荷不同 ⇒ 冲突（幂等不等于允许覆盖）。
 				if storedParent.String != t.ParentJobID || storedRun.String != t.RunID ||
+					strings.TrimSpace(storedHash.String) != strings.TrimSpace(t.DefinitionHash) ||
 					storedStatus != t.Status || storedReason.String != t.Reason {
 					return fmt.Errorf("%w: idempotency key %q replayed with a different payload", research.ErrConflict, key)
 				}
@@ -271,19 +276,40 @@ func (r *Research) AppendTrial(ctx context.Context, t research.Trial) (bool, err
 				return fmt.Errorf("pgstore: research trial key lookup: %w", scanErr)
 			}
 		}
+		// T6：同一 (protocol_hash, trial_id) 已有非 NULL definition_hash 时，新 attempt
+		// 必须相等；不同定义 = 换了实验。legacy NULL 不约束（也不被回填）。
+		if bound := strings.TrimSpace(t.DefinitionHash); bound != "" {
+			var stored string
+			scanErr := tx.QueryRow(ctx, `
+				SELECT definition_hash FROM run.research_trials
+				WHERE protocol_hash = $1 AND trial_id = $2 AND definition_hash IS NOT NULL
+				LIMIT 1`, t.ProtocolHash, t.TrialID).Scan(&stored)
+			switch {
+			case scanErr == nil:
+				if strings.TrimSpace(stored) != bound {
+					return fmt.Errorf("%w: trial %s is bound to %s, attempt carries %s",
+						research.ErrStrategyDefinitionMismatch, t.TrialID, strings.TrimSpace(stored), bound)
+				}
+			case errors.Is(scanErr, pgx.ErrNoRows):
+			default:
+				return fmt.Errorf("pgstore: research trial definition lookup: %w", scanErr)
+			}
+		}
 		var (
 			storedParent sql.NullString
 			storedRun    sql.NullString
+			storedHash   sql.NullString
 			storedReason sql.NullString
 			storedStatus string
 		)
 		scanErr := tx.QueryRow(ctx, `
-			SELECT parent_job_id, run_id, status, reason FROM run.research_trials
+			SELECT parent_job_id, run_id, definition_hash, status, reason FROM run.research_trials
 			WHERE protocol_hash = $1 AND trial_id = $2 AND attempt = $3`,
-			t.ProtocolHash, t.TrialID, t.Attempt).Scan(&storedParent, &storedRun, &storedStatus, &storedReason)
+			t.ProtocolHash, t.TrialID, t.Attempt).Scan(&storedParent, &storedRun, &storedHash, &storedStatus, &storedReason)
 		switch {
 		case scanErr == nil:
 			if storedParent.String != t.ParentJobID || storedRun.String != t.RunID ||
+				strings.TrimSpace(storedHash.String) != strings.TrimSpace(t.DefinitionHash) ||
 				storedStatus != t.Status || storedReason.String != t.Reason {
 				return fmt.Errorf("%w: attempt %s#%d already recorded with different payload",
 					research.ErrConflict, t.TrialID, t.Attempt)
@@ -296,10 +322,11 @@ func (r *Research) AppendTrial(ctx context.Context, t research.Trial) (bool, err
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO run.research_trials
 				(protocol_hash, protocol_id, protocol_version, trial_id, attempt,
-				 parent_job_id, run_id, agent_run_id, status, reason, idempotency_key, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+				 parent_job_id, run_id, agent_run_id, definition_hash, status, reason, idempotency_key, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
 			t.ProtocolHash, t.ProtocolID, t.ProtocolVersion, t.TrialID, t.Attempt,
 			nullableText(t.ParentJobID), nullableText(t.RunID), nullableText(t.AgentRunID),
+			nullableText(t.DefinitionHash),
 			t.Status, nullableText(t.Reason), nullableText(t.IdempotencyKey), t.CreatedAt); err != nil {
 			return fmt.Errorf("pgstore: insert research trial: %w", err)
 		}

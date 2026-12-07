@@ -118,6 +118,9 @@ func (a testAuth) Authorize(*http.Request) (string, error) { return a.sub, nil }
 // TestE2EProtocolFlow 是设计 §9.2 步骤 1–5 的骨架版：
 // 登记 spec → 登记 protocol（owner refs 对拍）→ replay 得 trial/parent →
 // OOS 证据落既有账本 → 三态结论 → 重试新 attempt → 预算 +1 → 旧 attempt 保留。
+// e2eDefinitionHash 是 T6 起 replay 必填的策略定义身份（64 位小写 hex）。
+const e2eDefinitionHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 func TestE2EProtocolFlow(t *testing.T) {
 	ctx := context.Background()
 	universeHash, labelHash := h64("universe"), h64("label")
@@ -193,7 +196,7 @@ func TestE2EProtocolFlow(t *testing.T) {
 		ParentJobID string `json:"parent_job_id"`
 	}
 	postInto(t, server, "/api/research/protocols/ev44-e2e-01/v1/replay",
-		map[string]string{"idempotency_key": "e2e-1"}, http.StatusCreated+http.StatusAccepted-http.StatusCreated, &replay)
+		map[string]string{"idempotency_key": "e2e-1", "definition_hash": e2eDefinitionHash}, http.StatusCreated+http.StatusAccepted-http.StatusCreated, &replay)
 	if replay.TrialID == "" || replay.ParentJobID == "" {
 		t.Fatalf("replay = %+v", replay)
 	}
@@ -230,7 +233,7 @@ func TestE2EProtocolFlow(t *testing.T) {
 
 	// 5) 重试 = 新 attempt，旧 attempt 保留，预算按 attempt +1。
 	postInto(t, server, "/api/research/protocols/ev44-e2e-01/v1/replay",
-		map[string]string{"idempotency_key": "e2e-2", "trial_id": replay.TrialID},
+		map[string]string{"idempotency_key": "e2e-2", "definition_hash": e2eDefinitionHash, "trial_id": replay.TrialID},
 		http.StatusAccepted, &replay)
 	if replay.Attempt != 2 {
 		t.Fatalf("retry attempt = %d, want 2", replay.Attempt)

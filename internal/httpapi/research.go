@@ -100,11 +100,13 @@ type protocolRegisterBody struct {
 
 // replayRequestBody 是 replay 的全部入参。
 //
-// **只有两维**：幂等键与可选 trial_id。没有日期 / 票池 / 成本 / 参数 ——
-// 那些只能来自冻结协议（设计 §7.1「拒绝覆盖字段」）。未知字段由 `decodeBody`
-// 的 DisallowUnknownFields 拒绝（400），所以「传个日期想覆盖」在传输层就失败。
+// **三维**：幂等键、策略定义身份（`definition_hash`，必填）与可选 trial_id。
+// 没有日期 / 票池 / 成本 / 参数 —— 那些只能来自冻结协议（设计 §7.1「拒绝覆盖字段」）。
+// 未知字段由 `decodeBody` 的 DisallowUnknownFields 拒绝（400），所以「传个日期想覆盖」
+// 在传输层就失败。
 type replayRequestBody struct {
 	IdempotencyKey string `json:"idempotency_key"`
+	DefinitionHash string `json:"definition_hash"`
 	TrialID        string `json:"trial_id,omitempty"`
 }
 
@@ -241,6 +243,7 @@ func (s *Server) replayResearchProtocol(w http.ResponseWriter, r *http.Request) 
 		ProtocolID:     r.PathValue("id"),
 		Version:        r.PathValue("version"),
 		IdempotencyKey: body.IdempotencyKey,
+		DefinitionHash: body.DefinitionHash,
 		TrialID:        body.TrialID,
 	})
 	if err != nil {

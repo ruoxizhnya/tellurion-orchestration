@@ -99,6 +99,12 @@ type Options struct {
 	// 「父作业」折成「哪条子 run 上的证据」。定位读失败 ⇒ environment_failed
 	// （优先级在证据缺失之前），定位不到 ⇒ inconclusive `oos_evidence_absent`。
 	OOSLocator OOSLocator
+	// DefinitionResolver 是策略定义身份的解析器（T6；可选）。
+	//
+	// 缺席 ⇒ 绑定状态只能是 `unverified`（只记账请求自带 hash）——绝不写
+	// `verified`。注入时解析值必须与行内 hash 逐字相等，否则 409
+	// `strategy_definition_mismatch`（见 binding.go）。
+	DefinitionResolver DefinitionResolver
 }
 
 // Service 是协议主账的编排入口。
@@ -224,12 +230,17 @@ func (s *Service) GetProtocol(ctx context.Context, protocolID, version string) (
 
 // ReplayRequest 是 replay 的入参。
 //
-// 只有两维：幂等键（必填）与可选的 trial_id（重试 = 同 trial_id 新 attempt）。
+// 三维：幂等键（必填）、策略定义身份（必填，64 位小写 hex）与可选的 trial_id
+// （重试 = 同 trial_id 新 attempt）。
 // **没有日期 / 票池 / 成本 / 参数**：那些只能来自冻结协议（设计 §7.1「拒绝覆盖字段」）。
 type ReplayRequest struct {
 	ProtocolID     string
 	Version        string
 	IdempotencyKey string
+	// DefinitionHash 是本次 replay 的策略定义身份（strategy 算出，本仓只记账）。
+	// 空 ⇒ 400 `definition_hash_required`；非 64 位小写 hex ⇒ 400
+	// `definition_hash_invalid`（T6 fail-closed）。
+	DefinitionHash string
 	// TrialID 为空 = 新 trial；非空 = 对该 trial 的重试（新 attempt）。
 	TrialID string
 }
@@ -261,6 +272,12 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 	if len(key) > queue.MaxIdempotencyKeyLen {
 		return nil, fmt.Errorf("%w: idempotency_key must be 1..%d bytes", ErrInvalidInput, queue.MaxIdempotencyKeyLen)
 	}
+	// T6：定义身份必填且必须形状合法——空 / 坏 hex 在查主账之前就拒，
+	// 不留「先落一条没有身份的行再说」的路径。
+	if err := ValidateDefinitionHash(req.DefinitionHash); err != nil {
+		return nil, err
+	}
+	definitionHash := strings.TrimSpace(req.DefinitionHash)
 	proto, err := s.store.GetProtocol(ctx, req.ProtocolID, req.Version)
 	if err != nil {
 		return nil, err
@@ -269,6 +286,12 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 	if existing, err := s.store.FindByReplayKey(ctx, key); err != nil {
 		return nil, err
 	} else if existing != nil {
+		// 同键重放若指向一条已绑定其它策略定义的 attempt ⇒ 409：换定义 = 换实验，
+		// 不是重试（行内 legacy NULL 不在此列——那是 M0 遗留，不被改写成已绑定）。
+		if bound := strings.TrimSpace(existing.DefinitionHash); bound != "" && bound != definitionHash {
+			return nil, fmt.Errorf("%w: trial %s#%d is bound to %s, replay carries %s",
+				ErrStrategyDefinitionMismatch, existing.TrialID, existing.Attempt, bound, definitionHash)
+		}
 		// 上一次尝试失败时，同键重放**仍要如实报失败**：返回同一 attempt，但不假装成功。
 		res := &ReplayResult{Protocol: proto, Trial: *existing, Replayed: true}
 		if existing.Status == StatusEnvironmentFailed {
@@ -277,7 +300,7 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 		return res, nil
 	}
 
-	trialID, attempt, created, err := s.allocateTrial(ctx, proto, req.TrialID)
+	trialID, attempt, created, err := s.allocateTrial(ctx, proto, req.TrialID, definitionHash)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +360,7 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 			ProtocolVersion: proto.Version,
 			TrialID:         trialID,
 			Attempt:         attempt,
+			DefinitionHash:  definitionHash,
 			Status:          StatusEnvironmentFailed,
 			Reason:          submitErr.Error(),
 			IdempotencyKey:  key,
@@ -353,6 +377,7 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 		ProtocolVersion: proto.Version,
 		TrialID:         trialID,
 		Attempt:         attempt,
+		DefinitionHash:  definitionHash,
 		ParentJobID:     parent.ID,
 		Status:          TrialStatusSubmitted,
 		IdempotencyKey:  key,
@@ -369,7 +394,7 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 // 预算口径 = **attempt 总数**（设计 §5.2 / §5.3）：新 trial 与重试同样占预算，
 // 判据是 `count(attempt) + 1 > max_trials`。用 trial_id 去重计数会漏掉失败与
 // 重试，那正是设计要堵的「计数造假」。
-func (s *Service) allocateTrial(ctx context.Context, proto *StoredProtocol, requestedTrialID string) (string, int, bool, error) {
+func (s *Service) allocateTrial(ctx context.Context, proto *StoredProtocol, requestedTrialID, definitionHash string) (string, int, bool, error) {
 	attempts, err := s.store.CountAttempts(ctx, proto.ContentHash)
 	if err != nil {
 		return "", 0, false, err
@@ -392,6 +417,15 @@ func (s *Service) allocateTrial(ctx context.Context, proto *StoredProtocol, requ
 	if existing[0].ProtocolHash != proto.ContentHash {
 		return "", 0, false, fmt.Errorf("%w: trial %q belongs to protocol %s, not %s",
 			ErrInvalidInput, requested, existing[0].ProtocolHash, proto.ContentHash)
+	}
+	// T6：同 (protocol_hash, trial_id) 一旦有非 NULL definition_hash，新 attempt 必须
+	// 相等——同一逻辑实验换策略定义 = 换了实验，不是重试。legacy NULL 行不约束
+	// （新 attempt 会带上本次定义身份，不回填旧行）。
+	for _, a := range existing {
+		if bound := strings.TrimSpace(a.DefinitionHash); bound != "" && bound != definitionHash {
+			return "", 0, false, fmt.Errorf("%w: trial %q#%d is bound to %s, retry carries %s",
+				ErrStrategyDefinitionMismatch, requested, a.Attempt, bound, definitionHash)
+		}
 	}
 	maxAttempt := 0
 	for _, a := range existing {

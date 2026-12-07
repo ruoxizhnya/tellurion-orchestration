@@ -209,7 +209,7 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
 
 ## 9. 协议化研究：登记对拍 → replay 解析票池（C1，2026-12-07）
 
-> 形状归 `tellurion-contracts/research v0.25.1`；接口与错误码见 [`api-schema.md`](api-schema.md) §9。本节只讲**流向与顺序**。
+> 形状归 `tellurion-contracts/research v0.26.1`；接口与错误码见 [`api-schema.md`](api-schema.md) §9。本节只讲**流向与顺序**。
 
 ```
 POST /api/research/specs            POST /api/research/protocols
@@ -218,9 +218,11 @@ POST /api/research/specs            POST /api/research/protocols
    │                                    └─ label_ref    → analytics GET /internal/research/labels/{id}/{version}
    │                                          （owner 回 universe_id / label_id；hash 不符 409）
    ↓
-POST /api/research/protocols/{id}/{version}/replay {idempotency_key, trial_id?}
+POST /api/research/protocols/{id}/{version}/replay {idempotency_key, definition_hash, trial_id?}
    │
-   ├─① 幂等查重（已有 attempt → 200 原坐标，不重新解析、不重复提交）
+   ├─⓪ 定义身份闸：`definition_hash` 必填且 64 位小写 hex（空 ⇒ 400 definition_hash_required；坏 hex ⇒ 400 definition_hash_invalid）
+   │    （本仓只记账，不重算——算法归 strategy；同 (protocol_hash, trial_id) 换定义 ⇒ 409 strategy_definition_mismatch）
+   ├─① 幂等查重（已有 attempt → 200 原坐标，不重新解析、不重复提交；同键换定义 ⇒ 409）
    ├─② 预算闸（按 attempt 计；超限 409 trial_budget_exhausted）
    ├─③ 日历：GET {DATA_URL}/api/v1/trading/calendar（空 / 非 2xx / 形状不符 ⇒ 503）
    ├─④ 票池解析：POST {DATA_URL}/internal/research/universes/{id}/{version}/resolve {"as_of": base_run_spec.start_date}
@@ -229,7 +231,7 @@ POST /api/research/protocols/{id}/{version}/replay {idempotency_key, trial_id?}
    │    ├─ 完整性闸：status=ok ∧ unavailable_count=0 ∧ 成员非空（否则 409 universe_unavailable，缺上市数据不默认放行）
    │    └─ 身份闸：id / version / as_of / content_hash 与冻结协议一致（漂移 404 / 409）
    ├─⑤ 成员注入：解析出的符号（字典序）写进下发 base RunSpec 的 `stock_pool`
-   └─⑥ 提交 walk-forward 父作业 → 追加 attempt 行（①–⑤ 任一失败 ⇒ 返回错误且**不落 attempt**）
+   └─⑥ 提交 walk-forward 父作业 → 追加 attempt 行（带 `definition_hash`；①–⑤ 任一失败 ⇒ 返回错误且**不落 attempt**）
 ```
 
 | 失败点 | 症状 | 兜底 |
@@ -242,6 +244,12 @@ POST /api/research/protocols/{id}/{version}/replay {idempotency_key, trial_id?}
 | 研究旗标漂移（`pit_eligible=true` 等） | 走的是 PIT 声称路径而非研究回溯 | 409 `universe_not_research_only` |
 | 日历读不到 | 窗口切分没有真实交易日 | 503 `calendar_unavailable`；空日历按不可用处理，不降级成自然日 |
 | 提交前任一依赖失败 | 环境故障被算进预算 | 不落 attempt、不占 trial 预算 |
+| `definition_hash` 缺失 / 坏 hex | 绑定身份不成立，无法回答「用了哪份策略定义」 | 400 `definition_hash_required` / `definition_hash_invalid`（查主账之前拒，不落行） |
+| 同 (protocol_hash, trial_id) 换 `definition_hash` | 换了策略定义 = 换了实验 | 409 `strategy_definition_mismatch`；旧行不被覆盖，**不**当重试 |
+| 读回 `definition_hash IS NULL`（M0 遗留） | 历史行没有定义身份 | `binding_state=unbound_legacy`（`source=legacy_row`）；**永不**升级成 verified |
+| 解析器未装配 / 与行内不一致 | 「请求自带 hash」只是记账，不是验证 | 未装配 ⇒ `unverified`（`reason=no definition resolver wired`）；不一致 ⇒ 409；**绝不伪造 verified** |
+
+**Batch / Event 同版本（T6，2026-12-07）**：唯一 accessor = `research.Service.DefinitionBinding`（读 trial 行 + 可选解析器比对）。Batch 侧（replay 的读回）与 Event 侧的进程内入口 `EventBinding` **都只调它**，不各自查库、不各自算 hash。`event_kernel` 在本仓**不存在**（core 400 `registered kernels: [go]`；`pkg/event` 仅 K1 骨架）；`research.EventKernelAvailable()` 恒 false，`Registration.EventKernel` 恒 false——读面必须报 `absent`，不得写成 present/pass。真栈 Event 权威归 M3/ADR-044 K2–K4。
 
 ### 9.1 OOS 证据生产与三态结论（C3，2026-12-07）
 

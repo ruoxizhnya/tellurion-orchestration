@@ -229,3 +229,69 @@ func scalarOf(v float64) research.Scalar {
 	s, _ := research.NewNumberScalar(v)
 	return s
 }
+
+// TestPGResearchTrialDefinitionHashColumn 是 M1 T6 的真库腿：新列可空（M0 遗留
+// 行为 NULL，不回填、无 DEFAULT）、索引存在、写入 / 读回逐字相等、同 trial 换定义
+// 被库侧拒。缺 DSN 时由 newResearchStore 统一 skip（不是通过）。
+func TestPGResearchTrialDefinitionHashColumn(t *testing.T) {
+	ctx := context.Background()
+	st := newResearchStore(t)
+
+	var nullable string
+	if err := st.Pool().QueryRow(ctx, `
+		SELECT is_nullable FROM information_schema.columns
+		WHERE table_schema = 'run' AND table_name = 'research_trials'
+		  AND column_name = 'definition_hash'`).Scan(&nullable); err != nil {
+		t.Fatalf("definition_hash column missing: %v", err)
+	}
+	if nullable != "YES" {
+		t.Fatalf("definition_hash is_nullable = %s, want YES（M0 遗留行是 NULL，不回填、不设 DEFAULT）", nullable)
+	}
+	var idx int
+	if err := st.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = 'run' AND indexname = 'research_trials_definition_idx'`).Scan(&idx); err != nil || idx != 1 {
+		t.Fatalf("research_trials_definition_idx present = %d / %v, want 1", idx, err)
+	}
+
+	rs := st.Research()
+	proto := pgProtocol(t, pgSpec(t))
+	const defA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	// M0 遗留行：definition_hash 为 NULL，读回是空串（由 research 层判 unbound_legacy）。
+	legacy := research.Trial{
+		ProtocolHash: proto.ContentHash, ProtocolID: proto.ProtocolID, ProtocolVersion: proto.Version,
+		TrialID: strings.Repeat("a", 32), Attempt: 1, Status: research.TrialStatusSubmitted,
+		IdempotencyKey: "pg-def-legacy", CreatedAt: time.Now().UTC(),
+	}
+	if created, err := rs.AppendTrial(ctx, legacy); err != nil || !created {
+		t.Fatalf("append legacy = %v / %v", created, err)
+	}
+	got, err := rs.GetTrial(ctx, legacy.TrialID)
+	if err != nil || len(got) != 1 || got[0].DefinitionHash != "" {
+		t.Fatalf("legacy read = %+v / %v, want empty definition_hash", got, err)
+	}
+
+	// 新行：写入并读回逐字相等。
+	bound := research.Trial{
+		ProtocolHash: proto.ContentHash, ProtocolID: proto.ProtocolID, ProtocolVersion: proto.Version,
+		TrialID: strings.Repeat("b", 32), Attempt: 1, DefinitionHash: defA,
+		Status: research.TrialStatusSubmitted, IdempotencyKey: "pg-def-bound", CreatedAt: time.Now().UTC(),
+	}
+	if created, err := rs.AppendTrial(ctx, bound); err != nil || !created {
+		t.Fatalf("append bound = %v / %v", created, err)
+	}
+	got, err = rs.GetTrial(ctx, bound.TrialID)
+	if err != nil || len(got) != 1 || got[0].DefinitionHash != defA {
+		t.Fatalf("bound read = %+v / %v, want %s", got, err, defA)
+	}
+
+	// 同 trial 换定义 ⇒ 库侧也拒（不只是 service 层）。
+	retry := bound
+	retry.Attempt = 2
+	retry.DefinitionHash = strings.Repeat("c", 64)
+	retry.IdempotencyKey = "pg-def-bound-2"
+	if _, err := rs.AppendTrial(ctx, retry); !errors.Is(err, research.ErrStrategyDefinitionMismatch) {
+		t.Fatalf("same trial different definition = %v, want ErrStrategyDefinitionMismatch", err)
+	}
+}
