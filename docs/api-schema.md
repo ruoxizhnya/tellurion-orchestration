@@ -582,6 +582,11 @@ verified-by: `ORCH-V3-M0-C1-OWNER-INTEGRATION`（2026-12-07：§9 补真实 owne
 | `POST /api/research/protocols/{id}/{version}/replay` | 按冻结协议启动 replay | 202 新建 attempt / 200 幂等重放 / 400 / 409 `trial_budget_exhausted` / 503 `calendar_unavailable` / 503 `walkforward_unavailable` / 503 `universe_resolver_unavailable` / 409 `universe_unavailable` / 409 `universe_not_research_only` |
 | `GET /api/research/protocols/{id}/{version}/trials` | trial / attempt 列表 + 计数 | 200 / 404 |
 | `GET /api/research/trials/{trial_id}` | 单 trial 全部 attempt + 三态结论 | 200 / 404 |
+| `POST /api/research/trials/{trial_id}/oos-evidence` | **生产**该 trial 最新 attempt 的 OOS 证据（**无入参**） | 201 新建 / 200 同载荷幂等 / 409 `replay_not_ready` / 409 `window_lock_incomplete` / 409 `run_not_ready` / 409 `run_not_found` / 409 `version_hash_unavailable` / 502 `core_rejected` / 503 `core_unavailable` / 503 `oos_producer_unavailable` |
+
+**OOS 证据生产端点（C3，2026-12-07）**：`POST /api/research/trials/{trial_id}/oos-evidence` 与 `POST /api/runs/jobs/{id}/oos-evidence`（调用方自报）**分工不同**：前者**不接受任何字段**（调用方传字段即 400），载荷每一项都由生产者从既有坐标取——折边界取父记录上 core 签发的窗锁、逐窗四指标取 core 报告、`overall_pass` 取 core metrics 响应、`candidate_version_hash` 取 `run.run_artifacts.version_hash`，`report_ref = core://walkforward/metrics/<parent_job_id>`、`report_hash = sha256(core 响应原字节)`。主体坐标取该 trial **最新 attempt** 的 `parent_job_id`（重试后旧 attempt 的父作业仍可另行取证，本端点只认最新一次执行）。201 = 新写入一行；200 = 同载荷幂等重放（**不追加第二行**）。
+
+**C3 错误码补充（OOS 生产者侧，2026-12-07）**：core 读不到 / 拒绝是依赖面问题（`503 core_unavailable` / `502 core_rejected`）；「子 run 还没跑完」「锁没复判」「缺 version_hash」是状态问题（`409 run_not_ready` / `409 window_lock_incomplete` / `409 version_hash_unavailable`）；trial 还没有 `parent_job_id` ⇒ `409 replay_not_ready`；生产端点未装配 ⇒ `503 oos_producer_unavailable`。
 
 **入参纪律**：`replay` 只接受 `{idempotency_key, trial_id?}`——**没有**日期 / 票池 / 成本 / 参数；未知字段由 `DisallowUnknownFields` 直接 400（「传个日期想覆盖冻结值」在传输层就失败）。`GET trial` 的结论**不接受**调用方自报成交数或环境故障：`overall_pass` 来自 core 指标、逐折成交数来自 core 逐窗 `total_trades`（`research.TradeCountSource`），读不到 ⇒ `inconclusive`（`trade_count_unavailable`）。
 
@@ -595,3 +600,10 @@ verified-by: `ORCH-V3-M0-C1-OWNER-INTEGRATION`（2026-12-07：§9 补真实 owne
 - **依赖失败不记账**：日历 / 提交器 / 票池解析门在**提交前**失败时返回错误且**不落 attempt**（预算不被环境故障吃掉）。
 - **装配**（`cmd/orchestrationservice`）：`-data-url` / `DATA_URL`、`-data-token` / `DATA_SERVICE_TOKEN`（退回 `SERVICE_TOKEN`）、`-analytics-url` / `ANALYTICS_URL`、`-analytics-token` / `ANALYTICS_SERVICE_TOKEN`。`DATA_URL` 同时供交易日历读回（`GET /api/v1/trading/calendar`，空日历 / 非 2xx / 形状不符 ⇒ `503 calendar_unavailable`，不猜交易日）。两个基地址都空 ⇒ resolver 为 nil（登记只做形状校验），但 replay 的成员解析**恒 fail-closed**。
 - **service token 的签发 / 分发不在本仓**：归 `tellurion:QT-77`；本仓只校验。
+
+**真实 core WFA replay（C3，2026-12-07）**：`internal/researche2e` 保留原骨架（httptest 夹具 + 桩，无 skip 的接缝证明），另加**真栈腿** `TestRealReplayAgainstStack`（`real_replay_test.go`）——登记 → replay → 父作业收敛 → OOS 证据 → 三态结论 → 重试计数，全程打真实 orchestration / core / PG。缺 `C3_REAL_ORCHESTRATION_URL` 时 **skip**（不是通过）；坐标（universe / label / snapshot）走环境变量带默认值，**缺坐标 `t.Fatalf`**，不许用占位值跑假绿。坐标变量：`C3_E2E_UNIVERSE_ID|_VERSION|_HASH`、`C3_E2E_LABEL_ID|_VERSION|_HASH`、`C3_E2E_SNAPSHOT_IDENTITY`、`C3_E2E_DATA_VERSION`、`C3_E2E_PROTOCOL_ID`、`C3_REAL_TIMEOUT`。
+
+- **协议身份默认每次运行新开**（`c3-real-replay-e2e-<UTC>`）：预算按 attempt 计且 `MaxTrials` 冻结为 3，固定 ID 跑三次就撞 `409 trial_budget_exhausted`。新身份**不改变任何冻结参数**。
+- **重试不重新执行**：父作业身份是 `plan_hash`（内容寻址，见 §1「批量 / 前向」），所以同一份冻结计划即使换 `idempotency_key` 也返回**同一 `parent_job_id`**（`created:false`）。重试记录的是**新 attempt**（旧 attempt 保留、计数 +1），不重跑 WFA。这是文档化行为，不是缺陷；需要真正重跑必须换计划内容（新协议版本 / 新窗口）。
+- **成本口径的如实边界**：core worker 的 `specEnvelope`（`tellurion:internal/orchestrationworker/spec.go`）**不读** `commission_rate` / `slippage_rate` / `seed`——协议冻结的三个字段在下发时被 `json.Unmarshal` 静默丢弃，引擎实际取值来自部署配置 `config/analysis-service.yaml` 的 `backtest.commission_rate`（当前显式 `0.0003`）与 contracts `fees.DefaultSlippageRate`（当前 `0.001`，YAML 刻意不覆盖）。C3 本次真跑**数值恰好等于协议冻结值，但靠的是部署配置巧合，协议并未强制**。要真正锁定成本口径，须由 core 侧接住这三个字段（或由编排下发 `kind=shadow_spec` 证据复核），属 C4 / core 侧后续项。
+- **`environment_failed` 的可达边界（2026-12-07 真栈实测）**：`GET /api/research/trials/{id}` 的结论仍是 HTTP 200 + `conclusion.status=environment_failed`（core 不可达 ⇒ `walkforward_result_unreachable`；账本读不到 ⇒ `evidence_ledger_unreachable`，两者都**优先于**已成立的 `failed`，故障解除后回到 `failed`）。但**整库不可达**时该端点先崩在 trial 行读取 ⇒ `500 internal`（同时 `/readyz` 503），**不返回结论**——读面整体不可用时不假装「有结论」。流向与失败表见 `dataflow.md` §9.1。

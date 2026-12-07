@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-07
-verified-by: 2026-12-07 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（新增 §9：登记对拍 + replay 票池解析的流向与失败表；按 `internal/research` / `internal/httpapi` / `cmd/orchestrationservice` 的实际代码复核）；此前：代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
+verified-by: 2026-12-07 `ORCH-V3-M0-C3-REAL-REPLAY`（新增 §9.1：OOS 证据生产与三态结论的流向、失败表与「重试不重新执行」口径；按 `internal/research/oos.go` / `internal/httpapi/research.go` 与真栈实跑复核）；同日 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（§9：登记对拍 + replay 票池解析的流向与失败表；按 `internal/research` / `internal/httpapi` / `cmd/orchestrationservice` 的实际代码复核）；此前：代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
 ---
 
 # Dataflow — tellurion-orchestration
@@ -242,4 +242,35 @@ POST /api/research/protocols/{id}/{version}/replay {idempotency_key, trial_id?}
 | 研究旗标漂移（`pit_eligible=true` 等） | 走的是 PIT 声称路径而非研究回溯 | 409 `universe_not_research_only` |
 | 日历读不到 | 窗口切分没有真实交易日 | 503 `calendar_unavailable`；空日历按不可用处理，不降级成自然日 |
 | 提交前任一依赖失败 | 环境故障被算进预算 | 不落 attempt、不占 trial 预算 |
+
+### 9.1 OOS 证据生产与三态结论（C3，2026-12-07）
+
+```
+POST /api/research/trials/{trial_id}/oos-evidence      ← 无入参（传字段即 400）
+   │
+   ├─① 取该 trial **最新 attempt** 的 parent_job_id（空 ⇒ 409 replay_not_ready）
+   ├─② 父记录读回 + 窗锁复判：oos_status=locked ∧ oos_valid（否则 409 window_lock_incomplete）
+   ├─③ 折边界对拍（matchFolds）：core 签发的锁必须覆盖实际跑的折（不覆盖 ⇒ 失败，不放行）
+   ├─④ 逐折读 core 报告取四指标；overall_pass 取 core metrics 响应
+   │    （core 不可达 503 core_unavailable / 拒绝 502 core_rejected）
+   ├─⑤ subjectRun 取 run.run_artifacts.version_hash（缺 ⇒ 409 version_hash_unavailable）
+   └─⑥ 写既有 run.run_evidence(kind=oos)（201 新建 / 200 同载荷幂等，**不建第二证据账**）
+   ↓
+GET /api/research/trials/{trial_id}
+   └─ 三态结论：依赖故障 ⇒ environment_failed（优先）→ 证据缺失/坐标残缺 ⇒ inconclusive
+      → 未执行 ⇒ uncovered → 才是 passed / failed（failed 一旦成立不被环境故障改判）
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| 账本读不到（PG 不可达） | 读面分不清「没证据」与「读不到」 | `environment_failed`（`evidence_ledger_unreachable`），**优先于** inconclusive |
+| 父记录读失败 | 结论没有锁可依据 | `environment_failed`（`parent_record_unreachable`） |
+| 逐折成交数读不到 | 「没读到」被当成「有成交」 | `inconclusive` / `trade_count_unavailable`；**不得**据此判 passed |
+| 样本外成交 = 0 | 窗口里没有任何样本外交易 | `inconclusive` / `no_out_of_sample_trades` |
+| 证据行不存在 | trial 还没取证 | `inconclusive` / `oos_evidence_absent` |
+| 重试（换幂等键 + 同 trial_id） | 想让 WFA 再跑一遍 | 父作业身份是 `plan_hash`（内容寻址）⇒ 返回**同一** `parent_job_id`、`created:false`；只记新 attempt（计数 +1），**不重新执行** |
+| 协议冻结的 `commission_rate` / `slippage_rate` / `seed` | 下发时被 core worker 的 `specEnvelope` 静默丢弃 | 引擎实际成本来自部署配置（`config/analysis-service.yaml` + contracts `fees.DefaultSlippageRate`）；协议**未强制**该口径——如实边界，见 `api-schema.md` §9 |
+
+**真栈实测（2026-12-07，C3 隔离栈，trial `1549b9b5cb4027e24ed612371d43d745`）**：`environment_failed` 取到两条**真实**触发（不是代码分支）——① 停 core 后读结论 ⇒ HTTP 200 + `environment_failed` / `walkforward_result_unreachable`，core 恢复后回到 `failed` / `overall_pass_false`；② 把 `run.run_evidence` 改名（账本读不到、trial 行仍读得到）⇒ HTTP 200 + `environment_failed` / `evidence_ledger_unreachable`，**优先于**已成立的 `failed`，改回后回到 `failed` / `overall_pass_false`（账本 35 行完好）。
+**如实边界**：整库不可达（停 PG）时 `GET` 先崩在 trial 行读取 ⇒ HTTP 500 `internal` + `/readyz` 503，**不是** `environment_failed`——上表「账本故障优先」成立的前提是 trial 行读得到、账本读不到。
 
