@@ -19,6 +19,7 @@ import (
 	"tellurion-orchestration/internal/httpapi"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 	"tellurion-orchestration/internal/testdb"
 )
 
@@ -70,6 +71,90 @@ func TestAPIOptions_WireEvidenceAndCorrelation(t *testing.T) {
 	deps.Skills = nil
 	if got := len(apiOptions(deps, httpapi.NewOpenAuthorizer(), 1, 1, time.Second, nil)); got != 7 {
 		t.Fatalf("options without skill store = %d, want 7", got)
+	}
+}
+
+// TestAPIOptions_ResearchRoutesOnlyWhenStoreWired 钉住 C1 的**装配缺口**：
+// 生产二进制此前没把 researchStore 传给 apiOptions，`/api/research/*` 七条路由
+// 在真服务上全是 404（.c3-stack README §5.1 实测）。这里用路由级判据而不是
+// 选项计数：未装协议主账 ⇒ mux 的裸 404；装了 ⇒ 404 带 research 错误码，
+// 说明路由真在、且走到了 research 的错误映射。
+func TestAPIOptions_ResearchRoutesOnlyWhenStoreWired(t *testing.T) {
+	deps := Deps{
+		Parents:   queue.NewMemoryParents(),
+		Artifacts: queue.NewMemoryArtifacts(nil),
+		Evidence:  queue.NewMemoryEvidence(nil),
+		Reuse:     queue.NewMemoryReuseIndex(queue.NewMemory(), queue.NewMemoryArtifacts(nil)),
+		Workers:   queue.NewMemoryRegistry(),
+		Skills:    queue.NewMemorySkills(),
+	}
+	resolver, err := research.NewOwnerResolver(research.OwnerHTTPOptions{
+		UniverseBaseURL: "http://127.0.0.1:18081",
+		LabelBaseURL:    "http://127.0.0.1:18087",
+	})
+	if err != nil {
+		t.Fatalf("owner resolver: %v", err)
+	}
+	cal, err := research.NewHTTPCalendar("http://127.0.0.1:18081", "")
+	if err != nil {
+		t.Fatalf("calendar: %v", err)
+	}
+
+	probe := func(d Deps) *httptest.ResponseRecorder {
+		h := httpapi.New(queue.NewMemory(),
+			apiOptions(d, httpapi.NewOpenAuthorizer(), 100, 200, time.Second, nil)...).Handler()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/research/specs/none/v1", nil))
+		return rec
+	}
+
+	off := probe(deps)
+	if off.Code != http.StatusNotFound || strings.Contains(off.Body.String(), "research_not_found") {
+		t.Fatalf("without research store = %d %s, want 裸 404（路由不注册）", off.Code, off.Body.String())
+	}
+
+	deps.ResearchStore = research.NewMemoryStore()
+	deps.ResearchResolver = resolver
+	deps.ResearchCalendar = cal
+	deps.ResearchUniverse = resolver
+	on := probe(deps)
+	if on.Code != http.StatusNotFound || !strings.Contains(on.Body.String(), "research_not_found") {
+		t.Fatalf("with research store = %d %s, want 404 research_not_found", on.Code, on.Body.String())
+	}
+}
+
+// TestResearchAssemblyGates 钉住两个装配门的边界（都发生在启动期，不是首次调用）：
+//   - 两个 owner 基地址都空 ⇒ nil（协议登记只做形状校验，不声称已对拍）；
+//   - 任一非空但非法 ⇒ 启动报错，而不是运行时 404；
+//   - DATA_URL 空 ⇒ 日历 nil（replay 503 calendar_unavailable，不猜交易日）。
+func TestResearchAssemblyGates(t *testing.T) {
+	for _, c := range []struct{ data, analytics string }{{"", ""}, {"  ", " \t"}} {
+		got, err := researchOwnerResolver(c.data, "", c.analytics, "")
+		if err != nil || got != nil {
+			t.Fatalf("researchOwnerResolver(%q,%q) = %v / %v, want nil / nil", c.data, c.analytics, got, err)
+		}
+	}
+	if _, err := researchOwnerResolver("localhost:8081", "", "", ""); err == nil {
+		t.Fatal("invalid data URL must fail at assembly time")
+	}
+	if _, err := researchOwnerResolver("", "", "localhost:8087", ""); err == nil {
+		t.Fatal("invalid analytics URL must fail at assembly time")
+	}
+	if got, err := researchOwnerResolver("http://127.0.0.1:8081/", "", "http://127.0.0.1:8087", ""); err != nil || got == nil {
+		t.Fatalf("researchOwnerResolver = %v / %v, want 非 nil", got, err)
+	}
+
+	for _, base := range []string{"", "   "} {
+		got, err := researchCalendar(base, "")
+		if err != nil || got != nil {
+			t.Fatalf("researchCalendar(%q) = %v / %v, want nil / nil", base, got, err)
+		}
+	}
+	if _, err := researchCalendar("localhost:8081", ""); err == nil {
+		t.Fatal("invalid calendar URL must fail at assembly time")
+	}
+	if got, err := researchCalendar("http://127.0.0.1:8081/", "tok"); err != nil || got == nil {
+		t.Fatalf("researchCalendar = %v / %v, want 非 nil", got, err)
 	}
 }
 

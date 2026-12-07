@@ -53,6 +53,7 @@ type Server struct {
 	researchCalendar  research.CalendarSource
 	researchSubmitter research.WalkForwardSubmitter
 	researchTrades    research.TradeCountSource
+	researchUniverse  research.UniverseMemberResolver
 	rsvc              *research.Service
 	mux               *http.ServeMux
 }
@@ -227,12 +228,13 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 			submitter = s.psvc
 		}
 		s.rsvc = research.New(s.researchStore, research.Options{
-			Resolver:  s.researchResolver,
-			Submitter: submitter,
-			Calendar:  s.researchCalendar,
-			Parents:   s.parentStore,
-			Evidence:  s.evidence,
-			Trades:    s.researchTrades,
+			Resolver:        s.researchResolver,
+			Submitter:       submitter,
+			Calendar:        s.researchCalendar,
+			UniverseMembers: s.researchUniverse,
+			Parents:         s.parentStore,
+			Evidence:        s.evidence,
+			Trades:          s.researchTrades,
 		})
 	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
@@ -570,6 +572,14 @@ func classify(err error) (int, string) {
 		return http.StatusServiceUnavailable, "calendar_unavailable"
 	case errors.Is(err, research.ErrSubmitterUnavailable):
 		return http.StatusServiceUnavailable, "walkforward_unavailable"
+	// C1：票池成员解析门。解析门未装配/不可达是依赖故障（503）；成员不完整
+	// 与非研究档是内容状态冲突（409）——请求本身没错，但这份票池不能跑研究 replay。
+	case errors.Is(err, research.ErrUniverseResolverUnavailable):
+		return http.StatusServiceUnavailable, "universe_resolver_unavailable"
+	case errors.Is(err, research.ErrUniverseUnavailable):
+		return http.StatusConflict, "universe_unavailable"
+	case errors.Is(err, research.ErrUniverseNotResearchOnly):
+		return http.StatusConflict, "universe_not_research_only"
 	case errors.Is(err, research.ErrInvalidInput):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, plan.ErrBudgetExceeded):

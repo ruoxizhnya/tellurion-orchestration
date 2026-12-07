@@ -76,6 +76,10 @@ var (
 	ErrCalendarUnavailable  = errors.New("research: trading calendar source is not available")
 	ErrSubmitterUnavailable = errors.New("research: walk-forward submitter is not configured")
 	ErrReplayAttemptFailed  = errors.New("research: the idempotent replay refers to a failed attempt")
+	// C1：replay 前的票池成员解析门（判据见 universe.go）。
+	ErrUniverseResolverUnavailable = errors.New("research: universe member resolver is not available")
+	ErrUniverseUnavailable         = errors.New("research: universe membership is unavailable or incomplete")
+	ErrUniverseNotResearchOnly     = errors.New("research: universe resolution is not research-only")
 )
 
 // ValidateObjectRef 校验三元组形状（契约实现 + 本仓哨兵归一）。

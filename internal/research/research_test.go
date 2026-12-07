@@ -286,6 +286,41 @@ func (c fakeCalendar) TradingDays(context.Context, string, string) ([]time.Time,
 	return c.days, c.err
 }
 
+// fakeUniverseMembers 是 C1 成员解析门的桩：记录 ref / as_of，返回预置视图。
+type fakeUniverseMembers struct {
+	res     *UniverseResolution
+	err     error
+	calls   int
+	gotRef  ObjectRef
+	gotAsOf string
+}
+
+func (f *fakeUniverseMembers) ResolveMembers(_ context.Context, ref ObjectRef, asOf string) (*UniverseResolution, error) {
+	f.calls++
+	f.gotRef, f.gotAsOf = ref, asOf
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.res, nil
+}
+
+// fixtureResolution 是与 fixtureProtocol 的 UniverseRef 坐标一致的研究档解析：
+// 四个旗标全部研究口径、status=ok、成员非空（C1 第 3 条的正样本）。
+func fixtureResolution(proto ResearchProtocol) *UniverseResolution {
+	return &UniverseResolution{
+		UniverseID:          proto.UniverseRef.ID,
+		Version:             proto.UniverseRef.Version,
+		ContentHash:         proto.UniverseRef.ContentHash,
+		AsOf:                proto.BaseRunSpec.StartDate,
+		PITAssertion:        PITNotAsserted,
+		PITEligible:         false,
+		RegistrationMode:    string(RegistrationRetrospectiveReplay),
+		EvidenceEligibility: string(EligibilityResearchOnly),
+		Status:              resolutionStatusOK,
+		Symbols:             []string{"600000.SH", "000001.SZ", "300750.SZ"},
+	}
+}
+
 type fakeTrades struct {
 	n   *int
 	err error
@@ -335,11 +370,18 @@ type replayHarness struct {
 	store    *MemoryStore
 	submit   *fakeSubmitter
 	evidence *fakeEvidence
+	members  *fakeUniverseMembers
 	spec     ResearchSpec
 	proto    ResearchProtocol
 }
 
 func newReplayHarness(t *testing.T, maxTrials int, days []time.Time) *replayHarness {
+	t.Helper()
+	return newReplayHarnessWith(t, maxTrials, days, nil)
+}
+
+// newReplayHarnessWith 允许测试改装配项（如把 UniverseMembers 置 nil / 换坏视图）。
+func newReplayHarnessWith(t *testing.T, maxTrials int, days []time.Time, tune func(*Options)) *replayHarness {
 	t.Helper()
 	spec := fixtureSpec(t)
 	proto := fixtureProtocol(t, spec)
@@ -363,16 +405,22 @@ func newReplayHarness(t *testing.T, maxTrials int, days []time.Time) *replayHarn
 	}
 	submit := &fakeSubmitter{}
 	ev := &fakeEvidence{rows: make(map[string][]*queue.EvidenceRecord)}
-	svc := New(store, Options{
-		Now:        func() time.Time { return fixedNow },
-		NewTrialID: func() string { return strings.Repeat("0", 32) },
-		Submitter:  submit,
-		Calendar:   fakeCalendar{days: days},
-		Parents:    fakeParents{rec: &queue.ParentRecord{ID: "parent-a", OOSStatus: "locked", OOSValid: true}},
-		Evidence:   ev,
-		Trades:     fakeTrades{n: intPtr(5)},
-	})
-	return &replayHarness{svc: svc, store: store, submit: submit, evidence: ev, spec: spec, proto: proto}
+	members := &fakeUniverseMembers{res: fixtureResolution(proto)}
+	opts := Options{
+		Now:             func() time.Time { return fixedNow },
+		NewTrialID:      func() string { return strings.Repeat("0", 32) },
+		Submitter:       submit,
+		Calendar:        fakeCalendar{days: days},
+		Parents:         fakeParents{rec: &queue.ParentRecord{ID: "parent-a", OOSStatus: "locked", OOSValid: true}},
+		Evidence:        ev,
+		Trades:          fakeTrades{n: intPtr(5)},
+		UniverseMembers: members,
+	}
+	if tune != nil {
+		tune(&opts)
+	}
+	svc := New(store, opts)
+	return &replayHarness{svc: svc, store: store, submit: submit, evidence: ev, members: members, spec: spec, proto: proto}
 }
 
 func TestReplayIdempotent(t *testing.T) {
@@ -467,14 +515,19 @@ func TestReplayUsesFrozenPlan(t *testing.T) {
 		t.Fatalf("submit calls = %d", len(h.submit.calls))
 	}
 	call := h.submit.calls[0]
-	// replay 下发的 base 是协议 BaseRunSpec 的 JSON 编码：日期 / 成本 / 成交口径
-	// 都来自冻结协议，请求里没有可覆盖它们的字段。
-	wantBase, err := json.Marshal(h.proto.BaseRunSpec)
+	// replay 下发的 base 是协议 BaseRunSpec 的 JSON 编码 + 解析出的 stock_pool：
+	// 日期 / 成本 / 成交口径都来自冻结协议，请求里没有可覆盖它们的字段；
+	// 票池来自冻结 UniverseRef 在冻结 start_date 的解析（C1），不是请求字段。
+	frozenBase, err := json.Marshal(h.proto.BaseRunSpec)
 	if err != nil {
 		t.Fatalf("marshal protocol base: %v", err)
 	}
+	wantBase, err := injectStockPool(frozenBase, h.members.res.Symbols)
+	if err != nil {
+		t.Fatalf("inject stock pool: %v", err)
+	}
 	if string(call.base) != string(wantBase) {
-		t.Fatalf("submitted base = %s, want protocol bytes %s（replay 不得改写冻结基座）",
+		t.Fatalf("submitted base = %s, want protocol bytes + stock_pool %s（replay 不得改写冻结基座）",
 			call.base, wantBase)
 	}
 	want := plan.WindowConfig{TrainDays: 90, TestDays: 90, StepDays: 90, MinTrainDays: 45, PurgeDays: 2, EmbargoDays: 2}

@@ -36,6 +36,8 @@ func h64(parts ...string) string {
 }
 
 // ownerSrv 是 data / analytics 形态的只读身份端点（设计 §7.2 / §7.3）。
+// 身份键按真实 owner wire 走：data 回 `universe_id`、analytics 回 `label_id`；
+// universes 形态额外服务研究解析端点 `POST .../{id}/{version}/resolve`。
 func ownerSrv(t *testing.T, kind, id, version, hash string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,12 +46,40 @@ func ownerSrv(t *testing.T, kind, id, version, hash string) *httptest.Server {
 			return
 		}
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		isResolve := parts[len(parts)-1] == "resolve"
 		gotID, gotVersion := parts[len(parts)-2], parts[len(parts)-1]
+		if isResolve {
+			gotID, gotVersion = parts[len(parts)-3], parts[len(parts)-2]
+		}
+		if r.Method == http.MethodPost && isResolve {
+			if gotID != id {
+				http.NotFound(w, r)
+				return
+			}
+			var body struct {
+				AsOf string `json:"as_of"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"universe_id":%q,"version":%q,"content_hash":%q,"as_of":%q,
+				"pit_assertion":"not_asserted","pit_eligible":false,
+				"registration_mode":"retrospective_replay","evidence_eligibility":"research_only",
+				"status":"ok","symbols":["600000.SH","000001.SZ"],"unavailable_count":0}`,
+				id, version, hash, body.AsOf)
+			return
+		}
 		if gotID != id || gotVersion != version {
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "version": version, "content_hash": hash})
+		idKey := "label_id"
+		if kind == "universes" {
+			idKey = "universe_id"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{idKey: id, "version": version, "content_hash": hash})
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -102,9 +132,11 @@ func TestE2EProtocolFlow(t *testing.T) {
 
 	trades := tradeCount{n: 12}
 	store := research.NewMemoryStore()
+	sub := &wfSubmitter{}
 	server := httpapi.New(queue.NewMemory(),
 		httpapi.WithResearch(store, resolver, calendar{days: []time.Time{time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)}}),
-		httpapi.WithResearchSubmitter(&wfSubmitter{}),
+		httpapi.WithResearchSubmitter(sub),
+		httpapi.WithResearchUniverseMembers(resolver),
 		httpapi.WithResearchTrades(trades),
 		httpapi.WithEvidence(queue.NewMemoryEvidence(queue.NewMemory())),
 		httpapi.WithAuthorizer(testAuth{sub: "svc-e2e"}),
@@ -164,6 +196,17 @@ func TestE2EProtocolFlow(t *testing.T) {
 		map[string]string{"idempotency_key": "e2e-1"}, http.StatusCreated+http.StatusAccepted-http.StatusCreated, &replay)
 	if replay.TrialID == "" || replay.ParentJobID == "" {
 		t.Fatalf("replay = %+v", replay)
+	}
+	// C1：下发的 base 带真实 owner 解析出的票池（走 HTTPResolver 的 resolve 腿）。
+	if len(sub.calls) != 1 {
+		t.Fatalf("submit calls = %d, want 1", len(sub.calls))
+	}
+	var submittedBase map[string]json.RawMessage
+	if err := json.Unmarshal(sub.calls[0], &submittedBase); err != nil {
+		t.Fatalf("submitted base is not an object: %v (%s)", err, sub.calls[0])
+	}
+	if string(submittedBase["stock_pool"]) != `["600000.SH","000001.SZ"]` {
+		t.Fatalf("submitted stock_pool = %s, want owner-resolved members", submittedBase["stock_pool"])
 	}
 
 	// 4) OOS 证据落既有账本（不建第二证据账），结论按 core 指标 + 逐折成交数映射。

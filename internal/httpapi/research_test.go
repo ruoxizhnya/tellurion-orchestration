@@ -21,6 +21,8 @@ import (
 )
 
 // ownerFixture 是 data / analytics 的契约级 httptest 夹具：只回身份三元组。
+// 身份键按**真实 owner wire** 走：data 回 `universe_id`，analytics 回 `label_id`
+// （C1 联调订正——旧夹具回 `id`，会让按 `id` 解码的客户端假绿）。
 func ownerFixture(t *testing.T, wantID, wantVersion, hash string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,12 +37,46 @@ func ownerFixture(t *testing.T, wantID, wantVersion, hash string) *httptest.Serv
 			http.NotFound(w, r)
 			return
 		}
+		idKey := "universe_id"
+		if strings.HasPrefix(r.URL.Path, "/internal/research/labels/") {
+			idKey = "label_id"
+		}
 		writeJSON(w, http.StatusOK, map[string]string{
-			"id": id, "version": version, "content_hash": hash,
+			idKey: id, "version": version, "content_hash": hash,
 		})
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// membersStub 是 replay 前成员解析门的桩（真实实现是 research.HTTPResolver）。
+type membersStub struct {
+	res     *research.UniverseResolution
+	err     error
+	calls   int
+	gotRef  research.ObjectRef
+	gotAsOf string
+}
+
+func (m *membersStub) ResolveMembers(_ context.Context, ref research.ObjectRef, asOf string) (*research.UniverseResolution, error) {
+	m.calls++
+	m.gotRef, m.gotAsOf = ref, asOf
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.res, nil
+}
+
+// fixtureMembers 是与 buildProtocolJSON 的 universe_ref 坐标一致的研究档解析。
+func fixtureMembers() *research.UniverseResolution {
+	return &research.UniverseResolution{
+		UniverseID: "ev44-universe", Version: research.V1, ContentHash: strings.Repeat("b", 64),
+		AsOf: "2025-01-02", PITAssertion: research.PITNotAsserted, PITEligible: false,
+		RegistrationMode:    string(research.RegistrationRetrospectiveReplay),
+		EvidenceEligibility: string(research.EligibilityResearchOnly),
+		Status:              "ok",
+		Symbols:             []string{"600000.SH", "000001.SZ", "300750.SZ"},
+	}
 }
 
 // fakeWFSubmitter 是 replay 提交门的桩（真实实现是 parents.Service）。
@@ -133,12 +169,22 @@ func protocolHashOf(t *testing.T, body string) string {
 
 func newResearchServer(t *testing.T, submitter research.WalkForwardSubmitter, resolver research.Resolver, calendar research.CalendarSource) (*Server, *research.MemoryStore) {
 	t.Helper()
+	return newResearchServerWithMembers(t, submitter, resolver, calendar, &membersStub{res: fixtureMembers()})
+}
+
+// newResearchServerWithMembers 允许测试换成员解析门（含置 nil ⇒ 未装配）。
+func newResearchServerWithMembers(t *testing.T, submitter research.WalkForwardSubmitter, resolver research.Resolver, calendar research.CalendarSource, members research.UniverseMemberResolver) (*Server, *research.MemoryStore) {
+	t.Helper()
 	store := research.NewMemoryStore()
-	s := New(queue.NewMemory(),
+	opts := []Option{
 		WithResearch(store, resolver, calendar),
 		WithResearchSubmitter(submitter),
 		WithAuthorizer(principalAuthorizer{principal: "svc-research"}),
-	)
+	}
+	if members != nil {
+		opts = append(opts, WithResearchUniverseMembers(members))
+	}
+	s := New(queue.NewMemory(), opts...)
 	return s, store
 }
 
@@ -320,6 +366,14 @@ func TestResearchReplayHTTP(t *testing.T) {
 	if len(sub.calls) != 1 {
 		t.Fatalf("submitter calls = %d, want 1", len(sub.calls))
 	}
+	// C1：下发的 base 必须带解析出的票池（冻结 universe_ref 在冻结 start_date 的成员）。
+	var submittedBase map[string]json.RawMessage
+	if err := json.Unmarshal(sub.calls[0], &submittedBase); err != nil {
+		t.Fatalf("submitted base is not an object: %v (%s)", err, sub.calls[0])
+	}
+	if string(submittedBase["stock_pool"]) != `["600000.SH","000001.SZ","300750.SZ"]` {
+		t.Fatalf("submitted stock_pool = %s, want resolved members", submittedBase["stock_pool"])
+	}
 
 	// 覆盖冻结字段：请求里塞日期 ⇒ 传输层 400（不是「被忽略」）。
 	override := `{"idempotency_key":"replay-2","start_date":"2020-01-01"}`
@@ -382,6 +436,84 @@ type calendarStub []time.Time
 
 func (c calendarStub) TradingDays(context.Context, string, string) ([]time.Time, error) {
 	return c, nil
+}
+
+// TestResearchReplayUniverseFailureCodes 钉住 C1 第 3/4/5 条的 HTTP 错误码：
+// 未装配解析门 ⇒ 503；缺 listing ⇒ 409 universe_unavailable；非研究档 ⇒ 409。
+// 三条都不得默认放行，且不得占 trial 预算（提交前失败不记 attempt）。
+func TestResearchReplayUniverseFailureCodes(t *testing.T) {
+	days := []time.Time{time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)}
+	cases := []struct {
+		name     string
+		members  func() research.UniverseMemberResolver
+		wantCode int
+		wantBody string
+	}{
+		{"resolver_not_assembled", func() research.UniverseMemberResolver { return nil },
+			http.StatusServiceUnavailable, "universe_resolver_unavailable"},
+		{"resolver_transport_failure", func() research.UniverseMemberResolver {
+			return &membersStub{err: research.ErrUniverseResolverUnavailable}
+		}, http.StatusServiceUnavailable, "universe_resolver_unavailable"},
+		{"incomplete_listing", func() research.UniverseMemberResolver {
+			res := fixtureMembers()
+			res.Status = "incomplete"
+			res.UnavailableCount = 2
+			return &membersStub{res: res}
+		}, http.StatusConflict, "universe_unavailable"},
+		{"empty_symbols", func() research.UniverseMemberResolver {
+			res := fixtureMembers()
+			res.Symbols = nil
+			return &membersStub{res: res}
+		}, http.StatusConflict, "universe_unavailable"},
+		{"pit_eligible_true", func() research.UniverseMemberResolver {
+			res := fixtureMembers()
+			res.PITEligible = true
+			return &membersStub{res: res}
+		}, http.StatusConflict, "universe_not_research_only"},
+		{"mode_drift", func() research.UniverseMemberResolver {
+			res := fixtureMembers()
+			res.RegistrationMode = "pre_registered"
+			return &membersStub{res: res}
+		}, http.StatusConflict, "universe_not_research_only"},
+		{"hash_drift", func() research.UniverseMemberResolver {
+			res := fixtureMembers()
+			res.ContentHash = strings.Repeat("d", 64)
+			return &membersStub{res: res}
+		}, http.StatusConflict, "ref_hash_mismatch"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sub := &fakeWFSubmitter{}
+			s, store := newResearchServerWithMembers(t, sub, nil, calendarStub(days), c.members())
+			specBody := buildSpecJSON(t)
+			var specReg struct {
+				ContentHash string `json:"content_hash"`
+			}
+			mustDecode(t, specBodyHashResp(t, s, specBody), &specReg)
+			protoBody := buildProtocolJSON(t, specReg.ContentHash, strings.Repeat("b", 64), strings.Repeat("c", 64))
+			protoBody = strings.Replace(protoBody, `"content_hash":"PENDING"`, fmt.Sprintf(`"content_hash":%q`, protocolHashOf(t, protoBody)), 1)
+			var protoReg struct {
+				ContentHash string `json:"content_hash"`
+			}
+			code, resp := do(t, s, http.MethodPost, "/api/research/protocols", protoBody)
+			if code != http.StatusCreated {
+				t.Fatalf("protocol = %d (%s)", code, resp)
+			}
+			mustDecode(t, resp, &protoReg)
+
+			code, resp = do(t, s, http.MethodPost, "/api/research/protocols/m0-replay-01/v1/replay", `{"idempotency_key":"k1"}`)
+			if code != c.wantCode || !strings.Contains(resp, c.wantBody) {
+				t.Fatalf("replay = %d (%s), want %d %s", code, resp, c.wantCode, c.wantBody)
+			}
+			if len(sub.calls) != 0 {
+				t.Fatalf("submitter calls = %d, want 0（判据不过不得提交）", len(sub.calls))
+			}
+			count, err := store.CountAttempts(context.Background(), protoReg.ContentHash)
+			if err != nil || count != 0 {
+				t.Fatalf("attempt count = %d / %v, want 0（提交前失败不占预算）", count, err)
+			}
+		})
+	}
 }
 
 func mustDecode(t *testing.T, body string, dst any) {

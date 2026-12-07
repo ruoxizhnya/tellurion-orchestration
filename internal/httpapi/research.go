@@ -32,12 +32,19 @@ func WithResearchTrades(trades research.TradeCountSource) Option {
 	return func(s *Server) { s.researchTrades = trades }
 }
 
+// WithResearchUniverseMembers 装配 replay 前的票池成员解析门（C1）。
+// 缺省 fail-closed：replay 503 `universe_resolver_unavailable`。
+func WithResearchUniverseMembers(members research.UniverseMemberResolver) Option {
+	return func(s *Server) { s.researchUniverse = members }
+}
+
 // ResearchOption 装配协议主账（store 非 nil 才注册这七条路由）。
 //
-// resolver / calendar / submitter 的缺省行为都是 **fail-closed**：
+// resolver / calendar / submitter / universe members 的缺省行为都是 **fail-closed**：
 //   - resolver 缺省 ⇒ 只校验形状，不与 owner 对拍（M0 夹具阶段）；
 //   - calendar 缺省 ⇒ replay 503 `calendar_unavailable`；
-//   - submitter 缺省 ⇒ replay 503 `walkforward_unavailable`。
+//   - submitter 缺省 ⇒ replay 503 `walkforward_unavailable`；
+//   - universe members 缺省 ⇒ replay 503 `universe_resolver_unavailable`（C1）。
 //
 // 三者都可以后补，但补的顺序不影响已登记协议的读面（读面不需要它们）。
 func WithResearch(store research.Store, resolver research.Resolver, calendar research.CalendarSource) Option {

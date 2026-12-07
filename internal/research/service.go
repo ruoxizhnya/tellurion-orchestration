@@ -83,6 +83,9 @@ type Options struct {
 	Submitter WalkForwardSubmitter
 	// Calendar 是交易日历来源（nil ⇒ replay 返回 ErrCalendarUnavailable）。
 	Calendar CalendarSource
+	// UniverseMembers 是 replay 前的票池成员解析门（C1；nil ⇒ replay 返回
+	// ErrUniverseResolverUnavailable）。研究档判据见 universe.go。
+	UniverseMembers UniverseMemberResolver
 	// Parents 是父记录的读回门（结论映射要锁状态；nil ⇒ 结论只能 inconclusive）。
 	Parents ParentLookup
 	// Evidence 是 OOS 证据的读回门（nil ⇒ 结论 environment_failed：依赖未装配）。
@@ -237,9 +240,12 @@ type ReplayResult struct {
 
 // Replay 按冻结协议启动一次重放。
 //
-// 顺序：幂等查 → 预算 → 日历 → 提交（core 窗锁在 SubmitWalkForward 内部）→ 追加 attempt。
+// 顺序：幂等查 → 预算 → 日历 → 成员解析（C1）→ 提交（core 窗锁在
+// SubmitWalkForward 内部）→ 追加 attempt。
 // 失败也计数：提交失败落一条 `environment_failed` 的 attempt（设计 §5.2 第 2 条），
 // 并原样返回错误——「失败不计」会让预算与操作计数失去意义。
+// 提交**前**的依赖缺失（日历 / 成员解析 / 提交门未装配）不落 attempt：与既有
+// calendar/submitter 口径一致——还没开始执行，就没有「这次尝试」可计。
 func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult, error) {
 	key := strings.TrimSpace(req.IdempotencyKey)
 	if key == "" {
@@ -274,10 +280,24 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 	if s.o.Calendar == nil {
 		return nil, ErrCalendarUnavailable
 	}
+	if s.o.UniverseMembers == nil {
+		return nil, ErrUniverseResolverUnavailable
+	}
 	start, end := proto.Protocol.BaseRunSpec.StartDate, proto.Protocol.BaseRunSpec.EndDate
 	days, err := s.o.Calendar.TradingDays(ctx, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCalendarUnavailable, err)
+	}
+
+	// C1：replay 前用冻结的 as_of（= base_run_spec.start_date）解析票池成员。
+	// 研究档旗标 / 完整性判据在消费侧再核一遍（universe.go）：缺 listing 数据、
+	// 非 research_only、身份漂移都拒绝提交，不得默认放行。
+	res, err := s.o.UniverseMembers.ResolveMembers(ctx, proto.Protocol.UniverseRef, start)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateResearchResolution(res, proto.Protocol.UniverseRef, start); err != nil {
+		return nil, err
 	}
 
 	cfg := plan.WindowConfig{
@@ -293,6 +313,14 @@ func (s *Service) Replay(ctx context.Context, req ReplayRequest) (*ReplayResult,
 	baseJSON, err := json.Marshal(proto.Protocol.BaseRunSpec)
 	if err != nil {
 		return nil, fmt.Errorf("%w: base_run_spec: %v", ErrInvalidInput, err)
+	}
+	// 票池注入：contracts 的 BaseRunSpec 没有票池字段，core worker 的 run_spec
+	// 信封读的是 `stock_pool`（tellurion:internal/orchestrationworker/spec.go）。
+	// symbols 由冻结 UniverseRef + 冻结 start_date 确定性派生，幂等重放产出的
+	// base 字节一致；plan 对 base 是不透明透传（只替换日期键），额外键原样下发。
+	baseJSON, err = injectStockPool(baseJSON, res.Symbols)
+	if err != nil {
+		return nil, err
 	}
 	parent, _, submitErr := s.o.Submitter.SubmitWalkForward(ctx, key, baseJSON, cfg, days)
 	if submitErr != nil {

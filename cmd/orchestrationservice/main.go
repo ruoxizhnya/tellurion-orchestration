@@ -2,8 +2,8 @@
 //
 // 今天它做的五件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
-// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 = 22 条
-// `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
+// 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 + research 7
+// = 29 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
 // → 技能宿主 loop + （可选）技能调度触发（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
@@ -14,7 +14,7 @@
 //     回测请求体拼起来，打 core 的 `POST /api/backtest`（ADR 0005）。未配置
 //     `CORE_BACKTEST_URL` ⇒ 技能行只入队、不执行（fail-closed，不静默假装跑过）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 22 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 29 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -44,6 +44,7 @@ import (
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
 
 // Deps 是装配点的依赖，字段一律用**接口类型**：写成具体类型会让
@@ -62,6 +63,13 @@ type Deps struct {
 	// WindowLock 是 core 窗口锁签发端点（V-27.P3）；nil = 未配置 core 基地址，
 	// walk-forward 提交据此 fail-closed（503 window_lock_unavailable）。
 	WindowLock parents.WindowLockSigner
+
+	// V3 M0-01 C1：协议主账。ResearchStore 非 nil 才注册七条 research 路由；
+	// resolver / calendar / universe 缺省时对应能力运行期 fail-closed（见 httpapi）。
+	ResearchStore    research.Store
+	ResearchResolver research.Resolver
+	ResearchCalendar research.CalendarSource
+	ResearchUniverse research.UniverseMemberResolver
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -77,6 +85,7 @@ var (
 	_ queue.EvidenceStore       = (*pgstore.Evidence)(nil)
 	_ queue.ReuseIndex          = (*pgstore.ReuseIndex)(nil)
 	_ queue.SkillJobStore       = (*pgstore.SkillJobs)(nil)
+	_ research.Store            = (*pgstore.Research)(nil)
 )
 
 func main() {
@@ -108,6 +117,10 @@ func run() error {
 			"analytics 基地址（空 = 不装配相关性证据端点，P1c 端点不注册）")
 		analyticsToken = flag.String("analytics-token", os.Getenv("ANALYTICS_SERVICE_TOKEN"),
 			"调用 analytics 的服务凭证（空 = 不带 Authorization，部署未开鉴权时如此）")
+		dataURL = flag.String("data-url", os.Getenv("DATA_URL"),
+			"data 服务基地址（V3 M0 C1：研究票池读回/解析 + 交易日历；空 = 不装配，replay fail-closed）")
+		dataToken = flag.String("data-token", envFirst("DATA_SERVICE_TOKEN", "SERVICE_TOKEN"),
+			"调用 data 的服务凭证（空 = 不带 Authorization）")
 		coreBacktestURL = flag.String("core-backtest-url", os.Getenv("CORE_BACKTEST_URL"),
 			"core 分析服务基地址：回测入口（/api/backtest）+ 窗口锁签发（/api/walkforward/window-lock）；"+
 				"空 = 不装配技能提交面、不启动技能宿主，且 walk-forward 提交 503 window_lock_unavailable")
@@ -202,6 +215,27 @@ func run() error {
 	runner, err := analyticsRunner(*analyticsURL, *analyticsToken)
 	if err != nil {
 		return err
+	}
+
+	// V3 M0-01 C1：协议主账接线。主账表随启动迁移已建（queue/ddl.go 的
+	// run.research_*），store 恒装配 ⇒ 七条 research 路由恒注册；owner 对拍 /
+	// 日历 / 成员解析按 DATA_URL / ANALYTICS_URL 装配，缺省时 replay 运行期
+	// fail-closed（503），协议登记与读回不受影响。
+	deps.ResearchStore = store.Research()
+	ownerResolver, err := researchOwnerResolver(*dataURL, *dataToken, *analyticsURL, *analyticsToken)
+	if err != nil {
+		return err
+	}
+	if ownerResolver != nil {
+		deps.ResearchResolver = ownerResolver
+		deps.ResearchUniverse = ownerResolver
+	}
+	calendar, err := researchCalendar(*dataURL, *dataToken)
+	if err != nil {
+		return err
+	}
+	if calendar != nil {
+		deps.ResearchCalendar = calendar
 	}
 
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
@@ -337,6 +371,40 @@ func analyticsRunner(baseURL, token string) (httpapi.CorrelationRunner, error) {
 	return client, nil
 }
 
+// researchOwnerResolver 按配置构造 owner refs 读回门（C1）。
+//
+// 两个基地址都空 ⇒ nil：协议登记只做形状校验（不声称「已对拍 owner」）。
+// 任一非空即构造：未配置的那一侧 Resolve 跳过对拍、ResolveMembers fail-closed
+// （见 research.HTTPResolver）——「没配 data」不会伪装成「票池已核实」。
+func researchOwnerResolver(dataURL, dataToken, analyticsURL, analyticsToken string) (*research.HTTPResolver, error) {
+	if strings.TrimSpace(dataURL) == "" && strings.TrimSpace(analyticsURL) == "" {
+		return nil, nil
+	}
+	resolver, err := research.NewOwnerResolver(research.OwnerHTTPOptions{
+		UniverseBaseURL: dataURL,
+		LabelBaseURL:    analyticsURL,
+		UniverseToken:   dataToken,
+		LabelToken:      analyticsToken,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("research owner resolver: %w", err)
+	}
+	return resolver, nil
+}
+
+// researchCalendar 按配置构造交易日历读回门（data 的只读兼容端点）。
+// DATA_URL 空 ⇒ nil：replay 503 calendar_unavailable（不猜交易日）。
+func researchCalendar(dataURL, dataToken string) (research.CalendarSource, error) {
+	if strings.TrimSpace(dataURL) == "" {
+		return nil, nil
+	}
+	cal, err := research.NewHTTPCalendar(dataURL, dataToken)
+	if err != nil {
+		return nil, fmt.Errorf("research calendar: %w", err)
+	}
+	return cal, nil
+}
+
 // skillExecutor 按配置构造技能执行端（core 的 `POST /api/backtest`）。
 //
 // URL 空 ⇒ nil：调用方据此**不注册**技能面、不启动宿主。与 analyticsRunner 同一条
@@ -386,6 +454,12 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	}
 	if deps.WindowLock != nil {
 		opts = append(opts, httpapi.WithWindowLockSigner(deps.WindowLock))
+	}
+	if deps.ResearchStore != nil {
+		opts = append(opts, httpapi.WithResearch(deps.ResearchStore, deps.ResearchResolver, deps.ResearchCalendar))
+		if deps.ResearchUniverse != nil {
+			opts = append(opts, httpapi.WithResearchUniverseMembers(deps.ResearchUniverse))
+		}
 	}
 	return opts
 }

@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-11
-verified-by: 代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
+last-verified: 2026-12-07
+verified-by: 2026-12-07 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（新增 §9：登记对拍 + replay 票池解析的流向与失败表；按 `internal/research` / `internal/httpapi` / `cmd/orchestrationservice` 的实际代码复核）；此前：代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
 ---
 
 # Dataflow — tellurion-orchestration
@@ -206,4 +206,40 @@ POST /api/runs/skills {skill_name, skill_version, locked_params, backtest, idemp
 | 调度配置漂移 / 同键换口径 | 同窗口键被另一份回测请求占用 | `EnqueueSkill` 回 `ErrIdempotencyConflict` ⇒ 调度器发 `schedule_enqueue_failed` 告警、tick 返错 |
 | 宿主停摆 + 调度车道堆积 | 自动任务越排越多 | `MaxScheduledPending`（默认 1）到上限即跳过本轮并记日志（含窗口与深度）；主车道不受影响 |
 | 重试导致 core 重复建 run | 已消除（2026-12-01） | `Idempotency-Key: skill-job:<job_id>` + core 的幂等入口：第二次是重放（`Idempotent-Replay: true`）。残余只在 core **同步腿内存表**跨重启时（ADR 0005「代价」） |
+
+## 9. 协议化研究：登记对拍 → replay 解析票池（C1，2026-12-07）
+
+> 形状归 `tellurion-contracts/research v0.25.1`；接口与错误码见 [`api-schema.md`](api-schema.md) §9。本节只讲**流向与顺序**。
+
+```
+POST /api/research/specs            POST /api/research/protocols
+   │  重算 content_hash 比对            │  创建即冻结 + refs 逐个对拍
+   │                                    ├─ universe_ref → data   GET /internal/research/universes/{id}/{version}
+   │                                    └─ label_ref    → analytics GET /internal/research/labels/{id}/{version}
+   │                                          （owner 回 universe_id / label_id；hash 不符 409）
+   ↓
+POST /api/research/protocols/{id}/{version}/replay {idempotency_key, trial_id?}
+   │
+   ├─① 幂等查重（已有 attempt → 200 原坐标，不重新解析、不重复提交）
+   ├─② 预算闸（按 attempt 计；超限 409 trial_budget_exhausted）
+   ├─③ 日历：GET {DATA_URL}/api/v1/trading/calendar（空 / 非 2xx / 形状不符 ⇒ 503）
+   ├─④ 票池解析：POST {DATA_URL}/internal/research/universes/{id}/{version}/resolve {"as_of": base_run_spec.start_date}
+   │    ├─ 研究旗标闸：pit_eligible=false ∧ not_asserted ∧ retrospective_replay ∧ research_only
+   │    │    （任一漂移 ⇒ 409 universe_not_research_only；**不走 ResolveUniverse 显式符号路径**）
+   │    ├─ 完整性闸：status=ok ∧ unavailable_count=0 ∧ 成员非空（否则 409 universe_unavailable，缺上市数据不默认放行）
+   │    └─ 身份闸：id / version / as_of / content_hash 与冻结协议一致（漂移 404 / 409）
+   ├─⑤ 成员注入：解析出的符号（字典序）写进下发 base RunSpec 的 `stock_pool`
+   └─⑥ 提交 walk-forward 父作业 → 追加 attempt 行（①–⑤ 任一失败 ⇒ 返回错误且**不落 attempt**）
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| owner 端点未配置（`DATA_URL` / `ANALYTICS_URL` 空） | 登记时不声称已对拍；replay 拿不到票池 | 登记只做形状校验（显式「未装配」）；**replay 恒 503 `universe_resolver_unavailable`**（解析是硬前置，跳过等于拿不知道有什么票的票池去跑样本外） |
+| owner 传输失败 / 非 2xx / 载荷不是引用形状 | 读不到 ≠ 不存在 | 登记 404 `ref_not_found`、解析 503：fail-closed，不放行未核实的引用 |
+| owner 回的身份与请求不符 | 「最新版本」式隐式解析 | 404 `ref_not_found`，不许拿别的身份顶替 |
+| `content_hash` 不符 | 引用指向另一个内容 | 409 `ref_hash_mismatch`（登记与解析两处同判据） |
+| 缺上市数据 / 成员为空 / `status=incomplete` | 票池不完整 | 409 `universe_unavailable`；**不默认放行**、不猜成员 |
+| 研究旗标漂移（`pit_eligible=true` 等） | 走的是 PIT 声称路径而非研究回溯 | 409 `universe_not_research_only` |
+| 日历读不到 | 窗口切分没有真实交易日 | 503 `calendar_unavailable`；空日历按不可用处理，不降级成自然日 |
+| 提交前任一依赖失败 | 环境故障被算进预算 | 不落 attempt、不占 trial 预算 |
 
