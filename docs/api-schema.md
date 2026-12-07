@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-07
-verified-by: `ORCH-V3-M0-C1-OWNER-INTEGRATION`（2026-12-07：§9 补真实 owner 对拍 / replay 票池解析 / 三个新错误码与装配 env，按 `internal/research`、`internal/httpapi`、`cmd/orchestrationservice` 实际代码复核）；此前：contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `int → *int`，nil = 默认 250/60/60、显式 0 ⇒ 400 并点名 `walk_forward.<字段>`；`TestWalkForwardWindowsTriState` 钉住三态；网格 / 影子端点无窗口参数）；I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；**证据表合并（2026-12-01）**：`run.run_evidence` 支持 `subject_kind` / `subject_id`，技能证据 `kind=skill` 与回测证据同表、`GET /api/runs/skills/{id}/evidence`（路由 21→22），ADR 0005 重开条件销账；**自动触发（ADR 0006）**：`run.skill_jobs` 加 `trigger_kind` / `priority`，调度触发行落保留低优先级（`schedule` / `-1048576`），固定间隔窗口 + 幂等键（技能|版本|锁定参数 hash|窗口）挡重复 tick / 重启 / 多副本；事件触发未实现（挂起 + 重开条件见 ADR 0006）；证据写失败补 `evidence_not_stored` 告警；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
+verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 —— 旧读面 registration 标记的判据 / 字段 / reason 词表 / 三条硬纪律，按 `internal/research/registration.go` 与 `internal/httpapi/registration.go` 及六条读面 handler 实际代码复核）；同日 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（2026-12-07：§9 补真实 owner 对拍 / replay 票池解析 / 三个新错误码与装配 env，按 `internal/research`、`internal/httpapi`、`cmd/orchestrationservice` 实际代码复核）；此前：contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `int → *int`，nil = 默认 250/60/60、显式 0 ⇒ 400 并点名 `walk_forward.<字段>`；`TestWalkForwardWindowsTriState` 钉住三态；网格 / 影子端点无窗口参数）；I-V40.P3 技能运行面（2026-12-01：`POST /api/runs/skills` + `GET /api/runs/skills/{id}`，路由 19→21、策略表与路由普查同步；`locked_params` 原字节、提交人落 `submitted_by`）；**证据表合并（2026-12-01）**：`run.run_evidence` 支持 `subject_kind` / `subject_id`，技能证据 `kind=skill` 与回测证据同表、`GET /api/runs/skills/{id}/evidence`（路由 21→22），ADR 0005 重开条件销账；**自动触发（ADR 0006）**：`run.skill_jobs` 加 `trigger_kind` / `priority`，调度触发行落保留低优先级（`schedule` / `-1048576`），固定间隔窗口 + 幂等键（技能|版本|锁定参数 hash|窗口）挡重复 tick / 重启 / 多副本；事件触发未实现（挂起 + 重开条件见 ADR 0006）；证据写失败补 `evidence_not_stored` 告警；ORCH-RATELIMIT（2026-11-12：按调用方身份令牌桶 + 所有 429 带 `Retry-After`；`rate_limited` 新码；鉴权先于限流、探针豁免）；代码-文档对齐审计（2026-11-11：删除「worker 执行未落 / 生产者未落 / 全量鉴权未实现」，统一为 G1/G2/G3 + QT-44 已落口径；16 条路由与 policy 全覆盖复核）；SVC-ORCH-G1 契约收编 + 全量 R5（claim / provenance / 父作业请求三类 wire 形状改引 `contracts/run`；`/api/*` 16 条路由全部 service 角色，公开面只有 `/healthz` / `/readyz`）；SVC-ORCH-G4（`/healthz` / `/readyz` 分工）；SVC-ORCH-G2（artifact 写端点 `POST /api/runs/jobs/{id}/artifacts` + 新码 `artifact_conflict` / `artifact_not_found` / `auth_unavailable`）；2026-10-25 施工 ⑪（X5c worker 打活面）
 ---
 
 # API Schema — tellurion-orchestration
@@ -607,3 +607,63 @@ verified-by: `ORCH-V3-M0-C1-OWNER-INTEGRATION`（2026-12-07：§9 补真实 owne
 - **重试不重新执行**：父作业身份是 `plan_hash`（内容寻址，见 §1「批量 / 前向」），所以同一份冻结计划即使换 `idempotency_key` 也返回**同一 `parent_job_id`**（`created:false`）。重试记录的是**新 attempt**（旧 attempt 保留、计数 +1），不重跑 WFA。这是文档化行为，不是缺陷；需要真正重跑必须换计划内容（新协议版本 / 新窗口）。
 - **成本口径的如实边界**：core worker 的 `specEnvelope`（`tellurion:internal/orchestrationworker/spec.go`）**不读** `commission_rate` / `slippage_rate` / `seed`——协议冻结的三个字段在下发时被 `json.Unmarshal` 静默丢弃，引擎实际取值来自部署配置 `config/analysis-service.yaml` 的 `backtest.commission_rate`（当前显式 `0.0003`）与 contracts `fees.DefaultSlippageRate`（当前 `0.001`，YAML 刻意不覆盖）。C3 本次真跑**数值恰好等于协议冻结值，但靠的是部署配置巧合，协议并未强制**。要真正锁定成本口径，须由 core 侧接住这三个字段（或由编排下发 `kind=shadow_spec` 证据复核），属 C4 / core 侧后续项。
 - **`environment_failed` 的可达边界（2026-12-07 真栈实测）**：`GET /api/research/trials/{id}` 的结论仍是 HTTP 200 + `conclusion.status=environment_failed`（core 不可达 ⇒ `walkforward_result_unreachable`；账本读不到 ⇒ `evidence_ledger_unreachable`，两者都**优先于**已成立的 `failed`，故障解除后回到 `failed`）。但**整库不可达**时该端点先崩在 trial 行读取 ⇒ `500 internal`（同时 `/readyz` 503），**不返回结论**——读面整体不可用时不假装「有结论」。流向与失败表见 `dataflow.md` §9.1。
+
+## 10. 旧读面的 registration 标记（M0 出口 #4，2026-12-07）
+
+> 判据来源：`tellurion-docs:docs/V3-HANDOFF/source/02-v3-0-m0-implementation-design.md` §10.1
+> 「旧 run/artifact/evidence 永久可读；**新增** `legacy`/`unfrozen` 标记，不改旧字段语义」
+> 与 §9.2 第 5 条「旧探索/旧报告读面：标 `legacy/unfrozen`，不可晋级」。
+> 主任 2026-12-07 裁决：**补实现**（不是改验收口径）。
+
+**判据只有一条**：这条对象是不是**研究协议路径**产生的 —— 研究账本 `run.research_trials`
+里有没有一行命中它的坐标（`run_id` 或 `parent_job_id`）。trial 行是唯一权威；不靠
+`kind=oos` 之类的证据形状猜（自报写入口也能写 oos），也不靠时间先后猜。
+
+| 覆盖的旧读面 | 标记位置 |
+|---|---|
+| `GET /api/runs/jobs/{id}` | 响应体新增 `registration` |
+| `GET /api/runs/jobs`（列表） | **逐行** `jobs[].registration`（一次批量查账本，不逐行打） |
+| `GET /api/runs/{id}/provenance` | 契约 `ProvenanceView` **原样内嵌** + 新增 `registration`（旧字段与顺序一个不动） |
+| `GET /api/runs/{id}/evidence` | 响应体新增 `registration` |
+| `GET /api/runs/{id}/evidence-attempts` | 响应体新增 `registration` |
+| `GET /api/runs/{id}/evidence-pack` | 响应体新增 `registration`（200 与 503 两条分支都带） |
+| `GET /api/runs/parents/{id}` | 响应体新增 `registration`（逐子 run 的标记在 `GET /api/runs/jobs/{id}`） |
+
+```json
+"registration": {
+  "registration_mode": "legacy_unfrozen",   // 或研究对象的冻结原值，如 retrospective_replay
+  "evidence_eligibility": "research_only",  // 旧对象省略该键（不发明契约词表之外的值）
+  "legacy": true,                           // 旧对象 true / research 对象 false
+  "unfrozen": true,                         // 同上
+  "promotion_eligible": false,              // 由 CheckPromotionEligibility 现算
+  "trial_id": "…",                          // research 对象指向命中的 trial（取最新 attempt）
+  "reason": "no_research_registration"      // 见下表
+}
+```
+
+**判定边界（`reason` 词表）**
+
+| reason | 何时 | 标记 |
+|---|---|---|
+| `no_research_registration` | 账本读得到、这条坐标上没有研究 trial | `legacy` / `unfrozen` |
+| `research_ledger_unconfigured` | store 未实现坐标查询能力 / research service 未装配 | 保守 legacy |
+| `research_ledger_unreachable` | 账本读失败（连接 / 扫描） | 保守 legacy |
+| `research_protocol_unreachable` | trial 命中但冻结协议读不回 | 保守 legacy |
+| `research_registered` | research 对象且**可**晋级（未来版本才有） | 非 legacy |
+| `not_promotion_eligible` | research 对象但按 M0 判据不可晋级（`research_only` / `retrospective_replay`） | 非 legacy |
+
+**三条硬纪律**
+
+1. **additive**：旧字段一个不动、语义不改、状态码不变；`ProvenanceView` 的 wire 字节由
+   `TestProvenanceWireShapeUnchanged` 继续钉住（内嵌不改字段顺序）。
+2. **旧读面必须永久可读**：判定**不返回 error** —— 账本坏了 / 未装配时读面仍 200，
+   只把标记保守落成 `legacy` + 可区分的 `reason`（绝不把旧对象说成预注册）。
+   代价如实登记：账本不可达期间，research 对象会被**误标成 legacy**（保守方向，
+   `reason` 可区分），不会反向洗白。
+3. **晋级资格不另写一份**：`promotion_eligible` 由 `research.CheckPromotionEligibility`
+   现算 —— 这条判据此前只有单测、没有生产调用方，读面把它接上之后 409 `legacy_unfrozen`
+   的语义与读面标记同源。
+
+**不覆盖（边界）**：worker 打活面（claim）与技能读面（`/api/runs/skills/*`）不是 M0 的
+「旧 run / artifact / evidence」集合，本次不加标记；写入口（`POST …/artifacts`、
+`POST …/oos-evidence` 等）也不改。

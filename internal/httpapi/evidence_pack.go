@@ -22,6 +22,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/evidence"
 
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
 
 // evidencePackBody 是读面的响应体。
@@ -31,13 +32,16 @@ import (
 type evidencePackBody struct {
 	RunID string              `json:"run_id"`
 	Items []evidence.PackItem `json:"items"`
-	Error string              `json:"error,omitempty"`
-	Code  string              `json:"code,omitempty"`
+	// Registration 是 M0 出口 #4 的 registration 标记（additive；503 分支同样带）。
+	Registration research.Registration `json:"registration"`
+	Error        string                `json:"error,omitempty"`
+	Code         string                `json:"code,omitempty"`
 }
 
 // serveEvidencePack 见 docs/api-schema.md §1「证据包（三态）」。
 func (s *Server) serveEvidencePack(w http.ResponseWriter, r *http.Request, runID string) {
-	if _, err := s.q.Get(r.Context(), runID); err != nil {
+	job, err := s.q.Get(r.Context(), runID)
+	if err != nil {
 		writeError(w, err)
 		return
 	}
@@ -49,17 +53,19 @@ func (s *Server) serveEvidencePack(w http.ResponseWriter, r *http.Request, runID
 		return
 	}
 
+	registration := s.registrationOf(r.Context(), job.ID, job.ParentJobID)
 	unavailable := unavailableClasses(pack)
 	if len(unavailable) > 0 {
 		writeJSON(w, http.StatusServiceUnavailable, evidencePackBody{
-			RunID: runID,
-			Items: pack.Items,
-			Error: "证据读不到：" + strings.Join(unavailable, "、"),
-			Code:  "evidence_unavailable",
+			RunID:        runID,
+			Items:        pack.Items,
+			Registration: registration,
+			Error:        "证据读不到：" + strings.Join(unavailable, "、"),
+			Code:         "evidence_unavailable",
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, evidencePackBody{RunID: runID, Items: pack.Items})
+	writeJSON(w, http.StatusOK, evidencePackBody{RunID: runID, Items: pack.Items, Registration: registration})
 }
 
 // unavailableClasses 列出 `unavailable` 的类别名（保持包内顺序，便于稳定报文）。

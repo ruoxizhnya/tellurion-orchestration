@@ -24,7 +24,15 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/run"
 
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
+
+// provenanceBody 是 provenance 读面的响应体：契约 `ProvenanceView` 原样内嵌（字段
+// 一个不动、顺序不变），外加 M0 出口 #4 的 registration 标记（additive）。
+type provenanceBody struct {
+	run.ProvenanceView
+	Registration research.Registration `json:"registration"`
+}
 
 // provenanceOf 把「留痕 ⋈ job」折成响应体。
 //
@@ -119,7 +127,10 @@ func (s *Server) serveProvenance(w http.ResponseWriter, r *http.Request, runID s
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, provenanceOf(job, art))
+	writeJSON(w, http.StatusOK, provenanceBody{
+		ProvenanceView: provenanceOf(job, art),
+		Registration:   s.registrationOf(r.Context(), job.ID, job.ParentJobID),
+	})
 }
 
 // writeProvenanceAbsent 按 job 的两轴决定「没有留痕」是哪种语义。

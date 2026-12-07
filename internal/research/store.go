@@ -102,7 +102,10 @@ type MemoryStore struct {
 }
 
 // 编译期断言：方法集少一个就是实现方全红。
-var _ Store = (*MemoryStore)(nil)
+var (
+	_ Store            = (*MemoryStore)(nil)
+	_ CoordinateLookup = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore 构造内存主账。
 func NewMemoryStore() *MemoryStore {
@@ -315,4 +318,37 @@ func (m *MemoryStore) CountAttempts(ctx context.Context, protocolHash string) (i
 		}
 	}
 	return n, nil
+}
+
+// TrialsByCoordinates 见 CoordinateLookup（可选能力，不在 Store 接口上）。
+//
+// 旧读面用它判断「这条 run / 父作业是不是研究注册产生的」；命中即返回全部 attempt
+// （按账本顺序），由 service 取最新一次。
+func (m *MemoryStore) TrialsByCoordinates(ctx context.Context, runIDs, parentJobIDs []string) ([]Trial, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	runs := make(map[string]struct{}, len(runIDs))
+	for _, id := range runIDs {
+		if id != "" {
+			runs[id] = struct{}{}
+		}
+	}
+	parents := make(map[string]struct{}, len(parentJobIDs))
+	for _, id := range parentJobIDs {
+		if id != "" {
+			parents[id] = struct{}{}
+		}
+	}
+	out := make([]Trial, 0, 4)
+	for _, t := range m.trials {
+		_, hitRun := runs[t.RunID]
+		_, hitParent := parents[t.ParentJobID]
+		if (t.RunID != "" && hitRun) || (t.ParentJobID != "" && hitParent) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }

@@ -352,6 +352,10 @@ type jobView struct {
 	// 放大面。消费方（core analysis 作业列表）需要「未跑完的 run 也有策略
 	// 元数据」，因为结果面只有跑完之后才有载荷。
 	RunSpec json.RawMessage `json:"run_spec,omitempty"`
+
+	// Registration 是 M0 出口 #4 的 registration 标记（additive）：这条 run 是不是
+	// 研究协议路径产生的；不是 ⇒ `legacy` / `unfrozen` 为真。旧字段一个不动。
+	Registration research.Registration `json:"registration"`
 }
 
 type listBody struct {
@@ -410,7 +414,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, jobViewOf(job, true))
+	view := jobViewOf(job, true)
+	view.Registration = s.registrationOf(r.Context(), job.ID, job.ParentJobID)
+	writeJSON(w, http.StatusOK, view)
 }
 
 func jobViewOf(job *queue.RunRecord, includeSpec bool) jobView {
@@ -477,8 +483,12 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]jobView, 0, len(jobs))
 	includeSpec := r.URL.Query().Get("include_spec") == "1"
-	for _, j := range jobs {
-		views = append(views, jobViewOf(j, includeSpec))
+	// 列表读面同样带 registration 标记：一次批量查账本，不逐行打。
+	regs := s.registrationsOf(r.Context(), jobs)
+	for i, j := range jobs {
+		view := jobViewOf(j, includeSpec)
+		view.Registration = regs[i]
+		views = append(views, view)
 	}
 	writeJSON(w, http.StatusOK, listBody{Jobs: views, Total: len(views)})
 }

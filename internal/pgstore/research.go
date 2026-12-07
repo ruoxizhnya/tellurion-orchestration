@@ -33,7 +33,10 @@ type Research struct {
 func (s *Store) Research() *Research { return &Research{store: s} }
 
 // 编译期断言：方法集少一个就是实现方全红。
-var _ research.Store = (*Research)(nil)
+var (
+	_ research.Store            = (*Research)(nil)
+	_ research.CoordinateLookup = (*Research)(nil)
+)
 
 // SaveSpec 见 research.Store 的契约注释。
 func (r *Research) SaveSpec(ctx context.Context, rec research.StoredSpec) (bool, error) {
@@ -391,4 +394,29 @@ func (r *Research) CountAttempts(ctx context.Context, protocolHash string) (int,
 // formatStampOf 把服务端时间格式化成协议要求的 RFC3339 UTC 秒级 `Z`。
 func formatStampOf(t time.Time) string {
 	return t.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05Z")
+}
+
+// TrialsByCoordinates 见 research.CoordinateLookup（可选能力，不在 Store 接口上）。
+//
+// 旧读面用它判断「这条 run / 父作业是不是研究注册产生的」。两条坐标轴各一次
+// `ANY` 匹配；空切片按「没有坐标」处理（`= ANY('{}')` 恒假），不做全表扫。
+func (r *Research) TrialsByCoordinates(ctx context.Context, runIDs, parentJobIDs []string) ([]research.Trial, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if runIDs == nil {
+		runIDs = []string{}
+	}
+	if parentJobIDs == nil {
+		parentJobIDs = []string{}
+	}
+	rows, err := r.store.pool.Query(ctx, `
+		SELECT `+trialColumns+` FROM run.research_trials
+		WHERE (run_id IS NOT NULL AND run_id = ANY($1))
+		   OR (parent_job_id IS NOT NULL AND parent_job_id = ANY($2))
+		ORDER BY created_at ASC, trial_id ASC, attempt ASC`, runIDs, parentJobIDs)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: find research trials by coordinates: %w", err)
+	}
+	return collectTrials(rows)
 }

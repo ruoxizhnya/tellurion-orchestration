@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
 
 // evidenceView 是一条证据的 wire 形状。`payload` / `response` 原样透出：
@@ -37,6 +38,8 @@ type evidenceView struct {
 type evidenceListBody struct {
 	RunID    string         `json:"run_id"`
 	Evidence []evidenceView `json:"evidence"`
+	// Registration 是 M0 出口 #4 的 registration 标记（additive）。
+	Registration research.Registration `json:"registration"`
 }
 
 func evidenceViewOf(rec *queue.EvidenceRecord) evidenceView {
@@ -60,7 +63,8 @@ func evidenceViewOf(rec *queue.EvidenceRecord) evidenceView {
 // 先 `q.Get` 再列证据：未知 run → 404 `job_not_found`（与其它 run 子资源同语义），
 // 已知 run 但没证据 → 200 空数组（「没记过」是一个可观测事实，不是错误）。
 func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request, runID string) {
-	if _, err := s.q.Get(r.Context(), runID); err != nil {
+	job, err := s.q.Get(r.Context(), runID)
+	if err != nil {
 		writeError(w, err)
 		return
 	}
@@ -73,7 +77,11 @@ func (s *Server) serveEvidence(w http.ResponseWriter, r *http.Request, runID str
 	for _, rec := range rows {
 		views = append(views, evidenceViewOf(rec))
 	}
-	writeJSON(w, http.StatusOK, evidenceListBody{RunID: runID, Evidence: views})
+	writeJSON(w, http.StatusOK, evidenceListBody{
+		RunID:        runID,
+		Evidence:     views,
+		Registration: s.registrationOf(r.Context(), job.ID, job.ParentJobID),
+	})
 }
 
 // evidenceAttemptView 是一条失败尝试的 wire 形状（`GET …/evidence-attempts`）。
@@ -98,6 +106,8 @@ type evidenceAttemptView struct {
 type evidenceAttemptListBody struct {
 	RunID    string                `json:"run_id"`
 	Attempts []evidenceAttemptView `json:"attempts"`
+	// Registration 是 M0 出口 #4 的 registration 标记（additive）。
+	Registration research.Registration `json:"registration"`
 }
 
 func evidenceAttemptViewOf(rec *queue.EvidenceAttempt) evidenceAttemptView {
@@ -119,7 +129,8 @@ func evidenceAttemptViewOf(rec *queue.EvidenceAttempt) evidenceAttemptView {
 //
 // 与 serveEvidence 同形：未知 run → 404，没失败过 → 200 空数组。
 func (s *Server) serveEvidenceAttempts(w http.ResponseWriter, r *http.Request, runID string) {
-	if _, err := s.q.Get(r.Context(), runID); err != nil {
+	job, err := s.q.Get(r.Context(), runID)
+	if err != nil {
 		writeError(w, err)
 		return
 	}
@@ -132,5 +143,9 @@ func (s *Server) serveEvidenceAttempts(w http.ResponseWriter, r *http.Request, r
 	for _, rec := range rows {
 		views = append(views, evidenceAttemptViewOf(rec))
 	}
-	writeJSON(w, http.StatusOK, evidenceAttemptListBody{RunID: runID, Attempts: views})
+	writeJSON(w, http.StatusOK, evidenceAttemptListBody{
+		RunID:        runID,
+		Attempts:     views,
+		Registration: s.registrationOf(r.Context(), job.ID, job.ParentJobID),
+	})
 }

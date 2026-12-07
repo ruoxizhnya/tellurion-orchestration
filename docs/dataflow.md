@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-07
-verified-by: 2026-12-07 `ORCH-V3-M0-C3-REAL-REPLAY`（新增 §9.1：OOS 证据生产与三态结论的流向、失败表与「重试不重新执行」口径；按 `internal/research/oos.go` / `internal/httpapi/research.go` 与真栈实跑复核）；同日 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（§9：登记对拍 + replay 票池解析的流向与失败表；按 `internal/research` / `internal/httpapi` / `cmd/orchestrationservice` 的实际代码复核）；此前：代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
+verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（新增 §10：旧读面 registration 标记的流向与失败表，按 `internal/research/registration.go` / `internal/httpapi/registration.go` 复核）；同日 `ORCH-V3-M0-C3-REAL-REPLAY`（新增 §9.1：OOS 证据生产与三态结论的流向、失败表与「重试不重新执行」口径；按 `internal/research/oos.go` / `internal/httpapi/research.go` 与真栈实跑复核）；同日 `ORCH-V3-M0-C1-OWNER-INTEGRATION`（§9：登记对拍 + replay 票池解析的流向与失败表；按 `internal/research` / `internal/httpapi` / `cmd/orchestrationservice` 的实际代码复核）；此前：代码-文档对齐审计（2026-11-11：`run_artifacts` 生产者已接线、三 hash 端到端成立；advisory lock / SKIP LOCKED / 三值汇总按代码复核）；施工 ⑪（X5c worker 打活面 + 父汇总真实写回：子 run 上报终态即重算 `parent_jobs`；`cancelled` 按 failed 计入）
 ---
 
 # Dataflow — tellurion-orchestration
@@ -274,3 +274,32 @@ GET /api/research/trials/{trial_id}
 **真栈实测（2026-12-07，C3 隔离栈，trial `1549b9b5cb4027e24ed612371d43d745`）**：`environment_failed` 取到两条**真实**触发（不是代码分支）——① 停 core 后读结论 ⇒ HTTP 200 + `environment_failed` / `walkforward_result_unreachable`，core 恢复后回到 `failed` / `overall_pass_false`；② 把 `run.run_evidence` 改名（账本读不到、trial 行仍读得到）⇒ HTTP 200 + `environment_failed` / `evidence_ledger_unreachable`，**优先于**已成立的 `failed`，改回后回到 `failed` / `overall_pass_false`（账本 35 行完好）。
 **如实边界**：整库不可达（停 PG）时 `GET` 先崩在 trial 行读取 ⇒ HTTP 500 `internal` + `/readyz` 503，**不是** `environment_failed`——上表「账本故障优先」成立的前提是 trial 行读得到、账本读不到。
 
+
+## 10. 旧读面的 registration 标记（M0 出口 #4，2026-12-07）
+
+```
+旧读面请求（GET /api/runs/jobs[/{id}] · /{id}/provenance · /{id}/evidence
+            · /{id}/evidence-attempts · /{id}/evidence-pack · /api/runs/parents/{id}）
+   │
+   ├─① 原有读路径照旧（job ⋈ artifact / evidence / parent），**状态码与旧字段一个不动**
+   ├─② 取坐标：run 读面 = (job.id, job.parent_job_id)；父作业读面 = ("", parent_id)
+   ├─③ research.Service.Registrations → store 的**可选**能力 CoordinateLookup：
+   │      TrialsByCoordinates(run_ids, parent_job_ids)（PG：两条 `= ANY($n)`，一次查询）
+   ├─④ 命中（run 轴优先，其次父作业轴）⇒ 取该坐标 **attempt 最大** 的 trial 行
+   │      → 读冻结协议取 registration_mode / evidence_eligibility（原值，不猜）
+   │      → promotion_eligible = CheckPromotionEligibility(mode, eligibility) == nil
+   └─⑤ 未命中 / 判不出来 ⇒ legacy 标记（reason 区分「没注册」与「读不到」）
+   ↓
+响应体多一个 `registration` 键（additive）
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| store 未实现 `CoordinateLookup` / research service 未装配 | 判不出「是不是研究对象」 | 保守 `legacy` + `reason=research_ledger_unconfigured`；读面仍 200 |
+| 账本读失败（连接 / 扫描） | 同上 | 保守 `legacy` + `reason=research_ledger_unreachable`；**不改状态码**（旧读面必须永久可读） |
+| trial 命中但冻结协议读不回 | 取不到注册身份 | 保守 `legacy` + `reason=research_protocol_unreachable` |
+| 坐标上确实没有 trial | 旧对象 | `legacy` / `unfrozen` + `reason=no_research_registration`；`evidence_eligibility` 省略 |
+| 账本不可达期间读到 research 对象 | **误标成 legacy**（保守方向，不反向洗白） | 如实边界：`reason` 可区分；不做「读不到就当预注册」 |
+
+**不变量**（可被测试钉住）：旧对象的每一条旧读面都带 `registration` 且 `legacy && unfrozen`；
+research 对象不被误标；判定失败不改状态码。判据与字段见 `api-schema.md` §10。

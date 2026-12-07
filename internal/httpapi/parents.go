@@ -18,6 +18,7 @@ import (
 
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
 
 // 提交请求的形状归 contracts/run（CT-04 收编，ORCH-G1）：ParentSubmitRequest /
@@ -100,6 +101,9 @@ type parentView struct {
 	ReportHash  string     `json:"report_hash,omitempty"`
 	CreatedAt   *time.Time `json:"created_at"`
 	CompletedAt *time.Time `json:"completed_at"`
+	// Registration 是 M0 出口 #4 的 registration 标记（additive）：这条父作业是不是
+	// 研究协议 replay 产生的。逐子 run 的标记在 `GET /api/runs/jobs/{id}`。
+	Registration research.Registration `json:"registration"`
 }
 
 // submitParent 见 docs/api-schema.md §1「批量 / 前向」：新建 202、幂等重放 200。
@@ -358,6 +362,7 @@ func (s *Server) getParent(w http.ResponseWriter, r *http.Request) {
 		ReportHash:     parent.ReportHash,
 		CreatedAt:      timePtr(parent.CreatedAt),
 		CompletedAt:    timePtr(parent.CompletedAt),
+		Registration:   s.registrationOf(r.Context(), "", id),
 	})
 }
 
