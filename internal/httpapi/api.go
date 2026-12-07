@@ -19,6 +19,7 @@ import (
 	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
+	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/replay"
 	"tellurion-orchestration/internal/research"
@@ -59,8 +60,12 @@ type Server struct {
 	// V3 M2 T2：strategy 定义读面（bundle 的 `strategy_identity`）。nil = 未装配，
 	// bundle 如实报 `unavailable + definition_reader_unwired`，不伪造 present。
 	definitions evidencebundle.DefinitionReader
-	rsvc        *research.Service
-	mux         *http.ServeMux
+	// V3 M2 T3：策略晋级账本（store 为 nil 或研究账本 / 证据门缺席时三条
+	// promotions 路由不注册）。promo 在 New 收尾构造（装配项齐才建，不建半截）。
+	promotionStore promotion.Store
+	promo          *promotion.Service
+	rsvc           *research.Service
+	mux            *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -167,6 +172,21 @@ func WithDefinitionReader(reader evidencebundle.DefinitionReader) Option {
 	return func(s *Server) {
 		if reader != nil {
 			s.definitions = reader
+		}
+	}
+}
+
+// WithPromotionLedger 装配策略晋级账本（V3 M2 T3）：
+//   - `POST /api/promotions/reviews`（复核声明，append-only）；
+//   - `POST /api/promotions/transitions`（晋级迁移，先判边与准入再落账）；
+//   - `GET /api/promotions/{definition_hash}`（当前态 + 历史 + 复核摘要）。
+//
+// 未提供时三条都不注册（同 T2 风格）；且研究账本或证据门缺席时同样不注册——
+// 迁移门禁要聚 EvidenceBundle，少一半装配就会把「读不到」伪装成「没有证据」。
+func WithPromotionLedger(store promotion.Store) Option {
+	return func(s *Server) {
+		if store != nil {
+			s.promotionStore = store
 		}
 	}
 }
@@ -338,6 +358,19 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	// 聚 7 类（含 trial 计数），少一半装配就会把「读不到」伪装成「没有」。
 	if s.researchStore != nil && s.evidence != nil {
 		s.mux.HandleFunc("GET /api/evidence-bundles/{definition_hash}", s.guarded(s.evidenceBundle))
+	}
+	// V3 M2 T3：策略晋级账本三路由。三件装配（研究账本 / 证据门 / 晋级账本）齐才
+	// 注册：迁移门禁聚 bundle，bundle 聚 trial 与证据——少一件就是假读面。
+	if s.promotionStore != nil && s.researchStore != nil && s.evidence != nil {
+		s.promo = promotion.New(promotion.Deps{
+			Store:       s.promotionStore,
+			Research:    s.researchStore,
+			Evidence:    s.evidence,
+			Definitions: s.definitions,
+		})
+		s.mux.HandleFunc("POST /api/promotions/reviews", s.guarded(s.recordPromotionReview))
+		s.mux.HandleFunc("POST /api/promotions/transitions", s.guarded(s.applyPromotionTransition))
+		s.mux.HandleFunc("GET /api/promotions/{definition_hash}", s.guarded(s.getPromotion))
 	}
 	return s
 }
@@ -628,6 +661,25 @@ func classify(err error) (int, string) {
 	case errors.Is(err, evidencebundle.ErrProtocolNotFound):
 		return http.StatusNotFound, "protocol_not_found"
 	case errors.Is(err, evidencebundle.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
+	// V3 M2 T3：策略晋级账本的具名错误（词表见 docs/api-schema.md §2）。顺序在
+	// ErrInvalidRequest 兜底之前：这些哨兵是对外承诺的 code。
+	case errors.Is(err, promotion.ErrRoleSeparationViolation):
+		return http.StatusConflict, "role_separation_violation"
+	case errors.Is(err, promotion.ErrAgentCannotApprove):
+		return http.StatusBadRequest, "agent_cannot_approve"
+	case errors.Is(err, promotion.ErrStageMismatch):
+		return http.StatusConflict, "stage_mismatch"
+	case errors.Is(err, promotion.ErrSkipLevel):
+		return http.StatusConflict, "skip_level"
+	case errors.Is(err, promotion.ErrMissingEvidence):
+		return http.StatusConflict, "missing_evidence"
+	case errors.Is(err, promotion.ErrForwardPaperSpecMissing):
+		return http.StatusConflict, "forward_paper_spec_missing"
+	case errors.Is(err, promotion.ErrConflict):
+		// 同 review_id / transition_hash 不同载荷：与队列幂等键同一档语义。
+		return http.StatusConflict, "idempotency_conflict"
+	case errors.Is(err, promotion.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, research.ErrRefNotFound):
 		return http.StatusNotFound, "ref_not_found"

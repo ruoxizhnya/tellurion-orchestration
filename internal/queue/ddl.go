@@ -610,6 +610,84 @@ var migrations = []string{
 	// 读面按定义身份查「哪些 trial 用了这份策略定义」；NULL 行不建索引。
 	`CREATE INDEX IF NOT EXISTS research_trials_definition_idx
 		ON run.research_trials (definition_hash) WHERE definition_hash IS NOT NULL`,
+
+	// ── 2026-12-07 V3.0 M2 T3：策略晋级账本 + 双重复核声明（两张表）━━━━━━━━━━━━
+	//
+	// 纪律（设计 v3-0-m2-implementation-design §2 C-1 / §6）：**只追加**。两张表上
+	// 没有任何 UPDATE / DELETE；回退也是一条新迁移行，不是把旧行改掉。
+	//
+	// **不建第二本账**：`evidence_id` / `evidence_hash` 一律来自 T2 的
+	// EvidenceBundle（contracts evidence 包派生），本仓不复算第二套指纹；
+	// `transition_hash` 用 contracts `promotion.Transition.ContentHash`（域标签
+	// `tellurion.promotion.transition/v1`），`review_id` 用 contracts
+	// `review.ComputeReviewID`（`tellurion.review.attestation_id/v1`）——本仓只记账。
+	//
+	// **当前态派生不物化**：没有 status 列、没有 latest 列；当前阶段 =
+	// `definition_hash` 下 `id` 最大那一行的 `to_stage`（无行 = `draft`）。
+	// 回填 = 伪造历史，永不做。
+	//
+	// `ladder_version` 逐行落库（固定 `promotion-ladder/v1`）：换阶梯 = 新版本号 +
+	// 新账本行，历史行的语义永远由它自己那一行携带（contracts promotion.LadderVersion）。
+	`CREATE TABLE IF NOT EXISTS run.strategy_promotions (
+		id              BIGSERIAL PRIMARY KEY,
+		definition_hash CHAR(64) NOT NULL,
+		ladder_version  TEXT NOT NULL,
+		from_stage      TEXT NOT NULL,
+		to_stage        TEXT NOT NULL,
+		actor           TEXT NOT NULL,
+		reason          TEXT NOT NULL,
+		evidence_id     CHAR(32) NOT NULL,
+		evidence_hash   CHAR(64) NOT NULL,
+		evidence_refs   JSONB NOT NULL DEFAULT '[]'::jsonb,
+		transition_hash CHAR(64) NOT NULL UNIQUE,
+		decided_at      TIMESTAMPTZ NOT NULL,
+		created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`,
+	// 守卫补列：本表在 T3 施工窗口内曾以「无 created_at」版本落过测试库
+	// （迁移只前滚、CREATE IF NOT EXISTS 不会补列），守卫式 ALTER 让两类库收敛。
+	`ALTER TABLE run.strategy_promotions
+		ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now()`,
+	`CREATE INDEX IF NOT EXISTS strategy_promotions_definition_idx
+		ON run.strategy_promotions (definition_hash, id DESC)`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'strategy_promotions_stage_known'
+			  AND conrelid = 'run.strategy_promotions'::regclass
+		) THEN
+			ALTER TABLE run.strategy_promotions ADD CONSTRAINT strategy_promotions_stage_known
+				CHECK (from_stage IN ('draft','research_ready','event_validated','independently_challenged','shadow','forward_paper','champion_candidate','frozen_champion')
+				  AND to_stage IN ('draft','research_ready','event_validated','independently_challenged','shadow','forward_paper','champion_candidate','frozen_champion'));
+		END IF;
+	END $$`,
+
+	// 复核声明账本：`review_id` 是内容派生身份（32 hex，contracts review 包），主键
+	// 即幂等键——同 review_id 重复提交由实现按载荷比对折成幂等 / 冲突。
+	// `id` 只承担「追加顺序」（最新声明 = 每链 id 最大行，旧行保留不覆盖）。
+	// 角色分离（C-4：同一 reviewer 不得占两个身份）由服务层判定；库侧只封闭词表。
+	// 有限期例外（`domain.SignOff` 口径）落独立列留痕：破例必须有 reason + 到期时刻，
+	// 过期即拒——留痕让审计能回答「当时为什么允许同人」。
+	`CREATE TABLE IF NOT EXISTS run.promotion_reviews (
+		id                    BIGSERIAL PRIMARY KEY,
+		review_id             CHAR(32) NOT NULL UNIQUE,
+		chain                 TEXT NOT NULL CHECK (chain IN ('investment','technical')),
+		definition_hash       CHAR(64) NOT NULL,
+		evidence_id           CHAR(32) NOT NULL,
+		reviewer              TEXT NOT NULL,
+		role                  TEXT NOT NULL CHECK (role IN ('reviewer','approver')),
+		decision              TEXT NOT NULL CHECK (decision IN ('approved','rejected','challenged','incomplete')),
+		reason                TEXT,
+		report_ref            TEXT,
+		report_hash           CHAR(64),
+		challenge_refs        JSONB NOT NULL DEFAULT '[]'::jsonb,
+		exception_reason      TEXT,
+		exception_expires_at  TIMESTAMPTZ,
+		decided_at            TIMESTAMPTZ NOT NULL,
+		created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`,
+	`CREATE INDEX IF NOT EXISTS promotion_reviews_definition_idx
+		ON run.promotion_reviews (definition_hash, chain, role, id DESC)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

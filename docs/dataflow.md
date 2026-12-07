@@ -335,3 +335,21 @@ GET /api/evidence-bundles/{definition_hash}
 ```
 
 **不变量**：bundle 不落表、不重算；`unavailable` 不降级 `absent`；非协议 run 全类 `unavailable + not_protocol_run`；读面聚合只引用账本行与定义读面，不产生新事实。
+
+## 12. 策略晋级流：报告入账 → 双重复核 → 迁移门禁（V3 M2 T3，2026-12-07）
+
+> 上游：§11 的三类报告证据与 EvidenceBundle（T2）。形状归 `tellurion-contracts/promotion` + `tellurion-contracts/review`；准入判据归本仓 `internal/promotion`（C-1：策略晋级账本归 orchestration）。
+
+**主链路**（8 级阶梯 `draft → research_ready → event_validated → independently_challenged → shadow → forward_paper → champion_candidate → frozen_champion`，只许相邻前进一步 / 回退一步）：
+
+1. **复核录入**（`POST /api/promotions/reviews`）：声明带 `review_id`（内容派生，服务端复算）；服务层按 C-4 判角色分离——同一 `definition_hash` 下同一 reviewer 不得占两个身份（investment reviewer / technical reviewer / approver 三元组），破例必须带**有限期例外**（reason + expires_at，过期即拒），例外事实落 `exception_reason` / `exception_expires_at` 留痕；`agent:` 身份签 `approved` ⇒ 400 `agent_cannot_approve`。同 review_id 同载荷幂等（created=false），换载荷冲突。
+2. **迁移申请**（`POST /api/promotions/transitions`）：先判边（非相邻一步 ⇒ 409 `skip_level`）、再判当前态（from ≠ 最新迁移行的 `to` ⇒ 409 `stage_mismatch`；同内容历史行命中 ⇒ 幂等 200）、然后按目标级**逐项点名**准入（缺一即拒 409 `missing_evidence`）。
+3. **准入读账本**：bundle 条目只带坐标，结论从 `run.run_evidence` 最新行解——`batch_event_diff` 结论 ∈ {consistent, inconsistent_attributed}；双链报告 approved + 复核账本两链 reviewer 不同人且均 approved（`independently_challenged`）；`shadow_comparison` 载荷 `basis=out_of_sample && complete && metrics_failed=0`；`oos` 载荷 passed + bundle `coverage != unavailable` 且 `unresolved` 为空 + approver approved 且与两链 reviewer 不同人（`champion_candidate` / `frozen_champion` 同判）。
+4. **落账**：通过 ⇒ 组装 `promotion.Transition`（`EvidenceID` / `EvidenceHash` = T2 bundle 的派生身份，`EvidenceRefs` = present 类目 ref + 协议坐标，去重升序）→ `ContentHash()` 写 `run.strategy_promotions`；同 transition_hash 重复提交幂等返回既有行。
+5. **读面**（`GET /api/promotions/{definition_hash}`）：当前态（最新迁移行的 `to`，无行 = `draft`）+ 全部历史 + 各身份最新复核摘要；未知定义不是 404（`draft` 是真实状态）。
+
+**回退**：不查准入证据，但必须带 actor / reason；`frozen_champion` 回退的 reason 必须含解冻审计坐标（解冻执行归 strategy T4，本仓只留痕）。回退是**新增一行**，历史永久可读。
+
+**fail-closed 点位**：`forward_paper` 恒 409 `forward_paper_spec_missing`（T7 未施工，FP spec 接入是显式未做项）；`event_validated` 的迁移行 reason 固定写 `event_kernel=absent`（C-3）；三条路由只在「研究账本 + 证据门 + 晋级账本」齐时注册。
+
+**不变量**：两张账本 append-only、当前态派生不物化、`evidence_id` / `transition_hash` / `review_id` 一律来自 contracts 派生（不建第二本账）；准入缺口逐项点名；agent 不得 approved；分离破例必须有限期且留痕。

@@ -486,6 +486,14 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 			opts = append(opts, httpapi.WithResearchOOS(deps.ResearchOOS))
 		}
 	}
+	// V3 M2 T3：策略晋级账本。账本表随启动迁移已建（queue/ddl.go 的
+	// run.strategy_promotions / run.promotion_reviews），研究账本与证据门齐时
+	// 三条 promotions 路由注册；strategy 定义读面（T4）未接入不影响迁移门禁
+	// （bundle 的 strategy_identity 如实 unavailable，champion 级会被该类挡住
+	// ——fail-closed 方向正确）。
+	if deps.Store != nil {
+		opts = append(opts, httpapi.WithPromotionLedger(deps.Store.Promotion()))
+	}
 	return opts
 }
 

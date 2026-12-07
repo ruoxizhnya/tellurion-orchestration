@@ -14,10 +14,9 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatalf("first statement must create the run schema, got %q", stmts[0])
 	}
 
-	// 十二张表（docs/db-schema.md §1；parent_jobs 是裁-13 新增，run_evidence 是 v2
-	// 门禁证据新增，evidence_attempts 是 P1C 失败尝试留痕新增，skill_jobs 是
-	// I-V40.P3 技能车道新增，research_specs / research_protocols / research_trials
-	// 是 V3 M0-01 协议主账新增）：少一张就是没落地，多一张要走 ADR。
+	// 十四张表（docs/db-schema.md §1；research_specs / research_protocols /
+	// research_trials 是 V3 M0-01 协议主账新增，strategy_promotions /
+	// promotion_reviews 是 V3 M2 T3 晋级账本新增）：少一张就是没落地，多一张要走 ADR。
 	want := []string{
 		"run.backtest_jobs",
 		"run.run_artifacts",
@@ -31,6 +30,8 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		"run.research_specs",
 		"run.research_protocols",
 		"run.research_trials",
+		"run.strategy_promotions",
+		"run.promotion_reviews",
 	}
 	joined := strings.Join(stmts, "\n")
 	for _, table := range want {
@@ -184,12 +185,19 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatal("skill_jobs trigger_kind allowlist is missing")
 	}
 	// V3 M1 T6：trial 行的策略定义身份是**可空追加列**（M0 遗留为 NULL，不回填、
-	// 无 DEFAULT），并按非 NULL 值建部分索引。
-	if !strings.Contains(normalized, "ALTER TABLE run.research_trials ADD COLUMN IF NOT EXISTS definition_hash CHAR(64)") {
+	// 无 DEFAULT），并按非 NULL 值建部分索引。（判据只看这一条 ALTER 语句：
+	// M2 T3 的晋级账本表按 definition_hash 分账，那些列必须是 NOT NULL，
+	// 全文 Contains 会误伤。）
+	trialDefStmt := ""
+	for _, s := range stmts {
+		if strings.Contains(normalizedOf(s), "ALTER TABLE run.research_trials ADD COLUMN IF NOT EXISTS definition_hash") {
+			trialDefStmt = normalizedOf(s)
+		}
+	}
+	if trialDefStmt == "" {
 		t.Fatal("research_trials.definition_hash column is missing")
 	}
-	if strings.Contains(normalized, "definition_hash CHAR(64) NOT NULL") ||
-		strings.Contains(normalized, "definition_hash CHAR(64) DEFAULT") {
+	if strings.Contains(trialDefStmt, "NOT NULL") || strings.Contains(trialDefStmt, "DEFAULT") {
 		t.Fatal("definition_hash must stay nullable with no DEFAULT（回填 / 默认值会把 M0 历史伪造成已绑定）")
 	}
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS research_trials_definition_idx ON run.research_trials") {

@@ -514,6 +514,12 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `definition_unbound` | 409 | run 没有 research trial 行（或最新行 `definition_hash` 是 M0 遗留 NULL）——报告证据找不到绑定定义（M2 T2） | **不重试**：先走协议 replay 建立绑定；不得用空串补身份 |
 | `definition_reader_unavailable` | 503 | 研究账本读不到 / store 无坐标查询能力 / 未装配——**查不了**不是「未绑定」（M2 T2） | 稍后重试；修复账本或装配 |
 | `protocol_not_found` | 404 | bundle 读面查不到 `(protocol_id, protocol_version)`（M2 T2） | 修正协议坐标 |
+| `role_separation_violation` | 409 | 复核声明：同一 reviewer 在同一 `definition_hash` 下占两个身份（investment reviewer / technical reviewer / approver 三元组），且未带**未过期的有限期例外**（M2 T3） | 换人或补有效例外（`exception.reason` + `exception.expires_at`）；例外事实已留痕 |
+| `agent_cannot_approve` | 400 | 复核声明：`agent:` 前缀身份签 `approved`（agent 只能 proposed / challenged，M2 T3） | 改由人类签批；agent 只能写非 approved 决策 |
+| `stage_mismatch` | 409 | 晋级迁移：请求的 `from` 不等于账本派生的当前态（同内容历史行命中时是幂等 200，不是本码） | 读 `GET /api/promotions/{definition_hash}` 取当前态再重发 |
+| `skip_level` | 409 | 晋级迁移：目标既不是 `Next(from)` 也不是 `Prev(from)`（跳级 / 多级回退）；阶梯无破例 | 按相邻一步走；该级准入不齐就补证据 |
+| `missing_evidence` | 409 | 晋级迁移：目标阶段的准入行不齐；报文**逐项点名**缺什么（bundle 类目 / 账本载荷结论 / 复核账本声明） | 按点名补齐证据与复核声明后重试；不存在「默认允许」 |
+| `forward_paper_spec_missing` | 409 | 晋级迁移：`→ forward_paper` 的 FP spec 控制面未接入（T7 未施工），fail-closed 不放行占位 | 等 T7 施工后重试；不得绕道跳级（会被 `skip_level` 拒） |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -567,7 +573,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 22 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3）。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 38 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3）。
 - **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：
@@ -683,3 +689,23 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 **三类报告证据**（`run.run_evidence` 新 kind，只追加）：`batch_event_diff`（差异归因三态：`consistent` / `inconsistent_attributed` / `inconclusive`）、`investment_validation` / `technical_validation`（复核四态：`approved` / `rejected` / `challenged` / `incomplete`）。载荷四要件：`report_ref`（`scheme://` 可寻址）、`report_hash`（64 hex）、`conclusion`（闭集）、`definition_hash`（64 hex）+ `completed=true`（半成品不得入账）。**定义归属闸**：写入前 `research.AssertReportDefinition` 校验「报告声明的定义 == run 在 `research_trials` 绑定的定义」，不等 ⇒ 409 `strategy_definition_mismatch`，查不到 ⇒ 409 `definition_unbound`，查不了 ⇒ 503 `definition_reader_unavailable`（三者互斥，不互相冒充）。
 
 **EvidenceBundle 读面**（`GET /api/evidence-bundles/{definition_hash}`）：策略级实时聚合，**不落表、不重算指标**（ADR-053 D10）。聚合口径：按 `(protocol_id, protocol_version)` 定位协议 → 取该协议下 `definition_hash` 逐字相符的 trial → 逐 run 读证据账本，每类取 `created_at` 最新一行；有行但结论不可读（含绑定别人的定义）⇒ 该类 `unavailable`；部分 run 可读且无该类 ⇒ `absent`；全部 run 读不到 ⇒ `unavailable`。`strategy_identity` 走 strategy 定义读面（`DefinitionReader` 端口注入；未装配 ⇒ `unavailable + definition_reader_unwired`，不伪造 present）。`trial_counts` 口径：`attempts`=全部 attempt 行数；failed/inconclusive/environment_failed/uncovered 按**每 trial 最新 attempt** 的状态计 trial 数；`amendments` = 行数 − 不同 trial 数。响应含 `evidence_id`（稳定身份）与 `content_hash`（内容指纹，算法归 contracts，本仓不复制）；`coverage` 与 `unresolved` 由 items 机械派生。**C-2 边界**：非协议 run 整体 `unavailable + not_protocol_run`，不得造空 bundle。
+
+## 12. 策略晋级账本与双重复核（V3 M2 T3，2026-12-07）
+
+> 形状归 **`tellurion-contracts/promotion` + `tellurion-contracts/review`（`v0.27.0` / `v0.28.0`）**：迁移行与复核声明的 wire 形状、内容指纹（`transition_hash` 域标签 `tellurion.promotion.transition/v1`）与声明身份（`review_id` 域标签 `tellurion.review.attestation_id/v1`）全部调用契约实现，本仓只记账与判准入（C-1：策略晋级账本归 orchestration）。全部路由 `service` 角色。
+
+| 方法 / 路径 | 用途 | 状态码 |
+|---|---|---|
+| `POST /api/promotions/reviews` | 入账一条复核声明（`review.Attestation` JSON + 可选 `exception{reason, expires_at}`）；review_id 由内容派生，服务端复算 | 201 新建 / 200 幂等（同 review_id 同载荷）/ 400 `invalid_params`、`agent_cannot_approve` / 409 `role_separation_violation`、`idempotency_conflict`（同 id 不同载荷） |
+| `POST /api/promotions/transitions` | 执行一次晋级迁移（先判相邻边与目标级准入，再落 `run.strategy_promotions`） | 201 新建 / 200 幂等（同 transition_hash）/ 400 `invalid_params` / 404 `protocol_not_found` / 409 `stage_mismatch`、`skip_level`、`missing_evidence`、`forward_paper_spec_missing` |
+| `GET /api/promotions/{definition_hash}` | 当前态（由最新迁移行派生，无行 = `draft`）+ 全部迁移历史 + 各身份最新复核摘要 | 200（未知定义不是 404：`draft` 是真实状态）/ 400 `invalid_params` |
+
+**三条硬纪律**
+
+1. **只追加、不物化**：两张账本表（`run.strategy_promotions` / `run.promotion_reviews`）没有 UPDATE / DELETE；回退是新增一行；当前态 = 定义下 `id` 最大迁移行的 `to`，永不落成状态列。`evidence_id` / `evidence_hash` 一律来自 T2 的 EvidenceBundle，本仓不自算第二套指纹。
+2. **准入读账本载荷**：bundle 条目只带坐标；`batch_event_diff` 的结论闭集（`consistent` / `inconsistent_attributed`，`inconclusive` 可入账不得晋级）、`shadow_comparison` 的 `basis=out_of_sample && complete && metrics_failed=0`、`oos` 的 `passed` 都从 `run.run_evidence` 最新行解出；复核账本（`run.promotion_reviews`）每身份最新声明参与 `independently_challenged` / `champion_candidate` / `frozen_champion` 判定。缺一即拒 409 `missing_evidence`，报文逐项点名。
+3. **C-3 / C-4**：`event_validated` 的迁移行 reason 固定追加 `event_kernel=absent`（装配层一致性结论，不宣称事件权威）；角色分离（同人不得占 investment reviewer / technical reviewer / approver 两个身份）破例必须**有限期**（reason + expires_at，过期即拒，沿用 `domain.SignOff` 口径）且例外事实落账留痕（`exception_reason` / `exception_expires_at`）；`agent:` 身份不得签 `approved`。
+
+**不可达级（fail-closed）**：`forward_paper` 的 FP spec 控制面未接入（T7 未施工）⇒ 恒 409 `forward_paper_spec_missing`，**不得**放行占位；`champion_candidate` / `frozen_champion` 只能经相邻一步到达，因此在 T7 施工前整条链停在 `shadow`。frozen_champion 的回退必须在 reason 里带解冻审计坐标（`scheme://`）；解冻执行归 strategy（T4），本仓只留痕。
+
+**装配边界**：三条路由只在「研究账本 + 证据门 + 晋级账本」三件装配齐时注册（同 T2 风格）——迁移门禁聚 EvidenceBundle，少一半装配就会把「读不到」伪装成「没有证据」。strategy 定义读面（T4）未接入不影响前五级迁移（bundle 的 `strategy_identity` 如实 `unavailable`），但 champion 级的 `coverage != unavailable` 判据会被该类挡住（fail-closed 方向正确）。

@@ -56,6 +56,11 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/runs/jobs/{id}/investment-validation": {Roles: []string{"service"}},
 	"POST /api/runs/jobs/{id}/technical-validation":  {Roles: []string{"service"}},
 	"GET /api/evidence-bundles/{definition_hash}":    {Roles: []string{"service"}},
+	// V3 M2 T3：策略晋级账本（复核声明 / 晋级迁移 / 状态读面）。全部 service 角色
+	// （生产者 = 迁移门禁调用方 / 复核录入面；消费者 = 读面与审计）。
+	"POST /api/promotions/reviews":          {Roles: []string{"service"}},
+	"POST /api/promotions/transitions":      {Roles: []string{"service"}},
+	"GET /api/promotions/{definition_hash}": {Roles: []string{"service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

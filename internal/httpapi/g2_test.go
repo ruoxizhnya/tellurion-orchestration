@@ -15,6 +15,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 
+	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
 )
@@ -207,6 +208,10 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/runs/jobs/x/investment-validation", "POST /api/runs/jobs/{id}/investment-validation"},
 		{http.MethodPost, "/api/runs/jobs/x/technical-validation", "POST /api/runs/jobs/{id}/technical-validation"},
 		{http.MethodGet, "/api/evidence-bundles/x", "GET /api/evidence-bundles/{definition_hash}"},
+		// V3 M2 T3：策略晋级账本三路由。
+		{http.MethodPost, "/api/promotions/reviews", "POST /api/promotions/reviews"},
+		{http.MethodPost, "/api/promotions/transitions", "POST /api/promotions/transitions"},
+		{http.MethodGet, "/api/promotions/x", "GET /api/promotions/{definition_hash}"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -219,6 +224,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithEvidence(queue.NewMemoryEvidence(m, queue.MemoryOptions{Now: clock})),
 		WithSkillJobs(queue.NewMemorySkills(queue.MemoryOptions{Now: clock})),
 		WithResearch(research.NewMemoryStore(), nil, nil),
+		WithPromotionLedger(promotion.NewMemoryStore(promotion.MemoryOptions{Now: clock})),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),
