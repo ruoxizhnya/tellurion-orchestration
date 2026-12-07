@@ -485,6 +485,14 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **幂等**：每次执行都带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试撞上的是重放而不是新建；`Idempotent-Replay: true` 由宿主记日志。残余只在 core 同步腿的内存表跨重启时（ADR 0005「代价」）。
 - **已知代价**：告警只有进程日志（与主队列 `attempts_exhausted` 同处置：可查即告警面）；core 同步腿的幂等表为进程内存，重启后紧接着的那次重试仍可能建出第二个 run（识别面 = 行上 `attempts` + 告警，补齐归属 core）。
 
+### 10.4 已落地：V3 M0 协议化研究主账（2026-12-06）
+
+- **分层**：`httpapi/research.go`（七条 `/api/research/*`）→ `internal/research`（`Store` port + service：登记 / 冻结 / replay 折装 / 预算 / 三态映射）→ `pgstore/research.go`（`run.research_*`）；形状来自 **`tellurion-contracts/research v0.25.1`**（本仓零复制）。
+- **主账不可变**：`run.research_specs` / `research_protocols` 只插不改（同身份换内容 ⇒ 409）；`run.research_trials` 只追加（PK `(protocol_hash, trial_id, attempt)`，重试 = 新 attempt）。
+- **replay 复用既有切窗**：service 把冻结协议的 `BaseRunSpec`（JSON 编码）交给 `parents.SubmitWalkForward`，窗锁签发、切窗、子 run 入队、指标计算全在 plan / parents / core；请求体只有幂等键与可选 `trial_id`，没有可覆盖冻结字段的入口（未知字段 400）。
+- **预算按 attempt**：`count(attempt)+1 > max_trials` ⇒ 409 `trial_budget_exhausted`（重试也占预算，trial_id 去重不算数）。
+- **结论不建第二账**：`GET /api/research/trials/{id}` 读既有 `run.run_evidence(kind=oos)` + 父作业锁状态 + core 逐窗 `total_trades`；依赖不可用 ⇒ `environment_failed`（优先），账本可达但证据缺失 ⇒ `inconclusive`，未执行 ⇒ `uncovered`。
+- **待办（不在本切片）**：真实 owner（data UniverseSpec / analytics LabelSpec）联调（当前 owner 读回为契约级 httptest 夹具 + 可选 `WithResearch` 的 HTTP resolver）；真实 core WFA 跑一次真 replay（当前 e2e 用桩，见 `internal/researche2e`）。
 ### 10.3 本仓承担的 `V-` 与验收判据指向（指针，2026-12-01 下推）
 
 > 只列 **ID 与落点**，不复述判据正文：判据原文 / 失败条件 / 命令以 `tellurion-docs:docs/design/v2-0-implementation-design.md` §3 为准，落地状态以 `tellurion-docs:docs/design/v2-0-landing-rate.md` 为准。`E-` 取自该点 `验收` 列与 §3 矩阵 `绑定 I-` 列的并集。

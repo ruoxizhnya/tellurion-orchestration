@@ -60,7 +60,7 @@ func TestMigrateIsIdempotentAndCreatesTheWholeSchema(t *testing.T) {
 		tables = append(tables, n)
 	}
 	rows.Close()
-	want := []string{"backtest_jobs", "batch_runs", "evidence_attempts", "parent_jobs", "run_artifacts", "run_evidence", "skill_jobs", "walk_forward_reports", "worker_registry"}
+	want := []string{"backtest_jobs", "batch_runs", "evidence_attempts", "parent_jobs", "research_protocols", "research_specs", "research_trials", "run_artifacts", "run_evidence", "skill_jobs", "walk_forward_reports", "worker_registry"}
 	if strings.Join(tables, ",") != strings.Join(want, ",") {
 		t.Fatalf("run schema tables = %v, want %v", tables, want)
 	}

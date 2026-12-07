@@ -30,6 +30,13 @@ verified-by: 2026-12-04 `ORCH-V2-P2D-SKILL-EXEC`（`I-V40.P3`）收口 ✅（技
 
 **明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不在本仓补锁定参数默认值。
 
+#### 2026-12-06 V3.0 M0 研究协议主账（`ORCH-V3-M0-RESEARCH-LEDGER`）🔶
+
+> 来源：`tellurion-docs:docs/design/v3-0-m0-implementation-design.md`（`f435309`，orchestration 行）。契约形状 `tellurion-contracts/research v0.25.1`。
+
+- **已落（2026-12-06，单提交）**：`run.research_specs` / `research_protocols` / `research_trials`（十二张表，只插不改）+ `internal/research`（形状别名到契约、canonical/hash 调契约、预算按 attempt、三态映射 environ 优先）+ `pgstore.Research` + 七条 `/api/research/*`（登记 / 读回 / replay / trials / trial 结论）+ `internal/researche2e` 骨架。判据：`go test ./internal/research`、`go test ./internal/httpapi -run TestResearch`、`ORCHESTRATION_TEST_DSN=… go test ./internal/pgstore -run TestPGResearch`、`go test ./internal/researche2e`；破坏验证四条（hash 校验、预算闸、legacy 晋级、账本故障映射）各自红后还原。
+- **剩余（另立单 / 联调）**：① 真实 owner 联调（data UniverseSpec / analytics LabelSpec 读回端点上线后接 `research.NewOwnerResolver`）；② 真实 core WFA 端到端 replay（当前 e2e 用桩；真跑须落 `run.run_evidence(kind=oos)` 并核对三态）；③ agent 侧 `ResearchContext` 消费（他仓）。
+- **明确不做**：M1 `StrategyDefinition` / `PortfolioPolicy`、M2 双重复核 / 自动晋级、组件化事件触发。
 #### 2026-11-30 v2.0 门禁任务单（已收口）
 
 > 来源：`tellurion-docs:docs/design/v2-0-target-architecture.md` §4/§6。本仓目标增量 = 按门禁调度重放、样本外、影子与前瞻 paper 对照，保留任务与证据坐标。

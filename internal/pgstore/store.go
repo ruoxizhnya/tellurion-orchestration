@@ -76,7 +76,8 @@ func (s *Store) Ready(ctx context.Context) error {
 	for _, table := range []string{
 		"backtest_jobs", "run_artifacts", "batch_runs",
 		"walk_forward_reports", "worker_registry", "parent_jobs", "run_evidence",
-		"evidence_attempts",
+		"evidence_attempts", "skill_jobs",
+		"research_specs", "research_protocols", "research_trials",
 	} {
 		var name *string
 		if err := s.pool.QueryRow(ctx, `SELECT to_regclass($1)::text`, "run."+table).Scan(&name); err != nil {

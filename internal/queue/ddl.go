@@ -499,6 +499,95 @@ var migrations = []string{
 				CHECK ((report_ref IS NULL) = (report_hash IS NULL));
 		END IF;
 	END $$`,
+
+	// ── 2026-12-06 V3.0 M0-01：协议化研究主账（三张表）━━━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 纪律：**只插不改**。三张表上没有任何 UPDATE 端点；修订 = 新版本行，
+	// 重试 = 同 trial_id 新 attempt（docs/design v3-0-m0 §4.1 / §5）。
+	//
+	// `canonical` 存 canonical 字节（设计 §3.2）：hash 可复核、跨仓可对拍；
+	// 不存原文是因为「同一份口径两种编码」正是 hash 要挡的东西。
+	//
+	// `content_hash` 用 CHAR(64)（定长 hex）；读侧 TrimSpace 后比较，与既有
+	// plan_hash 的读法同一条先例（列宽是存储事实，不是语义）。
+	`CREATE TABLE IF NOT EXISTS run.research_specs (
+		research_id  TEXT NOT NULL,
+		version      TEXT NOT NULL,
+		content_hash CHAR(64) NOT NULL,
+		canonical    TEXT NOT NULL,
+		owner        TEXT NOT NULL,
+		created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+		PRIMARY KEY (research_id, version)
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS research_specs_content_hash_uidx
+		ON run.research_specs (content_hash)`,
+	`CREATE TABLE IF NOT EXISTS run.research_protocols (
+		protocol_id          TEXT NOT NULL,
+		version              TEXT NOT NULL,
+		content_hash         CHAR(64) NOT NULL,
+		canonical            TEXT NOT NULL,
+		registration_mode    TEXT NOT NULL,
+		evidence_eligibility TEXT NOT NULL,
+		frozen_at            TIMESTAMPTZ NOT NULL,
+		PRIMARY KEY (protocol_id, version)
+	)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS research_protocols_content_hash_uidx
+		ON run.research_protocols (content_hash)`,
+	`CREATE TABLE IF NOT EXISTS run.research_trials (
+		protocol_hash    CHAR(64) NOT NULL,
+		protocol_id      TEXT NOT NULL,
+		protocol_version TEXT NOT NULL,
+		trial_id         TEXT NOT NULL,
+		attempt          INT NOT NULL,
+		parent_job_id    TEXT,
+			run_id           TEXT,
+		agent_run_id     TEXT,
+		status           TEXT NOT NULL,
+		reason           TEXT,
+		idempotency_key  TEXT,
+		created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+		PRIMARY KEY (protocol_hash, trial_id, attempt)
+	)`,
+	// 幂等键唯一：同键重复 replay ⇒ 读回既有 attempt，不增加计数（设计 §5.2 第 4 条）。
+	`CREATE UNIQUE INDEX IF NOT EXISTS research_trials_idempotency_key_uidx
+		ON run.research_trials (idempotency_key)
+		WHERE idempotency_key IS NOT NULL`,
+	`CREATE INDEX IF NOT EXISTS research_trials_protocol_idx
+		ON run.research_trials (protocol_hash, created_at ASC, trial_id ASC, attempt ASC)`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'research_trials_attempt_positive'
+			  AND conrelid = 'run.research_trials'::regclass
+		) THEN
+			ALTER TABLE run.research_trials ADD CONSTRAINT research_trials_attempt_positive
+				CHECK (attempt >= 1);
+		END IF;
+	END $$`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'research_trials_status_known'
+			  AND conrelid = 'run.research_trials'::regclass
+		) THEN
+			ALTER TABLE run.research_trials ADD CONSTRAINT research_trials_status_known
+				CHECK (status IN ('registered','submitted','passed','failed','inconclusive','environment_failed','uncovered'));
+		END IF;
+	END $$`,
+	`DO $$
+	BEGIN
+		IF NOT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'research_protocols_mode_known'
+			  AND conrelid = 'run.research_protocols'::regclass
+		) THEN
+			ALTER TABLE run.research_protocols ADD CONSTRAINT research_protocols_mode_known
+				CHECK (registration_mode IN ('retrospective_replay')
+				  AND evidence_eligibility IN ('research_only'));
+		END IF;
+	END $$`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

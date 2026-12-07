@@ -568,4 +568,21 @@ verified-by: contracts v0.17.0 升 pin（AD-5：walk-forward 窗口四字段 `in
      未知声明值 / `AUTH_ALLOW_INSECURE=false` 且无 secret → 拒绝启动。
   锚点 = `TestAuthPostureThreeStates`（三态状态码 + code）、`TestResolveAuthMode`（启动裁决与拒绝条件）、
   `TestLogAuthPosture`（第 3 态 WARN 两件事齐）、`TestAuthState3NonLoopbackServesWrites`（非回环 + 显式声明 → 能起且写面 202）。
+## 9. 协议化研究（V3 M0-01，2026-12-06）
+
+> 形状归 **`tellurion-contracts/research`（`v0.25.1` 已发布）**：本仓不复制第二份 wire 形状，canonical/hash 与 Validate 全部调用契约实现（`internal/research` 只保留存储、replay 折装、预算与三态映射）。全部路由 `service` 角色。
+
+| 方法 / 路径 | 用途 | 状态码 |
+|---|---|---|
+| `POST /api/research/specs` | 登记 ResearchSpec（校验 + 重算 hash，幂等） | 201 新建 / 200 幂等 / 400 `invalid_params` / 400 `hash_mismatch` |
+| `GET /api/research/specs/{id}/{version}` | 读回 identity + canonical | 200 / 404 `research_not_found` |
+| `POST /api/research/protocols` | 登记协议（创建即冻结；校验全部 refs） | 201 / 200 / 400 / 404 `ref_not_found` / 409 `ref_hash_mismatch` / 409 `research_conflict` |
+| `GET /api/research/protocols/{id}/{version}` | 读回 identity + canonical + 冻结身份 | 200 / 404 |
+| `POST /api/research/protocols/{id}/{version}/replay` | 按冻结协议启动 replay | 202 新建 attempt / 200 幂等重放 / 400 / 409 `trial_budget_exhausted` / 503 `calendar_unavailable` / 503 `walkforward_unavailable` |
+| `GET /api/research/protocols/{id}/{version}/trials` | trial / attempt 列表 + 计数 | 200 / 404 |
+| `GET /api/research/trials/{trial_id}` | 单 trial 全部 attempt + 三态结论 | 200 / 404 |
+
+**入参纪律**：`replay` 只接受 `{idempotency_key, trial_id?}`——**没有**日期 / 票池 / 成本 / 参数；未知字段由 `DisallowUnknownFields` 直接 400（「传个日期想覆盖冻结值」在传输层就失败）。`GET trial` 的结论**不接受**调用方自报成交数或环境故障：`overall_pass` 来自 core 指标、逐折成交数来自 core 逐窗 `total_trades`（`research.TradeCountSource`），读不到 ⇒ `inconclusive`（`trade_count_unavailable`）。
+
+**三态优先级**：依赖不可用（core / data / DB / 账本连接失败 / 门未装配）⇒ `environment_failed`，高于 `inconclusive`；账本可达但该类证据缺失或坐标残缺 ⇒ `inconclusive`；未执行 ⇒ `uncovered`；`failed` 一旦成立不被后续环境故障改判。M0 的 `passed` 也只是 `research_only`，**不产生 champion 资格**（`legacy/unfrozen` 与 `retrospective_replay` 均不可晋级）。
 - **service token 的签发 / 分发不在本仓**：归 `tellurion:QT-77`；本仓只校验。

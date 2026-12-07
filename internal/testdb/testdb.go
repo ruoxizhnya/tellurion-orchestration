@@ -74,7 +74,8 @@ func (h *Harness) Store() *pgstore.Store { return h.store }
 func (h *Harness) Reset(ctx context.Context) error {
 	_, err := h.store.Pool().Exec(ctx, `TRUNCATE
 		run.backtest_jobs, run.run_artifacts, run.run_evidence, run.evidence_attempts, run.batch_runs,
-		run.walk_forward_reports, run.worker_registry, run.parent_jobs, run.skill_jobs`)
+		run.walk_forward_reports, run.worker_registry, run.parent_jobs, run.skill_jobs,
+		run.research_specs, run.research_protocols, run.research_trials`)
 	if err != nil {
 		return fmt.Errorf("testdb: truncate run schema: %w", err)
 	}

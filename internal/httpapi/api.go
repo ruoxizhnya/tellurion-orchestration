@@ -20,6 +20,7 @@ import (
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/replay"
+	"tellurion-orchestration/internal/research"
 )
 
 // MaxBodyBytes 是单个请求体上限。提交的 run_spec 是完整 RunSpec JSON，管理面小 JSON。
@@ -46,7 +47,14 @@ type Server struct {
 	workers     queue.WorkerRegistry
 	workerLease time.Duration
 	windowLock  parents.WindowLockSigner
-	mux         *http.ServeMux
+	// V3 M0-01：协议主账（store 为 nil 时七条 research 路由不注册）。
+	researchStore     research.Store
+	researchResolver  research.Resolver
+	researchCalendar  research.CalendarSource
+	researchSubmitter research.WalkForwardSubmitter
+	researchTrades    research.TradeCountSource
+	rsvc              *research.Service
+	mux               *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -209,6 +217,24 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.evidence != nil {
 		s.shadow = queue.NewShadowService(s.q, s.evidence)
 	}
+	// V3 M0-01：协议主账的 service。submitter 复用父作业 service（切窗 / 窗锁都在
+	// 那里，本包不复制），parents / evidence / trades 复用已有装配项；任一项缺失时
+	// 该能力在运行期 fail-closed（replay 503 / 结论 environment_failed / inconclusive），
+	// 不在装配期 panic——协议登记与读回不依赖它们。
+	if s.researchStore != nil {
+		submitter := s.researchSubmitter
+		if submitter == nil {
+			submitter = s.psvc
+		}
+		s.rsvc = research.New(s.researchStore, research.Options{
+			Resolver:  s.researchResolver,
+			Submitter: submitter,
+			Calendar:  s.researchCalendar,
+			Parents:   s.parentStore,
+			Evidence:  s.evidence,
+			Trades:    s.researchTrades,
+		})
+	}
 	s.mux.HandleFunc("POST /api/runs/jobs", s.guarded(s.submit))
 	s.mux.HandleFunc("GET /api/runs/jobs", s.guarded(s.list))
 	s.mux.HandleFunc("GET /api/runs/jobs/{id}", s.guarded(s.get))
@@ -257,6 +283,17 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	}
 	if s.workers != nil {
 		s.registerWorkerRoutes()
+	}
+	if s.rsvc != nil {
+		// 七条 research 路由。注意 `/api/research/...` 与 `/api/runs/...` 不共享前缀，
+		// 与既有 catch-all `GET /api/runs/{rest...}` 无注册冲突。
+		s.mux.HandleFunc("POST /api/research/specs", s.guarded(s.registerResearchSpec))
+		s.mux.HandleFunc("GET /api/research/specs/{id}/{version}", s.guarded(s.getResearchSpec))
+		s.mux.HandleFunc("POST /api/research/protocols", s.guarded(s.registerResearchProtocol))
+		s.mux.HandleFunc("GET /api/research/protocols/{id}/{version}", s.guarded(s.getResearchProtocol))
+		s.mux.HandleFunc("POST /api/research/protocols/{id}/{version}/replay", s.guarded(s.replayResearchProtocol))
+		s.mux.HandleFunc("GET /api/research/protocols/{id}/{version}/trials", s.guarded(s.listResearchTrials))
+		s.mux.HandleFunc("GET /api/research/trials/{trial_id}", s.guarded(s.getResearchTrial))
 	}
 	return s
 }
@@ -508,6 +545,33 @@ func classify(err error) (int, string) {
 	case errors.Is(err, parents.ErrWindowLockMismatch):
 		// core 与编排切窗分叉：两侧版本/口径漂移，读的人看到的锁不覆盖实际跑的折。
 		return http.StatusInternalServerError, "window_lock_mismatch"
+	// V3 M0-01：协议主账的具名错误（词表见 docs/api-schema.md §2）。
+	// 顺序放在 409/400 通用分支之前：这些哨兵是对外承诺的 code，不能被
+	// `ErrInvalidInput` 之类的兜底吞成 invalid_params。
+	case errors.Is(err, research.ErrHashMismatch):
+		return http.StatusBadRequest, "hash_mismatch"
+	case errors.Is(err, research.ErrRefNotFound):
+		return http.StatusNotFound, "ref_not_found"
+	case errors.Is(err, research.ErrRefHashMismatch):
+		return http.StatusConflict, "ref_hash_mismatch"
+	case errors.Is(err, research.ErrTrialBudgetExhausted):
+		return http.StatusConflict, "trial_budget_exhausted"
+	case errors.Is(err, research.ErrLegacyUnfrozen):
+		return http.StatusConflict, "legacy_unfrozen"
+	case errors.Is(err, research.ErrConflict):
+		return http.StatusConflict, "research_conflict"
+	case errors.Is(err, research.ErrNotFound):
+		return http.StatusNotFound, "research_not_found"
+	case errors.Is(err, research.ErrReplayAttemptFailed):
+		// 同键重放指向一个已失败的 attempt：不是 4xx（请求没错），也不是 200
+		// （那次执行确实没成功）。
+		return http.StatusBadGateway, "replay_attempt_failed"
+	case errors.Is(err, research.ErrCalendarUnavailable):
+		return http.StatusServiceUnavailable, "calendar_unavailable"
+	case errors.Is(err, research.ErrSubmitterUnavailable):
+		return http.StatusServiceUnavailable, "walkforward_unavailable"
+	case errors.Is(err, research.ErrInvalidInput):
+		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, plan.ErrBudgetExceeded):
 		// 网格提交的 handler 会先接住并带判决；这里兜住其它路径上的同一哨兵，
 		// 不让它退化成 500 `internal`（那会让「超预算」看起来像服务坏了）。

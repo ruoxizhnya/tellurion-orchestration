@@ -16,6 +16,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 
 	"tellurion-orchestration/internal/queue"
+	"tellurion-orchestration/internal/research"
 )
 
 // allowAllAuthorizer 只给「不测鉴权」的用例用；生产装配永远过 kit。
@@ -193,6 +194,14 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/runs/jobs/x/lease", "POST /api/runs/jobs/{id}/lease"},
 		{http.MethodPost, "/api/runs/jobs/x/result", "POST /api/runs/jobs/{id}/result"},
 		{http.MethodPost, "/api/runs/jobs/x/cancel-ack", "POST /api/runs/jobs/{id}/cancel-ack"},
+		// V3 M0-01：协议主账七条。
+		{http.MethodPost, "/api/research/specs", "POST /api/research/specs"},
+		{http.MethodGet, "/api/research/specs/x/v1", "GET /api/research/specs/{id}/{version}"},
+		{http.MethodPost, "/api/research/protocols", "POST /api/research/protocols"},
+		{http.MethodGet, "/api/research/protocols/x/v1", "GET /api/research/protocols/{id}/{version}"},
+		{http.MethodPost, "/api/research/protocols/x/v1/replay", "POST /api/research/protocols/{id}/{version}/replay"},
+		{http.MethodGet, "/api/research/protocols/x/v1/trials", "GET /api/research/protocols/{id}/{version}/trials"},
+		{http.MethodGet, "/api/research/trials/x", "GET /api/research/trials/{trial_id}"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -204,6 +213,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithArtifacts(queue.NewMemoryArtifacts(m, queue.MemoryOptions{Now: clock})),
 		WithEvidence(queue.NewMemoryEvidence(m, queue.MemoryOptions{Now: clock})),
 		WithSkillJobs(queue.NewMemorySkills(queue.MemoryOptions{Now: clock})),
+		WithResearch(research.NewMemoryStore(), nil, nil),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),
