@@ -1,0 +1,128 @@
+M0-01 · orchestration 腿：旧 run / artifact / evidence 读面逐项复验（M0 出口 #4）
+================================================================================
+
+背景：C4 报告（tellurion-docs:docs/reviews/2026-12-07/v3-m0-result.md §5）登记
+「旧 run / artifact / evidence 读面 = 未复验，M0 出口 #4 仍 partial；legacy 新请求路径已真实联调」。
+本文件在**运行中的隔离栈**上逐项复验旧对象读面，记录端点 / HTTP 状态 / 关键字段 / 边界。
+
+栈身份（实测，未重建、未重启）
+    project  : tellurion-c3
+    服务     : orchestration 127.0.0.1:18308
+    镜像     : tellurion-orchestration:c3-replay2
+               sha256:931af9cbda14158f47845d1cf1bde3130088407694ff925f74d6c1a29f14ee42
+               （image created 2026-12-07T11:37:16Z）
+    就绪     : GET /readyz → 200 {"status":"ready","store":"postgres"}
+    鉴权     : 第 3 态 open-access（无 JWT_SECRET + AUTH_INSECURE_EXPOSURE=loopback-published），
+               故本轮**不覆盖** 401 / 403 负腿（与 C2 的 auth 形态腿分工）
+    代码口径 : 本轮所验读面 handler 在 2d5b017 → c78c55f(origin/main) 之间**零 diff**
+               （internal/httpapi/provenance.go / evidence.go / evidence_pack.go /
+                internal/queue/evidence_pack.go 均未改；api.go 的改动是 research OOS 接线与
+                一条错误码映射，不属旧读面）
+
+「旧对象」在本栈的取法（如实边界）
+    栈是 2026-12-07 新建的，**没有 V2 期遗留对象**。本轮取「非研究协议路径产生、且早于全部
+    研究作业」的对象作旧对象样本：
+      旧 run    : 59c65db6026d019c4ab83a9f8bfdf31f（created 2026-12-07T09:05:38Z，无 parent_job_id，
+                   completed，1 条 artifact，1 条 evidence；早于第一条 research trial 10:13:41Z）
+      旧 parent : 1354572c55636cac74d08e40cc81988d（walkforward，status=failed，total=3 / failed=3，
+                   **不在** research_trials 里；其子 run 全部 failed、0 artifact、0 evidence）
+
+一、旧 run 读面
+    GET /api/runs/jobs/59c65db6026d019c4ab83a9f8bfdf31f            → 200
+        job_id=59c65db6…  status=completed  result_status=completed
+        result_uri=backtest:59c65db6…  cancel_requested=false
+        run_spec_hash=69a1a276c955d623b145fd52c97a0c5dad623d468dd1714a32fbfd7e0cb1be3c
+        created_at=2026-12-07T09:05:38.699739Z  started_at=…09:05:40.584215Z  completed_at=…09:05:41.766157Z
+        run_spec={start_date 2025-01-02, end_date 2025-06-30, initial_capital 1000000,
+                  stock_pool ["000001.SZ","000002.SZ"], strategy momentum}
+        ⇒ 旧字段语义未改；响应体**没有**任何 protocol / registration / trial 字段。
+    GET /api/runs/jobs（列表读面）                                   → 200，jobs[] 含旧 run
+
+二、旧 artifact 读面
+    GET /api/runs/59c65db6026d019c4ab83a9f8bfdf31f/provenance       → 200
+        run_spec_hash=2e66fd93864750d0502bf918ec5165112170e242be46c797ef4acc266c487d93
+        dataset_snapshot_hash=9e17016262783baad1aeb1fedf31a1c6e3da2ed6686eab6b0fb1d0666520b902
+        risk_rules_hash=84a95d7db8e10e6cd4c4324325eed03940f648071e08e1fe0043cd66c6516b2d
+        strategy_ref=momentum  artifact_uri=null  artifact_hash=null
+        version_hash=f8a35396bba83938be7f02a89f8b3f792b0a5f2cf5ccfea1124a537b73f88110
+        params_hash=c734a5077fb7d80a451518d2dcfd7afd54890e2c720089d122087e4961e51da6
+        seed=0  kernel=go  engine_version=e0f968edb1009b4c62fa2b9fbca7a4acb3b04a13
+        fill_timing=next_open  result_status=completed  created_at=2026-12-07T09:05:41.758561Z
+        ⇒ 三 hash 可读；可空字段显式 null（契约 ProvenanceView 冻结语义）。
+        边界观察：job 读面的 `run_spec_hash`（backtest_jobs.request_hash）与 provenance 的
+        `run_spec_hash`（run_artifacts）**不同源、不同值**（69a1a276… vs 2e66fd93…）——
+        这是文档化的两条轴（api-schema §1「children[] 的三 hash」），不是缺陷，但读面消费方
+        不能把两者当同一个身份。
+
+三、旧 evidence 读面
+    GET /api/runs/59c65db6026d019c4ab83a9f8bfdf31f/evidence          → 200
+        evidence[0]: evidence_id=a624d090ea5019ef8037eacac5ce9c9a  kind=shadow_spec
+                     subject_kind=run  subject_id=59c65db6…  run_id=59c65db6…
+                     payload_hash=d19bfb27b64da09f4c0be74e085606518bbecd4cb1762609649ccec4a7a353ec
+                     payload={cost / matching / time_window 2025-01-02~2025-06-30 /
+                              turnover.state=not_attached / universe=index=;pool=000001.SZ,000002.SZ}
+        ⇒ 旧证据行可读；主体坐标已由迁移回填成 `run/<run_id>`（subject_kind=run）；
+          行内**没有** registration_mode / evidence_eligibility 之类的预注册身份。
+    GET /api/runs/59c65db6026d019c4ab83a9f8bfdf31f/evidence-attempts → 200  attempts=[]
+    GET /api/runs/59c65db6026d019c4ab83a9f8bfdf31f/evidence-pack     → 200
+        items=[{class:shadow_comparison,status:absent,reason:账本中该 run 没有这一类证据},
+               {class:oos_conclusion,   status:absent,reason:账本中该 run 没有这一类证据}]
+        ⇒ 旧证据**没有**被当成结论：两类都 absent，不是 present，也不是 200+空数组。
+    对照（新协议路径，本轮只作边界对照）：研究子 run 7eaeb6155c96ac1a08e1c35a84cfa4fc /
+        d0e0d1f9d3edc4dcf84d61324f4b8bd7 的 evidence-pack → 200 且 oos_conclusion=present
+        （ref=core://walkforward/metrics/6333e5fb… / 573529da…，passed=false，windows=3，
+          isolation_gap_days=4，train/test/step=90）。
+
+四、旧父作业读面
+    GET /api/runs/parents/1354572c55636cac74d08e40cc81988d          → 200
+        kind=walkforward  status=failed  total=3
+        counts={completed:0, invalid:0, failed:3, pending:0, settled:3}
+        plan_hash=f29c45dca50cc610edf2ae562cb020c043f0281ff33151d30bbef7510b34ea6d
+        children[] 逐子：run_id / status=failed / result_status=failed / error / run_spec_hash /
+                     created_at —— **未产出留痕的子省略 dataset_snapshot_hash 与 artifact_hash 键**
+                     （不伪造空值，api-schema §1 已成文）
+        error 原文保留：resolve run spec: run spec is invalid: initial_capital 必填且必须为正有限值
+                        （未填与 0 都拒，不再默认 1e6），得到 0
+
+五、边界（负腿，逐条实测）
+    GET /api/runs/jobs/no-such-run                    → 404 {"code":"job_not_found"}
+    GET /api/runs/no-such-run/provenance             → 404 {"code":"job_not_found"}
+    GET /api/runs/no-such-run/evidence               → 404 {"code":"job_not_found"}
+    GET /api/runs/no-such-run/evidence-pack          → 404 {"code":"job_not_found"}
+    GET /api/runs/parents/no-such-parent             → 404 {"code":"parent_not_found"}
+    GET /api/runs/skills/no-such-skill/evidence      → 404 {"code":"skill_job_not_found"}
+    GET /api/runs/60e1011e3f8ebf93af6f2191efb77be0/provenance
+        （终态 failed 且从未写留痕）                 → 404 {"error":"run never produced provenance",
+                                                        "code":"provenance_not_found"}
+    GET /api/runs/60e1011e…/evidence                 → 200 evidence=[]
+    GET /api/runs/60e1011e…/evidence-pack            → 200 两类 absent
+    GET /api/research/trials/59c65db6026d019c4ab83a9f8bfdf31f
+        （拿旧 run id 当 trial 查）                  → 404 {"code":"research_not_found"}
+        ⇒ 旧对象**不在**研究账本里，未被回填成预注册。
+
+六、「标 legacy / unfrozen」的实测结论（这一条是边界，不是通过）
+    1) 旧 run / artifact / evidence 三个读面**可读且字段语义未改**（设计 §10.1 前半句成立）。
+    2) 旧对象**没有**被回填成预注册：旧 run 无 trial 行、旧父作业无 trial 行
+       （run.research_trials 15 行：2 行 environment_failed 无父作业，13 行指向 5 个研究父作业；
+        引用旧 run / 旧父作业的行数 = 0 / 0）；evidence-pack 对旧 run 两类 absent。
+    3) 但**本仓读面上没有 `legacy` / `unfrozen` 字段**：internal/httpapi 的旧读面 DTO 里没有这个
+       标记。全仓 grep `legacy|unfrozen` 的落点是：`research.ErrLegacyUnfrozen` 哨兵（spec.go）、
+       `conclusion.go` 的 `CheckPromotionEligibility`（含「空 registration_mode = legacy/unfrozen」
+       判据）、`api.go` 的 409 `legacy_unfrozen` 映射，以及测试与文档——其中
+       `internal/pgstore` / `internal/queue` 的 legacy 用例说的是**存量证据行 / 旧词表升级**
+       （subject 两列回填、kind 词表升级），不是读面标记。
+       `CheckPromotionEligibility` **今天没有任何生产调用方**（只有
+       `TestLegacyUnfrozenCannotBePromoted`），所以那条 409 映射当前不可达。
+       显式的 `registration_mode=legacy_unfrozen` 词落在 **agent** 侧轮次读面（无 protocol_ref 的
+       旧请求），不在本仓。
+       ⇒ 设计 §10.1「新增 legacy/unfrozen 标记」在 orchestration 旧对象读面上**未落地**；
+         本轮只能证明「可读 + 未被回填成预注册」，**不能**证明「读面显式标了 legacy/unfrozen」。
+
+七、未取得 / 未跑（如实登记）
+    - 真栈无 V2 期遗留对象（栈为新建），「旧对象」按上文口径取非研究路径样本。
+    - 「缺结论字段的 legacy 证据行 ⇒ evidence-pack 503 evidence_unavailable」这条腿**未在栈上取得**：
+      栈内 35 行证据（31 shadow_spec + 4 oos）字段均完整，没有降级样本；仓内由
+      `TestEvidencePack_LegacyRowWithoutConclusionIsUnavailable` 覆盖（单测，非真栈证据）。
+    - 401 / 403 负腿未覆盖（栈为第 3 态 open-access；C2 的 auth 形态腿已覆盖）。
+    - 未跑 -race（本机无 gcc，按分工交 C3）。
+    - 未重建 / 未重启栈上任何容器。

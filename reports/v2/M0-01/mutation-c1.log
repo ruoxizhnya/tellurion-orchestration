@@ -1,0 +1,145 @@
+M0-01 · orchestration 腿：C1 真实 owner 联调六条破坏验证（逐条 SHA256 留档）
+================================================================================
+
+文件名说明：本文件是 **C1 腿**的六条。同目录的 `mutation.log` 是 **C3 腿**的四条破坏验证留档
+（`bd758de`，判据包同为 internal/research），两者并列、互不覆盖；`race-coverage.log` 亦属 C3 腿。
+
+设计真相源：tellurion-docs:docs/V3-HANDOFF/source/02-v3-0-m0-implementation-design.md
+契约真相源：github.com/ruoxizhnya/tellurion-contracts/research @ v0.25.1
+代码基线  ：origin/main @ c78c55f（feat(research): C3 真栈 replay e2e 腿 + 三态真实触发取证）
+施工树    ：独立 worktree C:/Users/ruoxi/Workspace/copilot-worktrees/tellurion-orchestration/m0-evidence
+            （detached HEAD c78c55f；共享 main checkout 未碰；施工前后 git status 均为 0 行）
+环境      ：Windows / go1.26.11（toolchain 自动）；**未跑 -race**（本机无 gcc，C3 统一跑）
+
+本轮目的：C4 报告登记「C1 施工回报 6 条破坏验证，但 orchestration 仓内未留逐条 mutation log /
+SHA256」。本文件在 origin/main 最新基线上**重做**这 6 条，并把改动前 / 改坏态 / 还原后三态
+SHA256 逐条落盘。改坏点与 C1 相同；其中 `service.go` / `main.go` 因 C3（`0246b25` / `571872a` /
+`c78c55f`）改动过，基线 SHA256 与 C1 时不同，`ownerclient.go` / `universe.go` 未被改动。
+
+判据命令（四包同跑，覆盖六条改坏点涉及的全部用例）
+    go test ./internal/research ./internal/httpapi ./internal/researche2e ./cmd/orchestrationservice -count=1
+
+改动前基线（GREEN_BASE_EXIT=0）
+    ok  tellurion-orchestration/internal/research         0.130s
+    ok  tellurion-orchestration/internal/httpapi          0.253s
+    ok  tellurion-orchestration/internal/researche2e       0.115s
+    ok  tellurion-orchestration/cmd/orchestrationservice  0.177s
+
+破坏验证（改动前 SHA256 = 还原后 SHA256，逐字节一致；还原后 sha256sum -c 四文件全 OK）
+
+  M1 · internal/research/ownerclient.go：身份字段改回旧 `id` 解码
+      （`universe_id` / `label_id` 两个字段合并成一个 `ID string \`json:"id"\``，并把
+        `gotID := body.UniverseID / if kind == OwnerLabel { gotID = body.LabelID }`
+        换成 `gotID := body.ID`）
+      MUTATION_M1_EXIT=1
+      红 · internal/research
+          --- FAIL: TestOwnerResolveReadsRealWireShape
+              ownerclient_test.go:61: universe resolve against real wire:
+              research: referenced object not found: universe wanted ev44-universe/v1, owner returned /v1
+          --- FAIL: TestOwnerResolveRejectsLegacyIDShape
+              ownerclient_test.go:81: legacy id shape = <nil>, want ErrRefNotFound（身份读不回不得放行）
+          --- FAIL: TestOwnerResolveFailurePaths/hash_mismatch
+          --- FAIL: TestOwnerResolvePerOwnerTokens
+      红 · internal/httpapi
+          --- FAIL: TestResearchProtocolHTTP
+              research_test.go:266: protocol = 404 ({"error":"…ref_not_found…","code":"ref_not_found"}), want 201
+      红 · internal/researche2e
+          --- FAIL: TestE2EProtocolFlow
+          --- FAIL: TestC1UniverseMembershipMatchesFixture
+          --- FAIL: TestC1UniverseFailurePaths（ref_hash_mismatch / missing_listing_data / as_of_out_of_range）
+      改动前 SHA256 = eefc41c979827fe50ce6863694aa4d7a7c935c5eb56428a3c7199e1382fdb234
+      改坏态 SHA256 = ebe3539d4b3f3f9805329c29b25451d0b4dd277f0b07e54069e09cd719c7cbc5
+      还原后 SHA256 = eefc41c979827fe50ce6863694aa4d7a7c935c5eb56428a3c7199e1382fdb234
+      RESTORED_M1_EXIT=0
+
+  M2 · internal/research/universe.go：研究档旗标闸改成 `if false {`
+      （`res.PITEligible || res.PITAssertion != PITNotAsserted || res.RegistrationMode !=
+        retrospective_replay || res.EvidenceEligibility != research_only` 整条判据短路）
+      MUTATION_M2_EXIT=1
+      红 · internal/research
+          --- FAIL: TestReplayRejectsNonResearchOnly（pit_eligible_true / pit_assertion_drift /
+                   mode_drift / eligibility_drift 四个子例全红）
+              universe_test.go:131: replay = <nil>, want ErrUniverseNotResearchOnly（消费侧必须自拒非研究档）
+      红 · internal/httpapi
+          --- FAIL: TestResearchReplayUniverseFailureCodes（pit_eligible_true / mode_drift）
+      改动前 SHA256 = 3ae50e77d5c90507def3b7edc410eacea0b6fe8c47ee5d8263961d35c1bca4ac
+      改坏态 SHA256 = 82335f888710c9b442139018c5412bdd4ddeb8809fda1e6aeac11f1baec2aec6
+      还原后 SHA256 = 3ae50e77d5c90507def3b7edc410eacea0b6fe8c47ee5d8263961d35c1bca4ac
+      RESTORED_M2_EXIT=0
+
+  M3 · internal/research/universe.go：完整性闸改成 `if false {`
+      （`res.Status != ok || res.UnavailableCount > 0 || len(res.Symbols) == 0` 整条判据短路）
+      MUTATION_M3_EXIT=1
+      红 · internal/research
+          --- FAIL: TestReplayRejectsIncompleteListing（status_incomplete / unavailable_count_positive /
+                   empty_symbols / unknown_status 四个子例全红）
+              universe_test.go:98: replay = <nil>, want ErrUniverseUnavailable（缺 listing 不得默认放行）
+      红 · internal/httpapi
+          --- FAIL: TestResearchReplayUniverseFailureCodes（incomplete_listing / empty_symbols）
+      红 · internal/researche2e
+          --- FAIL: TestC1UniverseFailurePaths/missing_listing_data
+              universe_membership_test.go:364: replay = 202 (… "status":"submitted" …), want 409
+      改动前 SHA256 = 3ae50e77d5c90507def3b7edc410eacea0b6fe8c47ee5d8263961d35c1bca4ac
+      改坏态 SHA256 = c6892cf2e100823a16eeec81273f6a1ded0497aef52d660288224afcad985eb9
+      还原后 SHA256 = 3ae50e77d5c90507def3b7edc410eacea0b6fe8c47ee5d8263961d35c1bca4ac
+      RESTORED_M3_EXIT=0
+
+  M4 · internal/research/service.go：去掉 `injectStockPool`（成员不注入提交体）
+      （`baseJSON, err = injectStockPool(baseJSON, res.Symbols)` 及其错误分支整块换成 `_ = res`）
+      MUTATION_M4_EXIT=1
+      红 · internal/research
+          --- FAIL: TestReplayResolvesMembersAndInjectsStockPool
+              universe_test.go:47: stock_pool missing from submitted base: unexpected end of JSON input
+          --- FAIL: TestReplayUsesFrozenPlan
+              research_test.go:530: submitted base = {…无 stock_pool…}, want protocol bytes + stock_pool
+      红 · internal/httpapi
+          --- FAIL: TestResearchReplayHTTP
+      红 · internal/researche2e
+          --- FAIL: TestE2EProtocolFlow
+          --- FAIL: TestC1UniverseMembershipMatchesFixture
+      改动前 SHA256 = d374c9ae2a645771439acc0e807d80ff62b127aaef9de4850e2d7c5fb58485e8
+      改坏态 SHA256 = 14eec2c287128fe6745accb1425e3ccfb54032c40132712a4b6ba8b35fa1c170
+      还原后 SHA256 = d374c9ae2a645771439acc0e807d80ff62b127aaef9de4850e2d7c5fb58485e8
+      RESTORED_M4_EXIT=0
+
+  M5 · cmd/orchestrationservice/main.go：关掉 research 装配
+      （`if deps.ResearchStore != nil {` → `if deps.ResearchStore != nil && false {`）
+      MUTATION_M5_EXIT=1
+      红 · cmd/orchestrationservice
+          --- FAIL: TestAPIOptions_ResearchRoutesOnlyWhenStoreWired
+              main_test.go:122: with research store = 404 404 page not found, want 404 research_not_found
+      （这条正是 C1 之前生产二进制 `/api/research/*` 恒裸 404 的形态）
+      改动前 SHA256 = 022bdd3efad0a07cc8c179f792960ecba768834efccb79fe88fa75e3f7b8eda0
+      改坏态 SHA256 = 9669bfdbc9c25b771b136c755c86d5f0d78073c80b4b939ac47a76cdced594e3
+      还原后 SHA256 = 022bdd3efad0a07cc8c179f792960ecba768834efccb79fe88fa75e3f7b8eda0
+      RESTORED_M5_EXIT=0
+
+  M6 · internal/research/service.go：摘掉「未装配成员解析门 ⇒ fail-closed」闸
+      （`if s.o.UniverseMembers == nil { return nil, ErrUniverseResolverUnavailable }` 整块删除）
+      MUTATION_M6_EXIT=1
+      红 · internal/research
+          --- FAIL: TestReplayRequiresMemberResolver
+              panic: runtime error: invalid memory address or nil pointer dereference [recovered, repanicked]
+      红 · internal/httpapi
+          --- FAIL: TestResearchReplayUniverseFailureCodes/resolver_not_assembled
+              panic: runtime error: invalid memory address or nil pointer dereference [recovered, repanicked]
+      改动前 SHA256 = d374c9ae2a645771439acc0e807d80ff62b127aaef9de4850e2d7c5fb58485e8
+      改坏态 SHA256 = 9cd2b355d2e26137aebd3b1e731b90178d0c543d85c437264f42d8e098929668
+      还原后 SHA256 = d374c9ae2a645771439acc0e807d80ff62b127aaef9de4850e2d7c5fb58485e8
+      RESTORED_M6_EXIT=0
+
+收尾自证
+    六条全部「改坏 → 真红（EXIT=1）→ 逐字节还原（sha256sum -c 4/4 OK）→ 复绿（EXIT=0）」；
+    六次还原后 `git status --short` 均为 0 行；施工树最终与 c78c55f 逐字节一致。
+    本文件随后 rebase 到 origin/main@bd758de（C3 补做腿）之上：bd758de 只改了
+    `internal/queue/report_evidence_test.go`（gofmt）与 `reports/v2/M0-01/` 下 C3 自己的两个
+    留档文件，**未触及本轮四个目标文件**；rebase 后四个文件的 SHA256 与上面的基线逐字节相同
+    （已复核），故本文件记录的基线在 origin/main 最新树上依然成立。
+
+备注（如实登记）
+    M1 第一次尝试把两个 json tag 都改成 `json:"id"`（`UniverseID` / `LabelID` 同名）——那是
+    **另一种**失效形态：encoding/json 遇到同层同名字段会把两者都丢掉，gotID 恒空，于是
+    `TestOwnerResolveRejectsLegacyIDShape` 反而不会红（它验的是「按 id 解码会假绿」）。该尝试
+    已丢弃、未计入本文件；上面记录的 M1 是忠实的「单 `id` 字段解码」，红集合含
+    `TestOwnerResolveRejectsLegacyIDShape`。C1 施工时记录的 M1 改坏态 SHA256 与本轮完全一致
+    （ebe3539d…c7cbc5），M2 / M3 亦与 C1 一致（82335f88… / c6892cf2…）。
