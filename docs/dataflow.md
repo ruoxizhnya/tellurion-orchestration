@@ -426,3 +426,43 @@ GET /api/evidence-bundles/{definition_hash}
 **fail-closed 点位**：`CORE_PAPER_URL` 空 ⇒ `SourceReader` 为 nil，POST 503 `revalidation_source_unwired`（GET 照常读既有触发行）；证据账本未装配 ⇒ 503 `revalidation_evidence_unwired`；既有行载荷读不出来 ⇒ 500 `revalidation_evidence_unreadable`。
 
 **不变量**：**只产事件、不改状态**——不写 `strategy.lifecycle_transitions`、不碰 `dual_run_specs.state` / promotion / `authority_switches`；载荷形状**没有 `to`**（`ParseTrigger` 拒未知字段）；不判判据、不自报观测值（八类源归 core，退役 / 休眠 / 降权归 strategy，D-5 / D-6）；事件坐标在 `run.run_evidence`，**不建第二张证据表**（D-7）。
+
+## 16. 模型评估：预注册协议闸 → 计数只增 → 证据 `model_evaluation`（V3 M4 T3，2026-12-08）
+
+> 上游：§9 的研究协议主账（`run.research_protocols` / `run.research_trials`）。形状归 `tellurion-contracts/model`（`ModelEvaluation` / `Validate` / `ComputeContentHash` / `ParseModelEvaluation`，本仓不复制第二份）；**确定性基线与实际指标由 core 算、扣费后增量报告由 analytics 出**（ADR-048），本仓只做预注册闸 / 计数 / 入账，一个指标都不算。
+
+**主链路**（`internal/modeleval.Service.Evaluate`，本单只有显式入口、没有后台调度）：
+
+```
+Evaluate(req: artifact_hash, protocol_id+version, baseline_ref, definition_hash,
+              oos_metrics[], net_of_cost_increment?, verdict, reason)
+   │
+   ├─① 协议坐标必填（protocol_id + version 任一空 ⇒ ErrProtocolRefRequired）
+   ├─② 冻结协议读回 run.research_protocols（读不回 ⇒ ErrProtocolNotPreregistered；**无预注册不得评估**）
+   │     └─ 对照口径 / 主指标 / 成本 / 停止规则都取自这份协议，不另存第二份
+   ├─③ 基线坐标必填（baseline_ref 为空 ⇒ ErrBaselineRefRequired）
+   │     └─ 协议里的 baseline_ref 是**版本化口径引用**（core.walkforward.metrics/v1），
+   │        不是「跟哪一次基线比」的坐标，不能互相顶替
+   ├─④ 定义身份：research.ValidateDefinitionHash（trial 行按 definition_hash 分账）
+   ├─⑤ 组装 + 契约校验：ComputeContentHash（本仓派生，不自报）+ Validate
+   │     （passed 缺增量 / unavailable 带数值 / 未知裁决 ⇒ ErrInvalidEvaluation，零写入）
+   ├─⑥ 预算：CountAttempts(protocol_hash) + 1 > max_trials ⇒ ErrTrialBudgetExhausted
+   ├─⑦ 证据：SaveEvidence(kind=model_evaluation, subject=definition/<definition_hash>,
+   │        evidence_id = eval_id, payload = ModelEvaluation 原文) → 既有 run.run_evidence
+   └─⑧ 计数：AppendTrial(attempt = 既有 + 1) → 既有 run.research_trials
+          （passed→passed / failed→failed / inconclusive→inconclusive /
+            unavailable→environment_failed：依赖故障不是策略失败）
+```
+
+| 失败点 | 症状 | 兜底 |
+|---|---|---|
+| 协议坐标缺失 | 没有协议就没有对照口径 | `ErrProtocolRefRequired`，零写入 |
+| 协议在 `run.research_protocols` 里读不回 | 「评估」变成事后编口径 | `ErrProtocolNotPreregistered`，**零写入**（不接受「先跑再补协议」） |
+| `baseline_ref` 缺失 | 结论没有可比对象 | `ErrBaselineRefRequired`，零写入 |
+| 裁决与数值耦合不成立 | `passed` 却拿不出扣费后增量 / `unavailable` 却带数字 | `ErrInvalidEvaluation`（契约 `Validate` 判），零写入 |
+| `definition_hash` 缺失 / 坏 hex | 评估无主，trial 行无法分账 | `research.ErrDefinitionHashRequired` / `ErrDefinitionHashInvalid`，零写入 |
+| attempt 已达预算 | 预注册的试验预算被越过 | `ErrTrialBudgetExhausted`，**不落证据、不计数**（拒不得消耗预算） |
+| 证据写失败（重复 `eval_id` 等） | 结论没落账却先占了预算 | 证据先写、计数随后：写失败 ⇒ 直接返回错误，**不追加 trial 行** |
+| trial 行写失败（证据已在账） | 结论在账、计数没涨 | 错误原样上报（不吞、不补写第二条 attempt），靠重试或人工核对 |
+
+**不变量**：预注册 / 计数 / 证据三处全部复用既有主账（**不建第二本账、不建第二张证据表**）；计数只增不减（本仓没有任何减 / 归零 / 覆盖路径）；主体是策略定义（`run_id` 必须为空）；载荷走 contracts 严格解码，本仓不复刻阈值、不重算指标；同一 `eval_id` 重复提交被证据主键拒（错误可见，不静默幂等）。

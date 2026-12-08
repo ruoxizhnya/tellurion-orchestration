@@ -113,6 +113,32 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 - **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿（带 `ORCHESTRATION_TEST_DSN=…tellurion_orch_m3c_test` 实跑亦全绿，迁移连跑两遍幂等）；八类各有正例 + 反例；`TestRevalidationTriggerDoesNotChangeState`；破坏验证 3 条（未触发当触发 / 触发直接 suspended / 读不到当未触发），独立 worktree 真做。
 - **⑥ 边界**：评估器在本仓；源归 core；状态迁移归 strategy；报告归 analytics（T14 只读 `run.run_evidence(kind=revalidation_trigger)`）。
 
+#### 2026-12-08 V3.0 M4 编排一单（已授权施工）
+
+> 来源：`tellurion-docs:docs/design/v3-0-m4-implementation-design.md` §2.1 / §5.4 / §7 / §8.2 / §10 的 T3 行、D-3、D-7、§4.0 第 3 条（kind 名 `model_evaluation`）；用户 2026-12-08 授权 M4。
+
+##### `ORCH-V3-M4-MODEL-EVAL` ｜ 预注册对照 + 评估调度 + 证据 kind `model_evaluation` [P1] ✅ 2026-12-08
+
+- **① 目标**：模型评估的预注册闸、试验计数与结论证据全部落在**既有**主账上（`run.research_protocols` / `run.research_trials` / `run.run_evidence`），不新建第二本账、不重算任何指标。
+- **已落（2026-12-08，单提交）**：
+  - 契约 pin `tellurion-contracts` → **`v0.32.0`**（`model` 包 `ModelEvaluation` + `Validate` / `ComputeContentHash` / `ParseModelEvaluation`；无 `replace` / 无 `go.work`）。
+  - 证据 kind 同批加宽（D-7）：`EvidenceKindModelEvaluation = "model_evaluation"`（`internal/queue/evidence.go`）+ `run_evidence_kind_vocab` 十六值（`internal/queue/ddl.go`，共用两步守卫：`pg_get_constraintdef` 读定义 → 缺值才 `DROP CONSTRAINT IF EXISTS` → 守卫 `ADD`），历史 `CREATE TABLE` 文本一字未动；`internal/queue/ddl_test.go` 冻结词表断言与「缺值即红」反证腿同批加宽。**不建第二张证据表**、**不扩** `contracts/evidence/bundle.go` 的 7 类。
+  - 主体口径：`kind=model_evaluation` 必须 `subject_kind=definition` + `subject_id=definition_hash`（64 位小写 hex）、**`run_id` 为空**；`SubjectKindRun` 分支与 `run_id` 旧写法显式拒该 kind。
+  - 载荷校验 `internal/queue/evidence_model_evaluation.go`：走 `model.ParseModelEvaluation`（严格解码 / 未知字段拒 / 复算指纹）+ 主体形状判据。`passed` 缺扣费后增量、`unavailable` 带数值、未知裁决值在**契约门**被拒，本仓不复刻阈值。
+  - 新包 `internal/modeleval`：`Service.Evaluate(ctx, Request)` = 协议坐标 → 冻结协议读回（`ErrProtocolNotPreregistered`）→ 基线坐标（`ErrBaselineRefRequired`）→ 定义身份（复用 `research.ValidateDefinitionHash`）→ 组装 + 契约 `Validate`（`ErrInvalidEvaluation`）→ 预算（`CountAttempts+1 > max_trials` ⇒ `ErrTrialBudgetExhausted`）→ 落证据（`evidence_id = eval_id`，主体 definition）→ 追加 trial 行（`attempt = 既有 + 1`；`passed/failed/inconclusive/unavailable` → `passed/failed/inconclusive/environment_failed`）。**证据先写、计数随后**：证据失败不占预算，计数失败不补写第二条 attempt。
+  - 不重算指标（ADR-048）：OOS 指标与扣费后增量是**调用方注入**的 core / analytics 产物；协议里的 `baseline_ref`（版本化口径引用）与评估载荷里的 `baseline_ref`（可寻址坐标）是两件事，不互相顶替。
+  - 用例：`internal/queue/evidence_model_evaluation_test.go`（合法入账 / 无协议或无基线载荷 / 未知裁决 / `passed` 缺增量 / `unavailable` 带数值 / 未知字段 / 主体规则（run 主体与 `run_id` 写法）/ 未知 kind 仍拒 / 旧 kind 行为不变）、`internal/modeleval/service_test.go`（无协议零写入 / 无基线 / 计数 1→2 且预算耗尽即拒 / 证据 kind + 主体 + 载荷严格回读 / 裁决耦合拒 / 定义身份拒）、`internal/pgstore/modeleval_test.go`（真库：词表含 `model_evaluation` / 两行证据 / trial 计数 2 / 预算耗尽后计数与证据均不增）。
+  - 破坏验证 3 条（独立 worktree，改坏 → 红 → 逐字节还原 + SHA256 一致 → 复绿）：① 无协议放行 ⇒ `TestEvaluationRequiresPreregisteredProtocol` 红；② 试验计数归零（`CountAttempts` 恒 0 / attempt 恒 1）⇒ `TestTrialCountingOnlyIncreases` 红；③ 建第二张证据表（新增 `run.model_evaluations` DDL）⇒ `TestMigrationsCoverAllRunTables` 红。
+- **⚠️ 已知边界（如实登记）**：
+  1. **无后台调度**：本单只有显式入口 `Evaluate`（设计 T3 的「评估调度」= 这条编排入口）。按协议批量自动评估要等 analytics 的扣费后增量报告端点（T5）与 core 基线/实际指标读面（T4）发布后另立单；在此之前编一个取不到数的客户端只会造出无法验证的路径。
+  2. **并发首写**：两次 `Evaluate` 同时读到同一 `attempts` 会各写一条 attempt 相同的 trial 行（PK 含 `trial_id`，不冲突）⇒ 预算可被并发挤过一格。治它要另立「协议级计数唯一索引」单（本单不改表）。
+  3. **无幂等键**：证据是审计流水，重复提交同一条结论会各写一行（换 `eval_id`）；重放同一 `eval_id` 被证据主键拒，错误可见、不静默。
+- **② 上下文**：协议 / 计数 / 证据三处既有落点见 `internal/research/store.go` 与 `internal/queue/ddl.go` 的 `run.run_evidence`；`model` 形状来自 `CT-V3-M4-MODEL-SHAPES`（contracts `v0.32.0`）；制品与校准归 strategy（T2）、确定性基线归 core（T4）、扣费后增量报告归 analytics（T5）。
+- **③ 要求**：① 预注册复用 `run.research_protocols`（不新建第二本账）；② 计数复用 `run.research_trials` 且只增不减；③ 结论落既有 `run.run_evidence` 新 kind `model_evaluation`，同批扩库侧词表；④ 无协议 / 无基线 ⇒ 拒。
+- **④ 约束与非目标**：不重算指标；不建第二本证据账 / 计数账；不改 `contracts/evidence/bundle.go` 的 7 类；不写 `lifecycle` 状态、不碰 promotion / FP / 双跑账本；不接 core / analytics 出网。
+- **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / 受影响包 `go test ./internal/queue ./internal/modeleval ./internal/pgstore -count=1`（带 `ORCHESTRATION_TEST_DSN` 时真库腿实跑）；破坏验证 3 条独立 worktree 真做真还原。
+- **⑥ 边界**：预注册 / 计数 / 证据在本仓；制品与校准归 strategy；基线与实际指标归 core；扣费后增量报告归 analytics。
+
 
 #### 2026-12-06 V3.0 M0 研究协议主账（`ORCH-V3-M0-RESEARCH-LEDGER`）🔶
 
