@@ -88,14 +88,31 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 - **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿（本机带 `ORCHESTRATION_TEST_DSN` 实跑亦全绿）；真库腿 `internal/pgstore/monitor_test.go`（词表含 `actual_vs_expected` / 主体含 `definition`、重复 `Report` 只一行、`ListEvidenceBySubject` 与 `Lookup` 可读回）。破坏验证 2 条（独立 worktree）：M1 调度失败吞掉 ⇒ `TestSchedulerSurfacesPerScheduleFailures` 红；M2 去掉幂等读回 ⇒ `TestReportRecordsEvidenceOncePerPeriod` + `TestSchedulerRepeatedTickIsIdempotent` 红；两条均还原后复绿。
 - **⑥ 边界**：调度与入账在本仓；计算归 core；报告归 analytics。**不做任何状态迁移**（不碰 `dual_run_specs.state`、不写 promotion / `authority_switches`）。
 
-##### `ORCH-V3-M3C-REVALIDATION` ｜ 再验证触发评估器（八类）[P1] ⬜
+##### `ORCH-V3-M3C-REVALIDATION` ｜ 再验证触发评估器（八类）[P1] ✅ 2026-12-08
 
 - **① 目标**：实现八类再验证触发评估，只产 `revalidation_trigger` 事件与证据坐标，不自动改状态（设计 §4.3、§8.4；D-5）。
+- **已落（2026-12-08，实现 `4e97148` + 收口本笔）**：
+  - 契约 pin `tellurion-contracts` → **`v0.31.0`**（`lifecycle` 形状 + `Trigger` / `ParseTrigger`；无 `replace` / 无 `go.work`）。
+  - 证据词表同批加宽（D-7）：`internal/queue/ddl.go` 的 `run_evidence_kind_vocab` 追加 `revalidation_trigger`（十五值 = 最终形态），沿用两步守卫（读定义 → 缺值才 `DROP` → 守卫 `ADD`）；不动历史 `CREATE TABLE` 文本。`internal/queue/ddl_test.go` 冻结词表断言与 `internal/pgstore/dualrun_test.go` 的「M3c 不得提前进词表」反证腿同批反转。**不新增第二张证据表**。
+  - 证据 kind：`EvidenceKindRevalidationTrigger`（`internal/queue/evidence.go`）——主体必须 `subject_kind=definition` + `subject_id=definition_hash`、**不得带 `run_id`**，`SubjectKindRun` 分支显式拒该 kind。载荷校验 `internal/queue/evidence_revalidation.go`：走 `lifecycle.ParseTrigger`（严格解码 / 拒绝未知字段含 `to` / 复算指纹）+ `definition_hash == subject_id`。
+  - 新包 `internal/revalidation`（分层照 `internal/monitor`）：
+    - `service.go`：`Evaluate(ctx, Target)` —— 校验 target（`definition_hash` 64 小写 hex / `observed_at` UTC 秒 Z / `dormant_after_days ≥ 0`）→ 按主体读既有行 → 固定 `observed_at` 八类齐 ⇒ 幂等读回 → 调 core → **fail-closed 复核**（身份 / 时刻 / 恰好 8 条 / 冻结顺序 / 三态与坐标自洽）→ 逐条映射 `lifecycle.Trigger` 按 `(definition_hash, kind, source_ref, observed_at)` 查重后入账；`List(ctx, definition_hash)` 按写入顺序回读。
+    - `source_http.go`：`HTTPSourceReader` 打 `POST {CORE_PAPER_URL}/api/paper/revalidation-sources`（60s 超时；5xx / 传输 ⇒ `ErrSourceUnavailable`、4xx ⇒ `ErrSourceRejected`、严格解码失败 ⇒ `ErrSourceMismatch`）。
+    - `memory.go`：`MemoryEvidence`（走 `queue.PrepareEvidence` 同口径校验）。
+  - HTTP（`internal/httpapi/revalidation.go`）：`POST /api/revalidation/triggers`（201 新建 / 200 全幂等读回）与 `GET /api/revalidation/triggers?definition_hash=`（200；无行 = 空数组，**不是** 404）；`policy.go` 角色（POST 仅 `service`；GET `viewer`/`trader`/`admin`/`service`），路由普查 `g2_test.go` 同步（54 → 56 条）。
+  - 装配（`cmd/orchestrationservice`）：复用 `CORE_PAPER_URL`（与 FP / 监控同一个 core paper 服务）；未配置 ⇒ `SourceReader` 为 nil、POST 503 `revalidation_source_unwired`、GET 照常。**不加后台调度**。
+  - 用例：`internal/revalidation/revalidation_test.go`（八类冻结顺序 / `unavailable` 保留 reason / fired·not_fired 透传 / 幂等不调 core / 不迁移状态 / 坏响应零写入 / 坏 target / 未装配 / 读面）、`internal/revalidation/source_http_test.go`（状态码分类 + 严格解码）、`internal/queue/evidence_revalidation_test.go`（主体规则 + 带 `to` 拒）、`internal/httpapi/revalidation_test.go`（401 / 403 / 400 / 503 / 201→200 / GET 空数组）、`internal/pgstore/revalidation_test.go`（真库：存量库词表升级 / 八行入账 / 重复只读回 / 按主体可读）。
+  - 破坏验证 3 条（独立 worktree `.wt-m3c`，改坏 → 红 → 逐字节还原 + SHA256 一致 → 复绿）：M1 `not_fired` 当 `fired` ⇒ `TestRevalidationFiredAndNotFiredPassthrough` 红；M2 三值外 state（`suspended`）被洗成 `not_fired` ⇒ `TestRevalidationRejectsMalformedSources/lifecycle_state_as_trigger_state` 红；M3 `unavailable` 折 `not_fired` ⇒ `TestRevalidationUnavailableKeepsReason` 红。
+- **⚠️ 已知边界（如实登记）**：
+  1. **无后台调度**：本单只做显式 `POST`；按日 / 按窗口的自动再验证评估未接（重开条件 = 与监控调度同一套 `Scheduler` 模式落地）。
+  2. **并发首写**：两个 `Evaluate` 同时都没看到既有行时理论上可各写一行（幂等键只在应用层查重）。治它要另立「证据唯一索引」（本单不改表、不加约束）。
+  3. **4 类结构性 unavailable 透传**：`snapshot_changed` / `label_changed` / `definition_changed` / `execution_semantics_changed` 等依赖上游 owner 的源，本仓读不到就有读不到的原因，一律照实入账为 `unavailable` + reason，**不**在本仓补观测值。
 - **② 上下文**：可观测源由 core 提供（`CORE-V3-M3C-REVALIDATION-SOURCES`）；触发形状来自 `CT-V3-M3-LIFECYCLE-SHAPES`；退役迁移归 strategy（D-6），本仓不写 `strategy.lifecycle_transitions`。
-- **③ 要求**：① 八类闭集（snapshot_changed / label_changed / definition_changed / execution_semantics_changed / drift_detected / cost_capacity_invalid / dependency_upgraded / dormant_restart），每类绑定可观测源与判据；② 同 `(definition_hash, kind, source_ref, observed_at)` 幂等；③ 读不到源 ⇒ `state=unavailable` + reason，不得当 `not_fired`；④ 触发永不携带 `to`、永不调用迁移写入面。
+- **③ 要求**：① 八类闭集（snapshot_changed / label_changed / definition_changed / execution_semantics_changed / drift_detected / cost_capacity_invalid / dependency_upgraded / dormant_restart），每类绑定可观测源与判据（源与判据归 core）；② 同 `(definition_hash, kind, source_ref, observed_at)` 幂等；③ 读不到源 ⇒ `state=unavailable` + reason，不得当 `not_fired`；④ 触发永不携带 `to`、永不调用迁移写入面。
 - **④ 约束与非目标**：不自动休眠 / 降权 / 退役；不定义判据阈值之外的业务策略；不建第二本账。
-- **⑤ 验收**：八类各有正例 + 反例；`TestRevalidationTriggerDoesNotChangeState`；破坏验证 3 条（未触发当触发 / 触发直接 suspended / 读不到当未触发）。
-- **⑥ 边界**：评估器在本仓；源归 core；状态迁移归 strategy；报告归 analytics。
+- **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿（带 `ORCHESTRATION_TEST_DSN=…tellurion_orch_m3c_test` 实跑亦全绿，迁移连跑两遍幂等）；八类各有正例 + 反例；`TestRevalidationTriggerDoesNotChangeState`；破坏验证 3 条（未触发当触发 / 触发直接 suspended / 读不到当未触发），独立 worktree 真做。
+- **⑥ 边界**：评估器在本仓；源归 core；状态迁移归 strategy；报告归 analytics（T14 只读 `run.run_evidence(kind=revalidation_trigger)`）。
+
 
 #### 2026-12-06 V3.0 M0 研究协议主账（`ORCH-V3-M0-RESEARCH-LEDGER`）🔶
 

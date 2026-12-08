@@ -399,3 +399,30 @@ GET /api/evidence-bundles/{definition_hash}
 **fail-closed 点位**：`CORE_PAPER_URL` 空 ⇒ `Reporter` 为 nil，POST 503 `monitor_reporter_unwired`（GET 照常读既有证据）；配了 `-monitor-schedule-file` 但无 `CORE_PAPER_URL` ⇒ **拒绝启动**（调度在跑却永远算不出快照，比不跑更糟）；配置任一条非法（spec / tolerance / 窗口 / identity 漂移）⇒ 拒绝启动；调度逐条失败**不中断其余配置**，但必须上报（`OnError` + 日志）并作为 `Tick` 返回值交给调用方。
 
 **不变量**：快照本体只在 core，证据表只存摘要（不写第二本账）；幂等键不含时钟 / 随机数；主体是策略定义而非某条 run；本链路**不做状态迁移**（不碰 `dual_run_specs.state`、不写 promotion / `authority_switches`）；不算指标、不判容差、不做归因。
+
+## 15. 八类再验证触发：评估 → 八条 `lifecycle.Trigger` → 证据（V3 M3c T13，2026-12-08）
+
+> 上游：§14 的五维监控（同一个 `CORE_PAPER_URL`）。形状归 `tellurion-contracts/lifecycle`（`Trigger` / `ComputeHash` / `Validate` / `ParseTrigger`，本仓不复制第二份）；**八类源的观测由 core 做**（`POST /api/paper/revalidation-sources`，`tellurion:pkg/revalidation`），本仓只搬运 + 复核 + 入账。
+
+**主链路**：
+
+1. **触发**（单一路径）：`POST /api/revalidation/triggers`（显式调用；**本单没有后台调度**）。
+2. **查重**（幂等键 `(definition_hash, kind, source_ref, observed_at)`）：按主体 `definition:<definition_hash>` 取回既有 `kind=revalidation_trigger` 行。请求给了 `observed_at` 且该时刻八类都已在账 ⇒ 直接返回既有行（`created:false`），**不调 core、不写第二行**。
+3. **校验 target**：`definition_hash` 64 位小写 hex；`observed_at` 可缺省（给了必须 UTC 秒级 `Z`）；`dormant_after_days ≥ 0`；body 严格解码。任一不过 ⇒ 400，不出网。
+4. **调 core**：`POST {CORE_PAPER_URL}/api/paper/revalidation-sources`（body `{definition_hash, observed_at?, baseline:{…}}`，60s 超时）。5xx / 传输失败 ⇒ 503，**零行**；4xx ⇒ 502（口径要改）。
+5. **复核（全部在 service）**：`definition_hash` 与请求一致；`observed_at` 可解析且（若请求给了）逐字相等；`sources` **恰好 8 条**且顺序等于冻结顺序；state 三值闭集；`unavailable` ⇒ reason 非空且 `source_ref` 空；`fired` / `not_fired` ⇒ `source_ref` 可寻址。任一不过 ⇒ 502 `revalidation_source_mismatch`，**零行**。
+6. **映射与入账**：每条 source → `lifecycle.Trigger`（本仓生成 32 hex `trigger_id`，`trigger_hash = ComputeHash()`，`Validate` 自检）；`unavailable` 的 `source_ref` 填**被查询源**坐标 `revalidation://core/paper-sources/<definition_hash>/<kind>`（wire 上为空，契约要求可寻址）；**八条全部** `SaveEvidence`（主体 `definition`，`run_id` 为空，`not_fired` 也是合法记录）。
+
+**三态（硬判据，不得折叠）**：
+
+| core 返回 | 本仓行为 | 读面看到 |
+|---|---|---|
+| 200 + `state=fired` / `not_fired` | 照实入账（坐标原样透传） | 8 条触发，state 与观测一致 |
+| 200 + `state=unavailable`（带 reason） | **照实入账**（state=unavailable + reason + 被查询源坐标） | 8 条触发之一为 unavailable，**不是** not_fired |
+| 5xx / 超时 / 连接失败 | 503 `revalidation_source_unavailable`，**零行** | 无新行，不是「没触发」 |
+| 4xx | 502 `revalidation_source_rejected`，**零行** | 无新行 |
+| 200 但形状不符 | 502 `revalidation_source_mismatch`，**零行** | 无新行 |
+
+**fail-closed 点位**：`CORE_PAPER_URL` 空 ⇒ `SourceReader` 为 nil，POST 503 `revalidation_source_unwired`（GET 照常读既有触发行）；证据账本未装配 ⇒ 503 `revalidation_evidence_unwired`；既有行载荷读不出来 ⇒ 500 `revalidation_evidence_unreadable`。
+
+**不变量**：**只产事件、不改状态**——不写 `strategy.lifecycle_transitions`、不碰 `dual_run_specs.state` / promotion / `authority_switches`；载荷形状**没有 `to`**（`ParseTrigger` 拒未知字段）；不判判据、不自报观测值（八类源归 core，退役 / 休眠 / 降权归 strategy，D-5 / D-6）；事件坐标在 `run.run_evidence`，**不建第二张证据表**（D-7）。

@@ -546,6 +546,12 @@ verified-by: `ORCH-V3-M3B-MONITOR-SCHEDULE`（2026-12-08：新增 §15 —— �
 | `monitor_snapshot_mismatch` | 502 | 监控触发：core 回 200 但快照过不了 `monitor.ParseActualVsExpected`（未知字段 / 派生指纹不符），或快照的定义 / 周期不是本次 target（M3b T10） | 查 core 侧版本与 spec 口径；**不重试**，先对齐两边契约 |
 | `monitor_evidence_unwired` | 503 | 监控触发 / 读面：证据账本未装配（M3b T10） | 装配问题，联系运维 |
 | `monitor_evidence_unreadable` | 500 | 监控读回：既有证据行的载荷读不出来（账本里的行坏了，M3b T10） | 告警；不得猜「它大概说了什么」，按数据完整性问题处理 |
+| `revalidation_source_unwired` | 503 | 再验证触发：core 只读触发源未装配（`CORE_PAPER_URL` 空，M3c T13，fail-closed：不伪造一份「看起来查过」的触发） | 联系运维配 `CORE_PAPER_URL`；读面（既有触发行）不受影响 |
+| `revalidation_source_unavailable` | 503 | 再验证触发：core 传输失败 / 超时 / 5xx（**一行证据都不写**，M3c T13） | 退避重试；「读不到」不得当成「没触发」 |
+| `revalidation_source_rejected` | 502 | 再验证触发：core 回 4xx（`invalid_params`，M3c T13） | 修 `definition_hash` / `observed_at` / `baseline` 口径；接线问题，不是数据问题 |
+| `revalidation_source_mismatch` | 502 | 再验证触发：core 回 200 但响应过不了复核（未知字段 / 不是恰好 8 条 / 顺序不符 / 身份或时刻不一致 / 三态与坐标自相矛盾），M3c T13 | 查 core 侧版本与口径；**不重试**，先对齐两边契约；一行都不写 |
+| `revalidation_evidence_unwired` | 503 | 再验证触发 / 读面：证据账本未装配（M3c T13） | 装配问题，联系运维 |
+| `revalidation_evidence_unreadable` | 500 | 再验证读回：既有触发行载荷读不出来（M3c T13） | 告警；按数据完整性问题处理，不猜载荷内容 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -599,8 +605,8 @@ verified-by: `ORCH-V3-M3B-MONITOR-SCHEDULE`（2026-12-08：新增 §15 —— �
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-authenticated"`（2026-12-08 由 `all-endpoints-service` 改名：五维监控的读面允许 viewer / 写面允许 trader·admin，`/api/*` 仍**全部要凭证**）与策略表（`/api/*` 全部 **54** 条路由；除监控两条外 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6、M3a T2 的双跑控制面 8、**M3b T10 的监控 2**）。
-- **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓（**例外**：M3b T10 的监控两条，读写面允许 trader / admin，读面再加 viewer）。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-authenticated"`（2026-12-08 由 `all-endpoints-service` 改名：五维监控与再验证触发的读面允许 viewer、写面允许 trader·admin 或 service，`/api/*` 仍**全部要凭证**）与策略表（`/api/*` 全部 **56** 条路由；除监控两条与再验证读取面外 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6、M3a T2 的双跑控制面 8、M3b T10 的监控 2、**M3c T13 的再验证触发 2**）。
+- **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓（**例外**：M3b T10 的监控两条，读写面允许 trader / admin，读面再加 viewer；M3c T13 的再验证 `POST` 只有 service——评估是服务间动作，`GET` 允许 viewer / trader / admin / service）。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：
   1. **有 `JWT_SECRET`** → 全闸；
@@ -821,4 +827,48 @@ verified-by: `ORCH-V3-M3B-MONITOR-SCHEDULE`（2026-12-08：新增 §15 —— �
 
 **调度触发（不在 HTTP 面）**：`-monitor-schedule-file`（`MONITOR_SCHEDULE_FILE`）+ `-monitor-tick`（默认 1m）装配 `internal/monitor.Scheduler`，配置是 JSON 数组（`name` / `definition_hash` / `paper_id` / `spec` / `tolerance` / `window`（`daily` 或 `explicit` + `start`/`end`）/ `interval_seconds` / `enabled`）。默认关闭（不配文件即不启动）；配了文件但 `CORE_PAPER_URL` 空 ⇒ **拒绝启动**。
 
-**边界**：不算指标、不判容差、不做归因、不调 analytics（报告坐标只透传）；不做任何状态迁移（不碰 `dual_run_specs.state`、不写 promotion、不写 `authority_switches`）；`revalidation_trigger` 属 M3c，未进词表。
+**边界**：不算指标、不判容差、不做归因、不调 analytics（报告坐标只透传）；不做任何状态迁移（不碰 `dual_run_specs.state`、不写 promotion、不写 `authority_switches`）；`revalidation_trigger` 属 M3c（§16，2026-12-08 已进词表）。
+
+## 16. 八类再验证触发（V3 M3c T13，2026-12-08）
+
+> 形状归 **`tellurion-contracts/lifecycle`（`v0.31.0`）**：`Trigger` / 八类 `TriggerKind` / 三态 `TriggerStatus` / `ComputeHash` / `Validate` / `ParseTrigger`（严格解码，**未知字段一律拒，含 `to`**）全部调用契约实现；本仓**不判判据、不自报观测值**——八类源由 core 只读端点 `POST /api/paper/revalidation-sources` 观测（`tellurion:pkg/revalidation` + `cmd/paperday`）。证据落在既有 `run.run_evidence`（`kind=revalidation_trigger`，主体 `subject_kind=definition` / `subject_id=definition_hash`），**不建第二张证据表**。设计见 `tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §4.3 / §4.4 / §8.4 / §9.3 T13（D-5 / D-7）。
+
+| 方法 / 路径 | 用途 | 角色 | 状态码 |
+|---|---|---|---|
+| `POST /api/revalidation/triggers` | 立即评估一次八类源，并把八条触发逐条入账 | service | 201 新建 / 200 全幂等读回（`created:false` ×8）/ 400 `invalid_params` / 502 `revalidation_source_mismatch`、`revalidation_source_rejected` / 503 `revalidation_source_unwired`、`revalidation_source_unavailable`、`revalidation_evidence_unwired` / 500 `revalidation_evidence_unreadable` |
+| `GET /api/revalidation/triggers?definition_hash=<64hex>` | 按定义主体读回全部触发行（写入顺序升序） | viewer / trader / admin / service | 200（无行 = 空数组，**不是** 404）/ 400 `invalid_params` / 503 `revalidation_evidence_unwired` |
+
+**请求（POST）**：`definition_hash` 64 位小写 hex；`observed_at` 可缺省（给了必须 UTC 秒级 `Z`，如 `2026-12-08T09:00:00Z`）；`baseline` 与 core wire 逐字段同名、**全部字段可缺省**（`dataset_snapshot_hash` / `label_version` / `execution_semantics_hash` / `cost_model_ref` / `engine_version` / `contracts_version` / `last_activity_at` / `dormant_after_days` ≥ 0；缺哪类即该类 `unavailable`，`dormant_after_days=0` 表示不判休眠）。请求体严格解码，未知字段 400。
+
+**响应（POST）**：
+```json
+{
+  "definition_hash": "…64 hex…",
+  "observed_at": "2026-12-08T09:00:00Z",
+  "triggers": [
+    {
+      "evidence_id": "…",
+      "created": true,
+      "trigger": {
+        "trigger_id": "…32 hex…", "definition_hash": "…64 hex…",
+        "kind": "snapshot_changed|label_changed|definition_changed|execution_semantics_changed|drift_detected|cost_capacity_invalid|dependency_upgraded|dormant_restart",
+        "state": "fired|not_fired|unavailable",
+        "source_ref": "scheme://…", "observed_at": "…", "reason": "state=unavailable 时非空",
+        "trigger_hash": "…64 hex…"
+      }
+    }
+  ]
+}
+```
+`sources` 八条**顺序冻结**（上表顺序），`triggers` 与之一一对应；`created` 表示本次是否新落一行。
+
+**GET 响应**：`{"definition_hash","triggers":[{"evidence_id","created_at","payload_hash","trigger":{…}}]}`（写入顺序升序；无行 = `triggers: []`，200）。
+
+**幂等（写死）**：键 = `(definition_hash, kind, source_ref, observed_at)`。固定 `observed_at` 的同一输入命中读回 ⇒ **不调 core、`created:false`、不写第二行**；键里没有时钟、没有随机数。并发首写（两个请求同时都没看到行）是已知边界——治它要另立「证据唯一索引」，本单不建表。
+
+**三态不折叠（硬判据）**：core 5xx / 传输错误 ⇒ 503 且**一行证据都不写**（读不到 ≠ 比过且相同）；core 回 `state=unavailable` ⇒ **照实入账**（state + 非空 `reason`），**不得**折成 `not_fired`。`unavailable` 行的 `source_ref` 在 wire 上是空串，而契约要求可寻址，故填**被查询源**坐标 `revalidation://core/paper-sources/<definition_hash>/<kind>`（不是观测值坐标，是「问了哪个源却读不到」的坐标）。
+
+**只产事件、不改状态（硬判据）**：不写 `strategy.lifecycle_transitions`、不碰 `dual_run_specs.state` / promotion / `authority_switches`；载荷形状上没有 `to`（`ParseTrigger` 会拒）。退役 / 休眠 / 降权归 strategy（D-6）。
+
+**装配（不在 HTTP 面）**：复用 `CORE_PAPER_URL`（与 FP / 监控同一个 core paper 服务，60s 超时）。未配置 ⇒ 服务照建、POST 运行期 503 `revalidation_source_unwired`、GET 可用。**没有后台调度**（本单只做显式触发）。
+

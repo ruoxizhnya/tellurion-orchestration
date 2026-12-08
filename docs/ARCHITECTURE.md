@@ -471,7 +471,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
   - `internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`：`run.run_evidence` 的 port 与两个实现（只追加，原文按字节存）。
 - **两个写面**：`POST /api/runs/replays` 写 `kind=replay`；`POST /api/runs/jobs/{id}/correlation-evidence` 写 `kind=correlation`（上游失败 ⇒ 502 + 上游错误码，**不写证据**、不落「默认通过」）；读面 `GET /api/runs/{id}/evidence` 按 `run_id` 取回原文。
 - **失败留痕**：每次相关性调用失败（传输层 / 非 2xx / 缺 `method_version`）都往 `run.evidence_attempts` 追加一行（`status=failed` + 本仓错误码 + 上游码 + 调用坐标），502 报文带 `attempt_id`，读面 `GET /api/runs/{id}/evidence-attempts`。门禁三态互斥：证据非空 = 做成了；尝试非空 = 做了但失败；皆空 = 没做。**证据表保持纯净**（只有上游返回的行），理由见 ADR 0002 的补记。
-- **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation, reuse, reuse_conflict, shadow, shadow_comparison, shadow_spec, oos, skill, batch_event_diff, investment_validation, technical_validation, dual_run_diff, actual_vs_expected}`；主体 `subject_kind` / `subject_id` = `run` / `skill_job` / `definition`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
+- **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation, reuse, reuse_conflict, shadow, shadow_comparison, shadow_spec, oos, skill, batch_event_diff, investment_validation, technical_validation, dual_run_diff, actual_vs_expected, revalidation_trigger}`；主体 `subject_kind` / `subject_id` = `run` / `skill_job` / `definition`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
 - **边界重申**：是否「同一冻结输入逐位一致」、相关性 `pass` 是否意味着策略去留，都由调用方 / 门禁记录拿证据判断；本仓不比较结果、不下结论（`pass` 仅作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支）。
 
 ### 10.2 已落地：技能宿主执行（2026-12-01 第一切片，2026-12-04 收口，`I-V40.P3`）
@@ -494,6 +494,15 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **三态不折叠**：core 5xx / 传输失败 ⇒ 错误且**零证据**；`coverage=unavailable` 的 200 ⇒ 照实入账（`reason` 必填）。
 - **装配 fail-closed**：证据账本恒装配；`Reporter` 只在 `CORE_PAPER_URL` 非空时构造（否则 POST 503 `monitor_reporter_unwired`，GET 照常）。`-monitor-schedule-file`（`MONITOR_SCHEDULE_FILE`）默认关闭；配了文件但无 `CORE_PAPER_URL` ⇒ 拒绝启动。`-monitor-tick` 默认 1m（去重靠幂等键，不靠频率）。
 - **容差来源**：v1 控制面没有容差表存储，调度配置**内联**契约对象 `dualrun.Tolerance`（含 `content_hash`），启动期 `Validate` 复算；不凭空造第二本容差账。
+
+### 10.6 已落地：V3 M3c 八类再验证触发（2026-12-08，`ORCH-V3-M3C-REVALIDATION`）
+
+- **分层**：`internal/httpapi/revalidation.go`（两条路由）→ `internal/revalidation`（`Service` + 两个 port：`SourceReader` 打 core 的只读触发源、`EvidenceStore` 写既有 `run.run_evidence`）→ `internal/pgstore/evidence.go`（复用，不新增表）。
+- **不判判据**：八类源由 core `POST /api/paper/revalidation-sources` 观测（T13 腿），本仓只搬运结论、复核形状（恰好 8 条 / 冻结顺序 / 三态闭集 / 坐标自洽）；定义身份归 strategy、漂移判据归 analytics——读不到就是 `unavailable`，不替它们编值。
+- **主体是策略定义**：`kind=revalidation_trigger` + `subject_kind=definition`（`subject_id=definition_hash`）、`run_id` 为空；八条**全部**入账（`not_fired` 也是合法记录）。kind 词表扩到十五值（最终形态）。
+- **幂等**：键 = `(definition_hash, kind, source_ref, observed_at)`；固定 `observed_at` 的同一输入命中读回，不调 core、不写第二行。并发首写是已知边界（要治它得另立证据唯一索引）。
+- **三态不折叠**：core 5xx / 传输失败 ⇒ 错误且**零证据**；`state=unavailable` 的 200 ⇒ 照实入账（`reason` 必填，`source_ref` 用被查询源坐标）。触发通道**承载不了状态迁移**：载荷没有 `to`，`ParseTrigger` 拒未知字段。
+- **装配 fail-closed**：证据账本恒装配；`SourceReader` 只在 `CORE_PAPER_URL` 非空时构造（否则 POST 503 `revalidation_source_unwired`，GET 照常）。**没有后台调度**（本单只做显式触发；调度缺口是已知边界）。
 
 ### 10.4 已落地：V3 M0 协议化研究主账（2026-12-06）
 
