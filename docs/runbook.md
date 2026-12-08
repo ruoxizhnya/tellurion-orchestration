@@ -98,7 +98,7 @@ docker compose -f deploy/compose.yaml up -d
 启动日志会打印实际生效值：
 
 ```text
-orchestrationservice: listening on 127.0.0.1:8088 (max_pending=10000, reap=30s, heartbeat_timeout=1m30s, auth=false, auth_scope=all-endpoints-service, rate_limit=50/s burst=200)
+orchestrationservice: listening on 127.0.0.1:8088 (max_pending=10000, reap=30s, heartbeat_timeout=1m30s, auth=false, auth_scope=all-endpoints-authenticated, rate_limit=50/s burst=200)
 ```
 
 ## 2. 探针：`/healthz` 与 `/readyz`

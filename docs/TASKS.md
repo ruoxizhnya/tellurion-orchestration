@@ -62,14 +62,31 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 - **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿；真库腿 `TEST_DATABASE_DSN=…tellurion_orch_m3_test` 实跑迁移幂等与三类行；`TestDualRunCompletionDoesNotSwitch`、`TestAuthoritySwitchRequiresHumanApproval`、`TestCandidateFailureDoesNotAffectAuthority`。破坏验证 3 条（候选混入权威读面 / 双跑完成自动切换 / 同日写两行），独立 worktree 真做。
 - **⑥ 边界**：控制面与读面在本仓；执行与对比归 core；报告归 analytics；契约形状 pin 待 `CT-V3-M3-DUALRUN-SHAPES` 发 tag 后升级。
 
-##### `ORCH-V3-M3B-MONITOR-SCHEDULE` ｜ 五维监控调度接线 [P1] ⬜
+##### `ORCH-V3-M3B-MONITOR-SCHEDULE` ｜ 五维监控调度接线 [P1] ✅ 2026-12-08（`a1ff08f`）
 
 - **① 目标**：按日 / 按窗口触发五维实际 vs 预期快照，证据写既有 `run.run_evidence`，读不到输入落 `unavailable`（设计 §4.2、§9.2 T10）。
+- **已落（2026-12-08，实现 `a1ff08f` + 收口本笔）**：
+  - 契约 pin `tellurion-contracts` → **`v0.30.0`**（`monitor` 形状 + `ParseActualVsExpected`；无 `replace` / 无 `go.work`）。
+  - DDL（`internal/queue/ddl.go`，**只改幂等约束替换块**，不动历史 `CREATE TABLE` 文本）：`run_evidence` kind 词表加 `actual_vs_expected`；**主体词表加 `definition`**（`subject_id=definition_hash`、`run_id` 为空）——与 kind 同一条存量库盲区，替换块先 `pg_get_constraintdef` 读定义、缺 `'definition'` 才 `DROP CONSTRAINT IF EXISTS`，再由守卫 `ADD` 成三值版。`internal/queue/ddl_test.go` 与 `internal/pgstore/dualrun_test.go` 的「尚未入词表」断言**反转为「已在词表」**，并保留 `revalidation_trigger` **不得**提前进词表的反证腿。`revalidation_trigger` 仍留 M3c。
+  - 证据 kind：`EvidenceKindActualVsExpected` + `SubjectKindDefinition`（`internal/queue/evidence.go`）；载荷形状与校验在 `internal/queue/evidence_monitor.go`（`snapshot_id` 32 hex / `content_hash`·`definition_hash` 64 hex / 周期规范且不反向 / `coverage` 三值 / `dimensions` **恰好 5 条按 name 升序** / `coverage=unavailable` 必带 `reason` / `report_ref`+`report_hash` 同生共死且 ref 可寻址）。**不新增证据表**。
+  - 新包 `internal/monitor`（分层照 `internal/dualrun`）：
+    - `service.go`：`Report(ctx, Target)` —— 校验 target（`forwardpaper.Spec.Validate` → `dualrun.Tolerance.Validate` → 周期 → 报告坐标）→ **先查幂等键** → 调 core → `monitor.ParseActualVsExpected` 复核 + 定义/周期一致性 → 折摘要落账；`Lookup` 按 `(definition_hash, period_start, period_end)` 回读。
+    - 幂等键 = `(definition_hash, period_start, period_end)`，**不含时钟 / 随机数**；命中即返回既有证据（`created:false`）、**不调 core、不写第二行**。
+    - `scheduler.go`：`MonitorSchedule`（`name` / `definition_hash` / `paper_id` / `spec` / **内联** `tolerance` / `window`（`daily` 或 `explicit`+`start`/`end`）/ `interval_seconds` / `enabled`）+ `Tick` / `Run`；注入时钟；逐条失败 `OnError` + 日志 + `Tick` 返回值（不吞）。
+    - `reporter_http.go`：`HTTPReporter` 打 `POST {CORE_PAPER_URL}/api/paper/actual-vs-expected`（60s 超时；5xx/传输 ⇒ `ErrReporterUnavailable`，4xx ⇒ `ErrReporterRejected`，错误体截一行）。
+    - `memory.go`：`MemoryEvidence`（走 `queue.PrepareEvidence` 同口径校验）。
+  - HTTP（`internal/httpapi/monitor.go`）：`POST /api/monitor/actual-vs-expected`（201 新建 / 200 幂等读回）与 `GET /api/monitor/actual-vs-expected?definition_hash=&period_start=&period_end=`（200 / 404 `monitor_snapshot_not_found`）；`policy.go` 角色白名单（POST `trader`/`admin`/`service`，GET 再加 `viewer`），`AuthStatus` 由 `all-endpoints-service` 改名 **`all-endpoints-authenticated`**（仍然全量要凭证），路由普查 `g2_test.go` 同步（52 → 54 条）。
+  - 装配（`cmd/orchestrationservice`）：`-monitor-schedule-file`（`MONITOR_SCHEDULE_FILE`）+ `-monitor-tick`（默认 1m），复用 `CORE_PAPER_URL`；**默认关闭**（不配文件不启动，既有行为不变）；配了文件但无 `CORE_PAPER_URL` ⇒ **拒绝启动**；`Reporter` 缺省时 POST 503 `monitor_reporter_unwired`、GET 照常。
+  - 文档同批：`docs/db-schema.md`（kind / 主体词表）、`docs/dataflow.md` §14（调度 → core → 证据摘要 + 三态表）、`docs/api-schema.md` §15（两条端点 / 请求响应 / 错误码）+ §2 七个新码 + §6 鉴权现状、`docs/ARCHITECTURE.md` §10.5、`AGENTS.md` pin 账。
+- **⚠️ 已知边界（如实登记）**：
+  1. **并发首写**：两个 Report 同时都没看到既有行时理论上可各写一行（幂等键只在应用层查重）。治它要另立「证据唯一索引」（改表约束，本单非目标）。
+  2. **`window=daily` 用 UTC 日期**：不接交易日历（owner = data 仓），非交易日 tick 仍会触发一次，由 core 如实回 `unavailable` / `absent`（**不**在本仓猜「今天不该跑」）。
+  3. **幂等读回不带快照全量**：`created=false` 时 `snapshot` 为 null、只回摘要（本仓不存快照副本，D-7）。
 - **② 上下文**：core 提供成对计算与只读端点（`CORE-V3-M3B-ACTUAL-EXPECTED`）；调度复用既有调度，不新增出网 / 超时语义；analytics 出内容寻址报告（`ANA-V3-M3B-FIVE-DIM-REPORT`）。
 - **③ 要求**：① 复用既有调度按日 / 窗口触发；② 同 `(definition_hash, period_start, period_end)` 幂等；③ 证据写 `run.run_evidence(kind=actual_vs_expected)`，不建第二张证据表；④ 读不到或 core 5xx ⇒ 该维 `unavailable` 并带 reason，不得当 `absent` 或 0。
 - **④ 约束与非目标**：不算指标、不做归因（归 analytics）；不新增第二本账；不改 core 计算。
-- **⑤ 验收**：`go test ./internal/... -count=1 -p 1` 全绿 + 真库腿幂等；破坏验证 2 条（调度失败吞掉 / 写第二账）。
-- **⑥ 边界**：调度与入账在本仓；计算归 core；报告归 analytics。
+- **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿（本机带 `ORCHESTRATION_TEST_DSN` 实跑亦全绿）；真库腿 `internal/pgstore/monitor_test.go`（词表含 `actual_vs_expected` / 主体含 `definition`、重复 `Report` 只一行、`ListEvidenceBySubject` 与 `Lookup` 可读回）。破坏验证 2 条（独立 worktree）：M1 调度失败吞掉 ⇒ `TestSchedulerSurfacesPerScheduleFailures` 红；M2 去掉幂等读回 ⇒ `TestReportRecordsEvidenceOncePerPeriod` + `TestSchedulerRepeatedTickIsIdempotent` 红；两条均还原后复绿。
+- **⑥ 边界**：调度与入账在本仓；计算归 core；报告归 analytics。**不做任何状态迁移**（不碰 `dual_run_specs.state`、不写 promotion / `authority_switches`）。
 
 ##### `ORCH-V3-M3C-REVALIDATION` ｜ 再验证触发评估器（八类）[P1] ⬜
 
