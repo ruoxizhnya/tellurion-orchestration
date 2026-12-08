@@ -99,10 +99,15 @@ func (s *Server) evidenceBundle(w http.ResponseWriter, r *http.Request) {
 		ProtocolID:      r.URL.Query().Get("protocol_id"),
 		ProtocolVersion: r.URL.Query().Get("protocol_version"),
 	}
+	var children research.ChildLister
+	if lister, ok := s.q.(queue.ParentChildLister); ok {
+		children = lister
+	}
 	bundle, err := evidencebundle.Build(r.Context(), evidencebundle.Deps{
 		Research:    s.researchStore,
 		Evidence:    s.evidence,
 		Definitions: s.definitions,
+		Children:    children,
 	}, req)
 	if err != nil {
 		writeError(w, err)

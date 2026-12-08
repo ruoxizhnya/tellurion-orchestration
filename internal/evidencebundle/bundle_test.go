@@ -385,6 +385,70 @@ func TestBundleDefinitionReaderUnwired(t *testing.T) {
 	}
 }
 
+// fakeChildren 是父作业→子 run 读面的假实现（设计 v3-0-m0 §4.1 的回退定位）。
+type fakeChildren struct{ kids map[string][]*queue.RunRecord }
+
+func (f fakeChildren) ListChildren(ctx context.Context, parentID string) ([]*queue.RunRecord, error) {
+	return f.kids[parentID], nil
+}
+
+// TestBundleResolvesEvidenceFromParentChildren：trial.run_id 为空时，用 parent_job_id
+// 定位子 run 上的证据——这是「修通 replay trial 的 run_id 链接」的判据（V3A-09 ③）：
+// 空 run_id 不再让五类证据一律 unavailable。
+func TestBundleResolvesEvidenceFromParentChildren(t *testing.T) {
+	f := newFixture(t)
+	f.saveProtocol(t)
+	// replay 行：run_id 空，只有 parent_job_id（真实 replay 的形态）。
+	if _, err := f.store.AppendTrial(context.Background(), research.Trial{
+		ProtocolHash: protoHash, ProtocolID: "m2-bundle", ProtocolVersion: "v1",
+		TrialID: "t-parent", Attempt: 1, ParentJobID: "parent-1",
+		DefinitionHash: defA, Status: research.TrialStatusSubmitted, CreatedAt: mustTime(t),
+	}); err != nil {
+		t.Fatalf("append trial: %v", err)
+	}
+	// 证据挂在样本外子 run 上（真实链路：replay 的 WFA 子腿）。
+	f.saveRow(t, "run-oos", queue.EvidenceKindOOS, oosJSON("run-oos"))
+	children := fakeChildren{kids: map[string][]*queue.RunRecord{
+		"parent-1": {{ID: "run-train"}, {ID: "run-oos"}},
+	}}
+
+	req, deps := buildReq(defA, "momentum-alpha")
+	deps.Research, deps.Evidence, deps.Children = f.store, f.evidence, children
+	bundle, err := Build(context.Background(), deps, req)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	oos := classOf(t, bundle, evidence.ClassOOSConclusion)
+	if oos.Status != evidence.StatusPresent {
+		t.Fatalf("oos_conclusion = %+v, want present（子 run 证据应被聚合，而不是 unavailable）", oos)
+	}
+}
+
+// TestBundleEmptyRunIDWithoutChildrenIsUnavailable：没有 run_id、父作业也定位不到子 run
+// ⇒ unavailable（不是 absent）——「读不到」不得被读成「没有证据」。
+func TestBundleEmptyRunIDWithoutChildrenIsUnavailable(t *testing.T) {
+	f := newFixture(t)
+	f.saveProtocol(t)
+	if _, err := f.store.AppendTrial(context.Background(), research.Trial{
+		ProtocolHash: protoHash, ProtocolID: "m2-bundle", ProtocolVersion: "v1",
+		TrialID: "t-parent", Attempt: 1, ParentJobID: "parent-empty",
+		DefinitionHash: defA, Status: research.TrialStatusSubmitted, CreatedAt: mustTime(t),
+	}); err != nil {
+		t.Fatalf("append trial: %v", err)
+	}
+	children := fakeChildren{kids: map[string][]*queue.RunRecord{}}
+	req, deps := buildReq(defA, "momentum-alpha")
+	deps.Research, deps.Evidence, deps.Children = f.store, f.evidence, children
+	bundle, err := Build(context.Background(), deps, req)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	oos := classOf(t, bundle, evidence.ClassOOSConclusion)
+	if oos.Status != evidence.StatusUnavailable {
+		t.Fatalf("oos_conclusion = %+v, want unavailable（父作业无子 run 不得判 absent）", oos)
+	}
+}
+
 func TestBundleProtocolNotFoundAndInvalidInput(t *testing.T) {
 	f := newFixture(t)
 	deps := Deps{Research: f.store, Evidence: queue.NewMemoryEvidence(nil), Definitions: fixedReader{def: defA}}

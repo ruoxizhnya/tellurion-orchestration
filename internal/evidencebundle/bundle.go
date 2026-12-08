@@ -69,6 +69,10 @@ type Deps struct {
 	Evidence queue.EvidenceStore
 	// Definitions 是 strategy 定义读面；nil = 未装配（`strategy_identity` 报 unavailable）。
 	Definitions DefinitionReader
+	// Children 是父作业→子 run 的读面。设计（v3-0-m0 §4.1）：`trial.run_id` 可空，
+	// 为空时用 `parent_job_id` 定位承载证据的子 run；nil = 未装配（空 run_id 的 trial
+	// 记为不可读，沿用旧行为）。
+	Children research.ChildLister
 }
 
 // Request 是聚合入参（全部来自查询串 + 路径）。
@@ -168,7 +172,7 @@ func Build(ctx context.Context, deps Deps, req Request) (evidence.Bundle, error)
 
 	bundle.Counts = countsOf(matched)
 	bundle.Counts.SourceRef = TrialCountsRef(protocolHash)
-	reads, unreadable := readEvidences(ctx, deps.Evidence, matched)
+	reads, unreadable := readEvidences(ctx, deps.Evidence, deps.Children, matched)
 	allUnreadable := len(reads) == 0
 	for _, class := range LedgerClasses() {
 		bundle.Items = append(bundle.Items, ledgerItemOf(class, reads, unreadable, allUnreadable, req.DefinitionHash))
@@ -240,29 +244,35 @@ type runRead struct {
 // 去重按 run 首次出现的顺序（同一 run 可能有多条 attempt 行：它只有一份账本）。
 // 没有 `run_id` 的 trial 行（replay 还没落地）记成「不可读并点名」——不是 `absent`。
 // 失败的 run 不阻断其余 run：`unavailable` 只记在它自己的账上。
-func readEvidences(ctx context.Context, store queue.EvidenceStore, trials []research.Trial) ([]runRead, []string) {
+func readEvidences(ctx context.Context, store queue.EvidenceStore, children research.ChildLister, trials []research.Trial) ([]runRead, []string) {
 	reads := make([]runRead, 0, len(trials))
 	unreadable := make([]string, 0, 4)
 	seen := make(map[string]bool, len(trials))
 	for _, t := range trials {
-		runID := strings.TrimSpace(t.RunID)
-		if runID == "" {
-			if !seen["trial:"+t.TrialID] {
-				seen["trial:"+t.TrialID] = true
-				unreadable = append(unreadable, "trial "+t.TrialID+" 还没有 run_id（replay 未落地）")
+		// 设计（v3-0-m0 §4.1）：trial.run_id 可空，为空时用 parent_job_id 定位承载
+		// 证据的子 run。定位不了（无坐标 / 父作业还没子 run / 读面缺席 / 读失败）记成
+		// 「不可读并点名」——不是 absent。
+		runIDs, err := research.EvidenceRuns(ctx, children, t)
+		if err != nil {
+			key := "trial:" + t.TrialID
+			if !seen[key] {
+				seen[key] = true
+				unreadable = append(unreadable, err.Error())
 			}
 			continue
 		}
-		if seen[runID] {
-			continue
+		for _, runID := range runIDs {
+			if seen[runID] {
+				continue
+			}
+			seen[runID] = true
+			rows, err := store.ListEvidence(ctx, runID)
+			if err != nil {
+				unreadable = append(unreadable, "run "+runID+"："+err.Error())
+				continue
+			}
+			reads = append(reads, runRead{runID: runID, rows: rows})
 		}
-		seen[runID] = true
-		rows, err := store.ListEvidence(ctx, runID)
-		if err != nil {
-			unreadable = append(unreadable, "run "+runID+"："+err.Error())
-			continue
-		}
-		reads = append(reads, runRead{runID: runID, rows: rows})
 	}
 	return reads, unreadable
 }

@@ -22,6 +22,8 @@ import (
 	cp "github.com/ruoxizhnya/tellurion-contracts/promotion"
 	rv "github.com/ruoxizhnya/tellurion-contracts/review"
 
+	"github.com/ruoxizhnya/tellurion-contracts/evidence"
+
 	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
@@ -47,6 +49,7 @@ type harness struct {
 	st   *MemoryStore
 	fp   *forwardpaper.Service
 	fpst *forwardpaper.MemoryStore
+	q    *queue.Memory
 	run1 string
 	run2 string
 }
@@ -66,6 +69,7 @@ func newHarness(t *testing.T) *harness {
 		Evidence:     ev,
 		Definitions:  stubReader{},
 		ForwardPaper: fp,
+		Children:     m,
 		Now:          clock,
 	})
 	if _, err := rs.SaveProtocol(context.Background(), research.StoredProtocol{
@@ -77,7 +81,7 @@ func newHarness(t *testing.T) *harness {
 	run2 := submitRun(t, m, "promo-run-2")
 	bindTrial(t, rs, "t1", run1, def)
 	bindTrial(t, rs, "t2", run2, def)
-	return &harness{svc: svc, rs: rs, ev: ev, st: st, fp: fp, fpst: fpst, run1: run1, run2: run2}
+	return &harness{svc: svc, rs: rs, ev: ev, st: st, fp: fp, fpst: fpst, q: m, run1: run1, run2: run2}
 }
 
 // stubFPRunner 是 FP runner 的桩（Start 需要 runner 装配；日循环本体归 core T8）。
@@ -638,6 +642,72 @@ func TestShadowGateReadsLedgerPayload(t *testing.T) {
 	saveRow(t, h, h.run1, queue.EvidenceKindShadowComparison, shadowBody(h.run1))
 	if _, created, err := h.svc.ApplyTransition(context.Background(), req(cp.StageIndependentlyChallenged, cp.StageShadow, "alice", "推进")); err != nil || !created {
 		t.Fatalf("合格对照应放行：%v", err)
+	}
+}
+
+// TestLedgerRowsResolveEvidenceFromParentChildren：trial.run_id 为空时，ledgerRows 用
+// parent_job_id 定位子 run 上的证据（与 evidencebundle 同口径，V3A-09 ③）。
+func TestLedgerRowsResolveEvidenceFromParentChildren(t *testing.T) {
+	h := newHarness(t)
+	const parentID = "parent-1"
+	kid, _, err := h.q.Enqueue(context.Background(), &queue.RunRecord{
+		IdempotencyKey: "kid-1", ParentJobID: parentID,
+		RequestJSON: json.RawMessage(`{"k":1}`),
+	})
+	if err != nil {
+		t.Fatalf("enqueue child: %v", err)
+	}
+	if _, err := h.rs.AppendTrial(context.Background(), research.Trial{
+		ProtocolHash: protoHash, ProtocolID: "m2-promo", ProtocolVersion: "v1",
+		TrialID: "tp", Attempt: 1, ParentJobID: parentID, DefinitionHash: def,
+		Status: research.TrialStatusSubmitted, CreatedAt: baseTime,
+	}); err != nil {
+		t.Fatalf("append trial: %v", err)
+	}
+	saveRow(t, h, kid.ID, queue.EvidenceKindShadowComparison, shadowBody(kid.ID))
+	rows, err := h.svc.ledgerRows(context.Background(), appliedBundle{
+		b:               evidence.Bundle{DefinitionHash: def},
+		protocolID:      "m2-promo",
+		protocolVersion: "v1",
+	})
+	if err != nil {
+		t.Fatalf("ledgerRows: %v", err)
+	}
+	if rows[queue.EvidenceKindShadowComparison] == nil {
+		t.Fatalf("shadow_comparison 应经由父作业子 run 被读到（空 run_id 不得让证据不可达）")
+	}
+}
+
+// TestTransitionBundleUsesParentChildren：ApplyTransition 内部组装的 bundle 也必须
+// 装配 Children（否则 ledger 读到了子 run、bundle 却把条目判成 unavailable，两处口径
+// 分叉——这正是真栈 409 暴露的症状，V3A-09 ③）。
+func TestTransitionBundleUsesParentChildren(t *testing.T) {
+	h := newHarness(t)
+	const parentID = "parent-tx"
+	if _, _, err := h.q.Enqueue(context.Background(), &queue.RunRecord{
+		IdempotencyKey: "kid-tx", ParentJobID: parentID, RequestJSON: json.RawMessage(`{"k":1}`),
+	}); err != nil {
+		t.Fatalf("enqueue child: %v", err)
+	}
+	if _, err := h.rs.AppendTrial(context.Background(), research.Trial{
+		ProtocolHash: protoHash, ProtocolID: "m2-promo", ProtocolVersion: "v1",
+		TrialID: "t-tx", Attempt: 1, ParentJobID: parentID, DefinitionHash: def,
+		Status: research.TrialStatusSubmitted, CreatedAt: baseTime,
+	}); err != nil {
+		t.Fatalf("append trial: %v", err)
+	}
+	// draft → research_ready（准入只看冻结协议可读）。
+	if _, _, err := h.svc.ApplyTransition(context.Background(), req(cp.StageDraft, cp.StageResearchReady, "agent:t", "就绪")); err != nil {
+		t.Fatalf("research_ready: %v", err)
+	}
+	// research_ready → event_validated：缺 batch_event_diff 必须如实点名，且不得把
+	// 「子 run 可读」误判成「bundle 条目 unavailable」。
+	_, _, err := h.svc.ApplyTransition(context.Background(), req(cp.StageResearchReady, cp.StageEventValidated, "agent:t", "验证"))
+	if err == nil {
+		t.Fatalf("缺 batch_event_diff 应拒")
+	}
+	if strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("ApplyTransition 的 bundle 未装配 Children（batch_event_diff 被判 unavailable）：%v", err)
 	}
 }
 

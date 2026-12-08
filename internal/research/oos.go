@@ -406,3 +406,46 @@ func hashBytesHex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+// EvidenceRuns 返回一个 trial 关联的证据 run 坐标（策略级证据聚合用）。
+//
+// 设计口径（v3-0-m0 §4.1）：`trial.run_id` 可空——replay 在提交时只知道父作业，
+// 子 run 靠 `parent_job_id` 定位；为空时用「父作业 + 既有父作业汇总」找到承载
+// 证据的子 run，**不伪造 run 身份**。
+//
+//   - `run_id` 非空 ⇒ 就这一条；
+//   - 为空但有 `parent_job_id` ⇒ 该父作业的全部子 run（逐折训练 / 样本外）；
+//   - 都没有 / 父作业还没有子 run / 读面未装配 / 读失败 ⇒ error（调用方记为
+//     「定位不了」，不得降级成 absent）。
+//
+// 返回的坐标可能跨多个子 run：证据（影子 / 样本外 / 各类复核报告）挂在真实 run 上，
+// 由调用方按类取最新一行。
+func EvidenceRuns(ctx context.Context, children ChildLister, t Trial) ([]string, error) {
+	if runID := strings.TrimSpace(t.RunID); runID != "" {
+		return []string{runID}, nil
+	}
+	parent := strings.TrimSpace(t.ParentJobID)
+	if parent == "" {
+		return nil, fmt.Errorf("trial %s 无 run_id 也无 parent_job_id（无法定位证据）", t.TrialID)
+	}
+	if children == nil {
+		return nil, fmt.Errorf("trial %s 还没有 run_id（replay 未落地；未装配父作业子 run 读面）", t.TrialID)
+	}
+	kids, err := children.ListChildren(ctx, parent)
+	if err != nil {
+		return nil, fmt.Errorf("trial %s 的父作业 %s 子 run 读不到：%w", t.TrialID, parent, err)
+	}
+	ids := make([]string, 0, len(kids))
+	for _, kid := range kids {
+		if kid == nil {
+			continue
+		}
+		if id := strings.TrimSpace(kid.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("trial %s 的父作业 %s 还没有子 run（replay 未落地）", t.TrialID, parent)
+	}
+	return ids, nil
+}

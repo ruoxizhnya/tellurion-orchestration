@@ -57,6 +57,9 @@ type Deps struct {
 	Evidence     queue.EvidenceStore
 	Definitions  evidencebundle.DefinitionReader
 	ForwardPaper ForwardPaperProbe
+	// Children 是父作业→子 run 的读面（与 evidencebundle 同口径）：trial.run_id 可空，
+	// 为空时用 parent_job_id 定位承载证据的子 run；nil = 空 run_id 的 trial 读不到证据。
+	Children research.ChildLister
 	// Now 是时钟（decided_at / 例外到期判定）；nil = time.Now。
 	Now func() time.Time
 }
@@ -68,6 +71,7 @@ type Service struct {
 	evidence    queue.EvidenceStore
 	definitions evidencebundle.DefinitionReader
 	fp          ForwardPaperProbe
+	children    research.ChildLister
 	now         func() time.Time
 }
 
@@ -83,6 +87,7 @@ func New(deps Deps) *Service {
 		evidence:    deps.Evidence,
 		definitions: deps.Definitions,
 		fp:          deps.ForwardPaper,
+		children:    deps.Children,
 		now:         now,
 	}
 }
@@ -283,6 +288,7 @@ func (s *Service) ApplyTransition(ctx context.Context, req TransitionRequest) (c
 		Research:    s.research,
 		Evidence:    s.evidence,
 		Definitions: s.definitions,
+		Children:    s.children,
 	}, evidencebundle.Request{
 		DefinitionHash:  req.DefinitionHash,
 		StrategyRef:     req.StrategyRef,
@@ -664,25 +670,35 @@ func (s *Service) ledgerRows(ctx context.Context, bundle appliedBundle) (map[que
 	seen := make(map[string]bool, len(trials))
 	out := make(map[queue.EvidenceKind]*queue.EvidenceRecord, 5)
 	for _, t := range trials {
-		runID := strings.TrimSpace(t.RunID)
-		if strings.TrimSpace(t.DefinitionHash) != bundle.b.DefinitionHash || runID == "" || seen[runID] {
+		if strings.TrimSpace(t.DefinitionHash) != bundle.b.DefinitionHash {
 			continue
 		}
-		seen[runID] = true
-		evidences, err := s.evidence.ListEvidence(ctx, runID)
+		// 与 evidencebundle 同口径：trial.run_id 为空时用 parent_job_id 定位子 run；
+		// 定位不了就跳过该 trial（其余 trial 仍读；全部定位不了 ⇒ 该类缺证据）。
+		runIDs, err := research.EvidenceRuns(ctx, s.children, t)
 		if err != nil {
-			return nil, err
+			continue
 		}
-		for _, row := range evidences {
-			switch row.Kind {
-			case queue.EvidenceKindBatchEventDiff, queue.EvidenceKindInvestmentValidation,
-				queue.EvidenceKindTechnicalValidation, queue.EvidenceKindShadowComparison,
-				queue.EvidenceKindOOS:
-			default:
+		for _, runID := range runIDs {
+			if seen[runID] {
 				continue
 			}
-			if cur, ok := out[row.Kind]; !ok || !row.CreatedAt.Before(cur.CreatedAt) {
-				out[row.Kind] = row
+			seen[runID] = true
+			evidences, err := s.evidence.ListEvidence(ctx, runID)
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range evidences {
+				switch row.Kind {
+				case queue.EvidenceKindBatchEventDiff, queue.EvidenceKindInvestmentValidation,
+					queue.EvidenceKindTechnicalValidation, queue.EvidenceKindShadowComparison,
+					queue.EvidenceKindOOS:
+				default:
+					continue
+				}
+				if cur, ok := out[row.Kind]; !ok || !row.CreatedAt.Before(cur.CreatedAt) {
+					out[row.Kind] = row
+				}
 			}
 		}
 	}

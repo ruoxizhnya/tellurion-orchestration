@@ -402,12 +402,20 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	// V3 M2 T3：策略晋级账本三路由。三件装配（研究账本 / 证据门 / 晋级账本）齐才
 	// 注册：迁移门禁聚 bundle，bundle 聚 trial 与证据——少一件就是假读面。
 	if s.promotionStore != nil && s.researchStore != nil && s.evidence != nil {
+		// Children：trial.run_id 为空时用 parent_job_id 定位承载证据的子 run
+		// （设计 v3-0-m0 §4.1）。pgstore.Queue 实现 ParentChildLister；内存 / 精简
+		// 实现缺席时保持 nil（空 run_id 的 trial 读不到证据，与旧行为一致）。
+		var children research.ChildLister
+		if lister, ok := s.q.(queue.ParentChildLister); ok {
+			children = lister
+		}
 		s.promo = promotion.New(promotion.Deps{
 			Store:        s.promotionStore,
 			Research:     s.researchStore,
 			Evidence:     s.evidence,
 			Definitions:  s.definitions,
 			ForwardPaper: s.fp,
+			Children:     children,
 		})
 		s.mux.HandleFunc("POST /api/promotions/reviews", s.guarded(s.recordPromotionReview))
 		s.mux.HandleFunc("POST /api/promotions/transitions", s.guarded(s.applyPromotionTransition))
