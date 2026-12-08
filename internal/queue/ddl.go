@@ -265,9 +265,13 @@ var migrations = []string{
 	// **2026-12-08 补 `dual_run_diff`（V3 M3a T2，设计 D-7）**：双跑日结论的载荷核心是
 	// contracts `dualrun.DiffConclusion`（T1 冻结）。本单只加宽词表、**不写这张表**：
 	// 落账的生产者是 core T3（跑两链、逐日对比在那边），orchestration 侧另开
-	// `run.dual_run_days` 记日账。`actual_vs_expected` / `revalidation_trigger` 留给
-	// M3b / M3c —— 这一版不许先写进去：词表只能往**最终形态**加，留中间态会让存量库
-	// 在重放时把已有的更宽行判成违约。
+	// `run.dual_run_days` 记日账。
+	//
+	// **2026-12-08 补 `actual_vs_expected`（V3 M3b T10）**：五维快照的载荷核心是
+	// contracts `monitor.ActualVsExpected`（T7 冻结），生产者在**本仓**
+	// `internal/monitor`（调度触发 → 调 core 只读端点 → 落本表）。`revalidation_trigger`
+	// 仍留 M3c —— 词表只能往**最终形态**加，提前写进去会让存量库在重放时把中间态
+	// 当成最终形态。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
 	// 第一步：存量库若还带着更窄的词表，把它删掉（只在「不是最终词表」时动作，
 	// 终态库零动作，避免每次启动都全表校验）。
@@ -289,6 +293,7 @@ var migrations = []string{
 				AND position('investment_validation' in have) > 0
 				AND position('technical_validation' in have) > 0
 				AND position('dual_run_diff' in have) > 0
+				AND position('actual_vs_expected' in have) > 0
 		   ) THEN
 			-- 更窄的词表收不进新 kind，所以库里不可能存在「超出最终词表」的行，
 			-- 换成更宽的一版不会因存量行而失败（这正是先前只 ADD 不换的盲区）。
@@ -304,7 +309,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
-				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff'));
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected'));
 		END IF;
 	END $$`,
 
@@ -356,6 +361,26 @@ var migrations = []string{
 		END IF;
 	END $$`,
 	// 主体类型词表在库侧封闭：Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁。
+	//
+	// **2026-12-08 补 `definition`（V3 M3b T10）**：五维快照的主体是**策略定义**
+	// （`subject_kind='definition'`、`subject_id=definition_hash`），不是某条 backtest
+	// run —— 快照按定义 + 周期查，塞进某个 run 会伪造出一条不相干的主体关系。
+	// 与 kind 词表同一条存量库盲区（`IF NOT EXISTS` 会让老库永远停在两值版），
+	// 所以先「读约束定义、缺值才删」，再由下一条守卫 ADD 成最终形态。
+	`DO $$
+	DECLARE
+		have TEXT;
+	BEGIN
+		SELECT pg_get_constraintdef(c.oid) INTO have
+		FROM pg_constraint c
+		WHERE c.conname = 'run_evidence_subject_kind_known'
+		  AND c.conrelid = 'run.run_evidence'::regclass;
+
+		IF have IS NOT NULL AND position('''definition''' in have) = 0 THEN
+			-- 更窄的词表收不进新主体类型，库里不可能有超出最终词表的行。
+			ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_subject_kind_known;
+		END IF;
+	END $$`,
 	`DO $$
 	BEGIN
 		IF NOT EXISTS (
@@ -364,7 +389,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_subject_kind_known
-				CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job'));
+				CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job','definition'));
 		END IF;
 	END $$`,
 	// 按主体查证据的驱动键（技能读面走这条；run 读面仍走 run_evidence_run_idx）。

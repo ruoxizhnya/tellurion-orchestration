@@ -270,18 +270,30 @@ func TestPGDualRunMigrateIdempotent(t *testing.T) {
 			t.Fatalf("run.%s 缺失", table)
 		}
 	}
-	// 词表里真的加了 dual_run_diff（本单唯一加宽的 kind）。
+	// 词表里真的有 dual_run_diff（M3a T2）与 actual_vs_expected（M3b T10）。
 	var def string
 	if err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
 		WHERE conname = 'run_evidence_kind_vocab' AND conrelid = 'run.run_evidence'::regclass`).Scan(&def); err != nil {
 		t.Fatalf("read vocabulary: %v", err)
 	}
-	if !strings.Contains(def, "'dual_run_diff'") {
-		t.Fatalf("kind 词表缺 dual_run_diff：%s", def)
-	}
-	for _, kind := range []string{"actual_vs_expected", "revalidation_trigger"} {
-		if strings.Contains(def, "'"+kind+"'") {
-			t.Fatalf("M3b / M3c 的 kind %q 不得提前写进词表：%s", kind, def)
+	for _, kind := range []string{"dual_run_diff", "actual_vs_expected"} {
+		if !strings.Contains(def, "'"+kind+"'") {
+			t.Fatalf("kind 词表缺 %s：%s", kind, def)
 		}
+	}
+	// M3c 的 kind 仍不得提前写进词表（提前进词表 = 把中间态当最终形态）。
+	for _, kind := range []string{"revalidation_trigger"} {
+		if strings.Contains(def, "'"+kind+"'") {
+			t.Fatalf("M3c 的 kind %q 不得提前写进词表：%s", kind, def)
+		}
+	}
+	// 主体词表含 definition（五维快照的主体是策略定义，不是某条 run）。
+	var subjectDef string
+	if err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'run_evidence_subject_kind_known' AND conrelid = 'run.run_evidence'::regclass`).Scan(&subjectDef); err != nil {
+		t.Fatalf("read subject vocabulary: %v", err)
+	}
+	if !strings.Contains(subjectDef, "'definition'") {
+		t.Fatalf("subject_kind 词表缺 definition：%s", subjectDef)
 	}
 }

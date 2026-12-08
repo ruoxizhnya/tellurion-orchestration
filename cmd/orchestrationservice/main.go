@@ -48,6 +48,7 @@ import (
 	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/httpapi"
+	"tellurion-orchestration/internal/monitor"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
@@ -99,6 +100,11 @@ type Deps struct {
 	// authority_switches）随启动迁移恒装配；没有 runner 端口——两链的执行与对比本体
 	// 归 core T3，本仓只收日账、判状态、记切换裁决。
 	DRStore dualrun.Store
+
+	// V3 M3b T10：五维监控服务。证据账本（run_evidence）恒装配；Reporter 缺省
+	// （CORE_PAPER_URL 未配置）⇒ 两条路由里 POST 503 `monitor_reporter_unwired`，
+	// GET 照常可读。nil = 未装配（路由不注册）。
+	MonitorSvc *monitor.Service
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -177,6 +183,11 @@ func run() error {
 			"调度器 tick 间隔（<=0 取 1m；去重靠窗口，不靠 tick 频率）")
 		skillScheduleMaxPending = flag.Int("skill-schedule-max-pending", queue.DefaultMaxScheduledPending,
 			"调度车道 pending 上限（<=0 取默认；宿主没在跑时调度器到上限就跳过本轮）")
+		// V3 M3b T10：五维监控的调度触发源（默认关闭 = 不改既有行为）。
+		monitorScheduleFile = flag.String("monitor-schedule-file", os.Getenv("MONITOR_SCHEDULE_FILE"),
+			"五维监控调度配置 JSON 文件（空 = 不启动调度触发；非空但无 CORE_PAPER_URL ⇒ 拒绝启动）")
+		monitorTick = flag.Duration("monitor-tick", time.Minute,
+			"五维监控 tick 间隔（<=0 取 1m；去重靠 (definition_hash, period) 幂等键，不靠 tick 频率）")
 	)
 	flag.Parse()
 
@@ -327,6 +338,19 @@ func run() error {
 		log.Printf("orchestrationservice: CORE_PAPER_URL 未配置：FP runner 不装配，Start/RunDay 503 forward_paper_runner_unwired（日循环本体归 core T8）")
 	}
 
+	// V3 M3b T10：五维监控。证据账本恒装配（run_evidence 已在迁移里），reporter 打
+	// `CORE_PAPER_URL`（快照由 core T8 的只读端点算，本仓不重算指标）。
+	// 未配置 ⇒ nil：POST 503 monitor_reporter_unwired，GET 仍可回读既有证据。
+	var monitorReporter monitor.Reporter
+	if url := strings.TrimSpace(*corePaperURL); url != "" {
+		reporter, err := monitor.NewHTTPReporter(url, *coreToken)
+		if err != nil {
+			return fmt.Errorf("monitor reporter: %w", err)
+		}
+		monitorReporter = reporter
+	}
+	deps.MonitorSvc = monitor.New(monitor.Deps{Reporter: monitorReporter, Evidence: deps.Evidence})
+
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
 	// 第一轮才发现注册表根本没实现它（§9.8 取舍 6 的同一类代价）。
 	var reaper queue.WorkerReaper
@@ -377,6 +401,30 @@ func run() error {
 		go scheduler.Run(ctx, *skillScheduleTick)
 		log.Printf("skill scheduler: %d schedule(s) from %s, tick %s",
 			len(schedules), *skillScheduleFile, *skillScheduleTick)
+	}
+
+	// V3 M3b T10：五维监控调度。默认关闭（不配文件就不启动）；配了文件但 core 的
+	// 只读端点没配 ⇒ 拒绝启动（「调度在跑但永远算不出快照」比不跑更糟）。
+	if strings.TrimSpace(*monitorScheduleFile) != "" {
+		if monitorReporter == nil {
+			return fmt.Errorf("-monitor-schedule-file requires CORE_PAPER_URL: " +
+				"五维快照由 core 的只读端点计算，未配置时不启动调度（fail-closed）")
+		}
+		schedules, err := loadMonitorSchedules(*monitorScheduleFile)
+		if err != nil {
+			return err
+		}
+		scheduler, err := monitor.NewScheduler(deps.MonitorSvc, schedules, monitor.SchedulerOptions{
+			OnError: func(name string, cause error) {
+				log.Printf("monitor scheduler: schedule %q failed: %v", name, cause)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("monitor scheduler: %w", err)
+		}
+		go scheduler.Run(ctx, *monitorTick)
+		log.Printf("monitor scheduler: %d schedule(s) from %s, tick %s",
+			len(schedules), *monitorScheduleFile, *monitorTick)
 	}
 
 	// worker 打活面的两条能力断言（X5c）。放在监听之前：带着「以为会按内核
@@ -575,6 +623,11 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	// 读面 / 链读面 / 切换记录）。store 恒装配 ⇒ 恒注册。
 	if deps.DRStore != nil {
 		opts = append(opts, httpapi.WithDualRun(deps.DRStore))
+	}
+	// V3 M3b T10：五维监控两条路由（触发 + 回读）。reporter 未装配时仍注册：
+	// POST 运行期 503 monitor_reporter_unwired，GET 照常回读既有证据。
+	if deps.MonitorSvc != nil {
+		opts = append(opts, httpapi.WithMonitor(deps.MonitorSvc))
 	}
 	return opts
 }
@@ -799,6 +852,22 @@ func loadSkillSchedules(path string) ([]queue.SkillSchedule, error) {
 	var schedules []queue.SkillSchedule
 	if err := json.Unmarshal(raw, &schedules); err != nil {
 		return nil, fmt.Errorf("skill schedules %s: %w", path, err)
+	}
+	return schedules, nil
+}
+
+// loadMonitorSchedules 读五维监控的调度配置（JSON 数组；空数组 = 不排任何窗口）。
+//
+// 与技能调度同一条纪律：解析 / 形状错误在启动期抛出去，单条字段校验由
+// monitor.MonitorSchedule.Validate（NewScheduler 里逐条调用）。
+func loadMonitorSchedules(path string) ([]monitor.MonitorSchedule, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("monitor schedules: %w", err)
+	}
+	var schedules []monitor.MonitorSchedule
+	if err := json.Unmarshal(raw, &schedules); err != nil {
+		return nil, fmt.Errorf("monitor schedules %s: %w", path, err)
 	}
 	return schedules, nil
 }

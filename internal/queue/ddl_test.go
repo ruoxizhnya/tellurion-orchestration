@@ -112,8 +112,8 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	// reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill
 	// / batch_event_diff / investment_validation / technical_validation
 	// （Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
-	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff'))") {
-		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation / dual_run_diff")
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation / dual_run_diff / actual_vs_expected")
 	}
 	// 词表只能有**最终形态**这一版：迁移每启动重放一遍，若还留着更窄的中间态
 	// （比如只到 reuse、或只到 shadow 的那一版），库里已有更宽的 kind 行时重放会在
@@ -136,7 +136,7 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 	// 跳过条件必须点名新增值（M0 补 shadow_comparison/shadow_spec/oos，M2 T2 补三份报告类）：
 	// 只查其中一两个会让「补一半」的库继续静默留在旧词表。
-	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation", "dual_run_diff"} {
+	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation", "dual_run_diff", "actual_vs_expected"} {
 		if !strings.Contains(normalized, "position('"+kind+"' in have)") {
 			t.Fatalf("vocabulary upgrade guard must test %q in the existing constraint definition", kind)
 		}
@@ -157,8 +157,16 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "ADD CONSTRAINT run_evidence_subject_paired CHECK ((subject_kind IS NULL) = (subject_id IS NULL))") {
 		t.Fatal("run_evidence subject columns must be constrained as a pair")
 	}
-	if !strings.Contains(normalized, "ADD CONSTRAINT run_evidence_subject_kind_known CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job'))") {
+	if !strings.Contains(normalized, "ADD CONSTRAINT run_evidence_subject_kind_known CHECK (subject_kind IS NULL OR subject_kind IN ('run','skill_job','definition'))") {
 		t.Fatal("run_evidence subject_kind allowlist is missing (library-side vocabulary)")
+	}
+	// 存量库升级（2026-12-08 补 definition）：与 kind 词表同一条盲区——只 ADD 不换会
+	// 让两值版的库永远写不进 definition 主体。守卫必须先读约束定义、缺值才删。
+	if !strings.Contains(normalized, "position('''definition''' in have) = 0") {
+		t.Fatal("subject_kind vocabulary upgrade must inspect the existing constraint definition")
+	}
+	if n := strings.Count(normalized, "DROP CONSTRAINT IF EXISTS run_evidence_subject_kind_known"); n != 1 {
+		t.Fatalf("subject_kind vocabulary replacement must drop the constraint with IF EXISTS exactly once, got %d", n)
 	}
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS run_evidence_subject_idx ON run.run_evidence") {
 		t.Fatal("run_evidence subject index is missing")

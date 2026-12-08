@@ -2,13 +2,18 @@ package httpapi
 
 import kithttp "github.com/ruoxizhnya/tellurion-kit/auth/httpadapter"
 
-// AuthStatus 是本服务鉴权现状的唯一代码登记（docs/api-schema.md §7）。
+// AuthStatus 是本服务鉴权现状的唯一代码登记（docs/api-schema.md §6）。
 //
-// "all-endpoints-service" = SVC-ORCH-G1 全量 R5：本服务是**服务间**面，
-// `/api/*` 下每一条路由都要 service 凭证；公开面只有进程入口的
+// "all-endpoints-authenticated" = SVC-ORCH-G1 全量 R5 的**加强版**：本服务是
+// **服务间**面，`/api/*` 下每一条路由都要凭证；公开面只有进程入口的
 // `/healthz` / `/readyz`（`cmd/orchestrationservice` 的 mux，不进本包）。
+//
+// 为什么不再叫 "all-endpoints-service"（2026-12-08，V3 M3b T10）：五维监控的
+// **读面**（`GET /api/monitor/actual-vs-expected`）允许 viewer / trader / admin，
+// 写面（触发一次快照）允许 trader / admin / service —— 口径由任务单钉住
+// （`ORCH-V3-M3B-MONITOR-SCHEDULE`）。这不是放开鉴权：无凭证仍是 401，角色不足仍是 403。
 // 改这里必须同时改文档与 TASKS。
-const AuthStatus = "all-endpoints-service"
+const AuthStatus = "all-endpoints-authenticated"
 
 // orchestrationPolicy 是「端点 × 最低角色」策略表（全量 R5）。
 //
@@ -80,6 +85,11 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/dual-runs/{id}/switches":     {Roles: []string{"service"}},
 	"GET /api/dual-runs/{id}":               {Roles: []string{"service"}},
 	"GET /api/dual-runs/{id}/chains/{role}": {Roles: []string{"service"}},
+	// V3 M3b T10：五维「实际 vs 预期」监控。写面（立即触发一次快照 + 落证据）是
+	// 研究/运维动作 → trader / admin / service；读面（回读既有证据摘要）→ 再加 viewer。
+	// 注意：触发本身**不改任何状态**（不算指标、不判容差、不做归因）。
+	"POST /api/monitor/actual-vs-expected": {Roles: []string{"trader", "admin", "service"}},
+	"GET /api/monitor/actual-vs-expected":  {Roles: []string{"viewer", "trader", "admin", "service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

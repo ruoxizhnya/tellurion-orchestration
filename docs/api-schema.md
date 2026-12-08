@@ -539,6 +539,13 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `authority_mismatch` | 409 | 切换记录的 `from` / `to` / `from_freeze_id` 与 spec 上的当前权威 / 候选 / 旧链冻结点不一致（M3a T2） | 按 `GET /api/dual-runs/{id}` 的 spec 身份重发；from 必须是当前权威 |
 | `switch_already_recorded` | 409 | 该双跑已经产生过一条切换记录（一轮双跑只产一次裁决，M3a T2） | 不重试；再换一次权威是另一次双跑的结论 |
 | `switch_conflict` | 409 | 同 `switch_id` 不同 `switch_hash`（M3a T2） | 换 `switch_id`；同一身份不得承载两份裁决 |
+| `monitor_snapshot_not_found` | 404 | 监控读面查无该 `(definition_hash, period_start, period_end)` 的证据行（M3b T10） | 核对定义与周期；先 `POST /api/monitor/actual-vs-expected` 触发一次（或等调度跑过），无行**不等于**「没有差异」 |
+| `monitor_reporter_unwired` | 503 | 监控触发时 core 只读端点未装配（`CORE_PAPER_URL` 空，M3b T10，fail-closed：不伪造一份「看起来跑过」的快照） | 联系运维配 `CORE_PAPER_URL`；读面（既有证据）不受影响，照常可用 |
+| `monitor_reporter_unavailable` | 503 | 监控触发：core 传输失败 / 超时 / 5xx（**一行证据都不写**，M3b T10） | 退避重试；「读不到」不得当成「没差异」 |
+| `monitor_reporter_rejected` | 502 | 监控触发：core 回 4xx（`invalid_params` / `spec_hash_mismatch` / `baseline_result_unusable`，M3b T10） | 修 spec / tolerance / 周期口径；接线问题，不是数据问题 |
+| `monitor_snapshot_mismatch` | 502 | 监控触发：core 回 200 但快照过不了 `monitor.ParseActualVsExpected`（未知字段 / 派生指纹不符），或快照的定义 / 周期不是本次 target（M3b T10） | 查 core 侧版本与 spec 口径；**不重试**，先对齐两边契约 |
+| `monitor_evidence_unwired` | 503 | 监控触发 / 读面：证据账本未装配（M3b T10） | 装配问题，联系运维 |
+| `monitor_evidence_unreadable` | 500 | 监控读回：既有证据行的载荷读不出来（账本里的行坏了，M3b T10） | 告警；不得猜「它大概说了什么」，按数据完整性问题处理 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -592,8 +599,8 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 52 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6、M3a T2 的双跑控制面 8）。
-- **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-authenticated"`（2026-12-08 由 `all-endpoints-service` 改名：五维监控的读面允许 viewer / 写面允许 trader·admin，`/api/*` 仍**全部要凭证**）与策略表（`/api/*` 全部 **54** 条路由；除监控两条外 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6、M3a T2 的双跑控制面 8、**M3b T10 的监控 2**）。
+- **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓（**例外**：M3b T10 的监控两条，读写面允许 trader / admin，读面再加 viewer）。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：
   1. **有 `JWT_SECRET`** → 全闸；
@@ -776,3 +783,42 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 **边界**：不重算 core 指标、不建第二本账（`run_evidence(kind=dual_run_diff)` 的证据本体归 core T3 写，本仓只记日账）；不写 `risk.*`；M3b / M3c 的调度与触发不在本组端点里。
 
 **装配边界**：八条路由只在双跑 store 装配时注册（`pgstore.Store.DualRun()` 恒装配，三张表随启动迁移建）；没有 runner 端口——两链的执行与逐日对比归 core T3。
+
+## 15. 五维监控：实际 vs 预期（V3 M3b T10，2026-12-08）
+
+> 形状归 **`tellurion-contracts/monitor`（`v0.30.0`）**：快照 `ActualVsExpected`、五维 / 三态词表与 `ParseActualVsExpected`（严格解码 + 两个派生指纹复算）全部调用契约实现；本仓**不重算指标**（快照由 core `POST /api/paper/actual-vs-expected` 计算，见 `tellurion:cmd/paperday/monitor.go`）。证据落在既有 `run.run_evidence`（`kind=actual_vs_expected`，主体 `subject_kind=definition` / `subject_id=definition_hash`），**不建第二张证据表、不存快照全量**。设计见 `tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §4.2 / §4.4 / §9.2 T10。
+
+| 方法 / 路径 | 用途 | 角色 | 状态码 |
+|---|---|---|---|
+| `POST /api/monitor/actual-vs-expected` | 立即触发一次快照并落一行证据（body `{spec, tolerance, period_start, period_end, report_ref?, report_hash?}`，全部严格解码） | trader / admin / service | 201 新建 / 200 幂等读回（`created:false`）/ 400 `invalid_params` / 502 `monitor_snapshot_mismatch`、`monitor_reporter_rejected` / 503 `monitor_reporter_unwired`、`monitor_reporter_unavailable`、`monitor_evidence_unwired` |
+| `GET /api/monitor/actual-vs-expected?definition_hash=&period_start=&period_end=` | 只读回既有证据摘要 | viewer / trader / admin / service | 200 / 400 `invalid_params` / 404 `monitor_snapshot_not_found` / 500 `monitor_evidence_unreadable` / 503 `monitor_evidence_unwired` |
+
+**请求（POST）**：`spec` = contracts `forwardpaper.Spec` 原文（`Validate` + 指纹自查）；`tolerance` = contracts `dualrun.Tolerance` **内联**（v1 控制面没有容差表存储，配置直接内联契约对象，含 `content_hash`）；`period_start` / `period_end` 是规范 `YYYY-MM-DD` 闭区间（不得反向）；`report_ref` / `report_hash` 可选且**同生共死**（analytics 报告坐标，本仓只透传，不校验报告内容）。
+
+**响应（POST）**：
+```json
+{
+  "created": true,
+  "evidence_id": "…",
+  "payload_hash": "…64 hex…",
+  "snapshot": { "…contracts monitor.ActualVsExpected 全量…": "仅在本次真的算出新快照时出现" },
+  "evidence": {
+    "snapshot_id": "…32 hex…", "content_hash": "…64 hex…", "definition_hash": "…64 hex…",
+    "period_start": "2026-12-01", "period_end": "2026-12-05",
+    "coverage": "complete|incomplete|unavailable",
+    "dimensions": [{"name": "exposure", "status": "present|absent|unavailable"}, "…共 5 条，按 name 升序…"],
+    "reason": "coverage=unavailable 时必填（缺输入必须说明为什么）",
+    "report_ref": "analytics://…", "report_hash": "…64 hex…"
+  }
+}
+```
+
+**幂等（写死，不靠 tick 频率）**：键 = `(definition_hash, period_start, period_end)`。重复 `Report` / 重复 tick / 重启 / 多副本 ⇒ 先查既有行，命中即返回既有证据（`created:false`、**不调 core、不写第二行**）；键里**没有时钟、没有随机数**。并发首写（两个请求同时都没看到行）是已知边界——治它要另立「证据唯一索引」，本单不建表。
+
+**GET 响应**：`{evidence_id, created_at, payload_hash, evidence:{…同上摘要…}}`。没有行 ⇒ 404 `monitor_snapshot_not_found`（**不是**「没有差异」）。
+
+**三态不折叠（硬判据）**：core 5xx / 传输错误 ⇒ 503 且**一行证据都不写**（读不到 ≠ 看过且没问题）；core 回 200 且 `coverage=unavailable` ⇒ **照实入账**（那是合法快照，`reason` 必填）。
+
+**调度触发（不在 HTTP 面）**：`-monitor-schedule-file`（`MONITOR_SCHEDULE_FILE`）+ `-monitor-tick`（默认 1m）装配 `internal/monitor.Scheduler`，配置是 JSON 数组（`name` / `definition_hash` / `paper_id` / `spec` / `tolerance` / `window`（`daily` 或 `explicit` + `start`/`end`）/ `interval_seconds` / `enabled`）。默认关闭（不配文件即不启动）；配了文件但 `CORE_PAPER_URL` 空 ⇒ **拒绝启动**。
+
+**边界**：不算指标、不判容差、不做归因、不调 analytics（报告坐标只透传）；不做任何状态迁移（不碰 `dual_run_specs.state`、不写 promotion、不写 `authority_switches`）；`revalidation_trigger` 属 M3c，未进词表。

@@ -471,7 +471,7 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
   - `internal/queue/evidence.go` + `evidence_memory.go` + `internal/pgstore/evidence.go`：`run.run_evidence` 的 port 与两个实现（只追加，原文按字节存）。
 - **两个写面**：`POST /api/runs/replays` 写 `kind=replay`；`POST /api/runs/jobs/{id}/correlation-evidence` 写 `kind=correlation`（上游失败 ⇒ 502 + 上游错误码，**不写证据**、不落「默认通过」）；读面 `GET /api/runs/{id}/evidence` 按 `run_id` 取回原文。
 - **失败留痕**：每次相关性调用失败（传输层 / 非 2xx / 缺 `method_version`）都往 `run.evidence_attempts` 追加一行（`status=failed` + 本仓错误码 + 上游码 + 调用坐标），502 报文带 `attempt_id`，读面 `GET /api/runs/{id}/evidence-attempts`。门禁三态互斥：证据非空 = 做成了；尝试非空 = 做了但失败；皆空 = 没做。**证据表保持纯净**（只有上游返回的行），理由见 ADR 0002 的补记。
-- **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation, reuse, reuse_conflict, shadow, shadow_comparison, shadow_spec, oos, skill}`；主体 `subject_kind` / `subject_id` = `run` 或 `skill_job`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
+- **证据面**：`run.run_evidence`（只追加，`kind ∈ {replay, correlation, reuse, reuse_conflict, shadow, shadow_comparison, shadow_spec, oos, skill, batch_event_diff, investment_validation, technical_validation, dual_run_diff, actual_vs_expected}`；主体 `subject_kind` / `subject_id` = `run` / `skill_job` / `definition`），设计取向与代价见 [`adr/0002-replay-and-correlation-evidence.md`](adr/0002-replay-and-correlation-evidence.md)。
 - **边界重申**：是否「同一冻结输入逐位一致」、相关性 `pass` 是否意味着策略去留，都由调用方 / 门禁记录拿证据判断；本仓不比较结果、不下结论（`pass` 仅作为上游原始字段存证，代码里没有「pass → 采纳 / 淘汰」的分支）。
 
 ### 10.2 已落地：技能宿主执行（2026-12-01 第一切片，2026-12-04 收口，`I-V40.P3`）
@@ -484,6 +484,16 @@ Go 侧是 `queue.KernelOf`，PG 侧是 `claimSQL` 里 `jsonb_typeof(request_json
 - **装配 fail-closed**：`CORE_BACKTEST_URL` 为空 ⇒ 不注册任务面、不启动宿主、不做技能回收；配了 `-skill-schedule-file` 但无执行端 ⇒ 拒绝启动。非空 ⇒ 起 loop（`-skill-interval` / `-skill-lease` 可配），配了调度文件再起 `SkillScheduler`（`-skill-schedule-tick` / `-skill-schedule-max-pending` 可配）。
 - **幂等**：每次执行都带 `Idempotency-Key: skill-job:<job_id>`（core `c05784a` 的入口），重试撞上的是重放而不是新建；`Idempotent-Replay: true` 由宿主记日志。残余只在 core 同步腿的内存表跨重启时（ADR 0005「代价」）。
 - **已知代价**：告警只有进程日志（与主队列 `attempts_exhausted` 同处置：可查即告警面）；core 同步腿的幂等表为进程内存，重启后紧接着的那次重试仍可能建出第二个 run（识别面 = 行上 `attempts` + 告警，补齐归属 core）。
+
+### 10.5 已落地：V3 M3b 五维监控调度（2026-12-08，`ORCH-V3-M3B-MONITOR-SCHEDULE`）
+
+- **分层**：`internal/httpapi/monitor.go`（两条路由）→ `internal/monitor`（`Service` + `Scheduler` + 两个 port：`Reporter` 打 core 的只读端点、`EvidenceStore` 写既有 `run.run_evidence`）→ `internal/pgstore/evidence.go`（复用，不新增表）。
+- **不算指标**：五维快照由 core `POST /api/paper/actual-vs-expected` 计算（T8），本仓只搬运 + 用 `monitor.ParseActualVsExpected` 复核形状；证据只存摘要（两个派生指纹 + 五维状态 + `coverage` + 可选报告坐标），**不存快照全量**（D-7）。
+- **主体是策略定义**：`kind=actual_vs_expected` + `subject_kind=definition`（`subject_id=definition_hash`）、`run_id` 为空。库侧主体词表随之扩到 `{run, skill_job, definition}`，替换块与 kind 词表同一写法（先读约束定义、缺值才删 → 守卫 ADD）。
+- **幂等**：键 = `(definition_hash, period_start, period_end)`；重复 `Report` / 重复 tick / 重启都先查既有行，命中即返回 `created:false`，不调 core、不写第二行。并发首写是已知边界（要治它得另立证据唯一索引）。
+- **三态不折叠**：core 5xx / 传输失败 ⇒ 错误且**零证据**；`coverage=unavailable` 的 200 ⇒ 照实入账（`reason` 必填）。
+- **装配 fail-closed**：证据账本恒装配；`Reporter` 只在 `CORE_PAPER_URL` 非空时构造（否则 POST 503 `monitor_reporter_unwired`，GET 照常）。`-monitor-schedule-file`（`MONITOR_SCHEDULE_FILE`）默认关闭；配了文件但无 `CORE_PAPER_URL` ⇒ 拒绝启动。`-monitor-tick` 默认 1m（去重靠幂等键，不靠频率）。
+- **容差来源**：v1 控制面没有容差表存储，调度配置**内联**契约对象 `dualrun.Tolerance`（含 `content_hash`），启动期 `Validate` 复算；不凭空造第二本容差账。
 
 ### 10.4 已落地：V3 M0 协议化研究主账（2026-12-06）
 

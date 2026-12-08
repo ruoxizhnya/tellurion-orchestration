@@ -373,3 +373,29 @@ GET /api/evidence-bundles/{definition_hash}
 **fail-closed 点位**：runner 未装配（`CORE_PAPER_URL` 空）⇒ Start/RunDay 503；runner 上游 5xx/网络 ⇒ 503 `forward_paper_runner_unavailable`、4xx ⇒ 502 `forward_paper_runner_rejected`（均不落行）；FP store 未装配 ⇒ 六条路由不注册（不给假读面）。
 
 **不变量**：spec registered 后不可变（指纹即身份）；run 行只追加式 upsert（同日幂等）；停止条件只消费 runner 上报值；FP 与 Shadow 零交集；FP 状态机与 promotion 账本之间只有只读探针一条边。
+
+## 14. 五维监控：调度触发 → core 只读端点 → 证据摘要（V3 M3b T10，2026-12-08）
+
+> 上游：§13 的 FP 生命周期（被监控的 paper 就是 FP 的 `paper_id`）。形状归 `tellurion-contracts/monitor`（`ActualVsExpected` + `ParseActualVsExpected`，本仓不复制第二份）；**快照由 core 算**（`POST /api/paper/actual-vs-expected`，T8），本仓只搬运 + 入账。
+
+**主链路**：
+
+1. **触发**（两条路，同一个 `Service.Report`）：`-monitor-schedule-file` 的 `Scheduler.Tick`（窗口 = `daily` 当天 或 `explicit [start, end]`）或 `POST /api/monitor/actual-vs-expected` 立即触发一次。
+2. **查重**（幂等键 `(definition_hash, period_start, period_end)`）：按主体 `definition:<definition_hash>` 取回既有 `kind=actual_vs_expected` 证据，载荷周期匹配即命中 ⇒ 直接返回既有证据（`created:false`），**不调 core、不写第二行**。
+3. **校验 target**：`forwardpaper.Spec.Validate` → `dualrun.Tolerance.Validate` → 周期（`YYYY-MM-DD` 闭区间、不反向）→ 报告坐标（`report_ref` / `report_hash` 同生共死）。任一不过 ⇒ 400，不出网。
+4. **调 core**：`POST {CORE_PAPER_URL}/api/paper/actual-vs-expected`（body `{spec, tolerance, period_start, period_end}`）。5xx / 传输失败 ⇒ 503，**一行证据都不写**；4xx ⇒ 502（请求或口径要改）。
+5. **复核**：`monitor.ParseActualVsExpected`（未知字段拒、两个派生指纹必须等于复算值）+ 快照的 `definition_hash` / 周期必须等于本次 target，否则 502 `monitor_snapshot_mismatch`，不写。
+6. **入账**：把快照折成摘要（`snapshot_id` / `content_hash` / `definition_hash` / 周期 / `coverage` / 五维状态（按 name 升序，恰好 5 条）/ `reason`（`coverage=unavailable` 必填）/ 可选报告坐标）→ `queue.PrepareEvidence` 归一 + 按 kind 校验 → `SaveEvidence` 写 `run.run_evidence`（主体 `definition`，`run_id` 为空）。
+
+**三态（硬判据，不得折叠）**：
+
+| core 返回 | 本仓行为 | 读面看到 |
+|---|---|---|
+| 200 + `coverage ∈ {complete, incomplete}` | 照实入账 | 摘要（含五维状态） |
+| 200 + `coverage=unavailable` | **照实入账**（`reason` 汇总不可用维的原因） | 摘要，`coverage=unavailable` |
+| 5xx / 超时 / 连接失败 | 503 `monitor_reporter_unavailable`，**零行** | 无行（404），不是「没有差异」 |
+| 4xx | 502 `monitor_reporter_rejected`，**零行** | 无行（404） |
+
+**fail-closed 点位**：`CORE_PAPER_URL` 空 ⇒ `Reporter` 为 nil，POST 503 `monitor_reporter_unwired`（GET 照常读既有证据）；配了 `-monitor-schedule-file` 但无 `CORE_PAPER_URL` ⇒ **拒绝启动**（调度在跑却永远算不出快照，比不跑更糟）；配置任一条非法（spec / tolerance / 窗口 / identity 漂移）⇒ 拒绝启动；调度逐条失败**不中断其余配置**，但必须上报（`OnError` + 日志）并作为 `Tick` 返回值交给调用方。
+
+**不变量**：快照本体只在 core，证据表只存摘要（不写第二本账）；幂等键不含时钟 / 随机数；主体是策略定义而非某条 run；本链路**不做状态迁移**（不碰 `dual_run_specs.state`、不写 promotion / `authority_switches`）；不算指标、不判容差、不做归因。

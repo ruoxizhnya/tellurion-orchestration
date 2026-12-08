@@ -90,6 +90,13 @@ const (
 	// 主体是 `run.skill_jobs` 的一行，**不是** backtest run。七项坐标见
 	// validateSkillPayload。
 	EvidenceKindSkill EvidenceKind = "skill"
+	// EvidenceKindActualVsExpected 是五维「实际 vs 预期」快照的证据（V3 M3b T10）：
+	// 快照摘要（两个派生指纹 + 五维状态 + coverage）+ 可选 analytics 报告坐标。
+	//
+	// 主体是**策略定义**（`subject_kind=definition`）：快照按 `definition_hash` +
+	// 周期查，挂在某条 backtest run 上会伪造出一条不相干的主体关系。快照本体是
+	// core 的只读端点产物，本表只存摘要，不存第二本快照账（设计 D-7 / §4.4）。
+	EvidenceKindActualVsExpected EvidenceKind = "actual_vs_expected"
 )
 
 // 证据主体类型。加这两维之前，主体只能由 `run_id` 表达（隐含 = run）；
@@ -100,6 +107,10 @@ const (
 	// SubjectKindSkillJob 是技能行：`subject_id` 是 `run.skill_jobs.id`，
 	// 且该行**不得**带 `run_id`（不许把技能证据挂到一个回测 run 上）。
 	SubjectKindSkillJob = "skill_job"
+	// SubjectKindDefinition 是策略定义：`subject_id` 是 `definition_hash`，
+	// 且该行**不得**带 `run_id`（五维快照按定义 + 周期查，不挂在某条 run 上）。
+	// 今天只有 `kind=actual_vs_expected` 用它。
+	SubjectKindDefinition = "definition"
 )
 
 // EvidenceRecord 是 `run.run_evidence` 的一行。
@@ -228,9 +239,13 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 
 	if kind == "" && id == "" {
 		// 旧写法：主体就是 run。技能证据不接受这条捷径——它没有 run_id 可填，
-		// 缺主体就只能是一条无主证据。
-		if rec.Kind == EvidenceKindSkill {
+		// 缺主体就只能是一条无主证据。五维快照同理：它的主体是策略定义。
+		switch rec.Kind {
+		case EvidenceKindSkill:
 			return fmt.Errorf("%w: skill evidence requires subject_kind=%q and subject_id", ErrInvalidInput, SubjectKindSkillJob)
+		case EvidenceKindActualVsExpected:
+			return fmt.Errorf("%w: %s evidence requires subject_kind=%q and subject_id (= definition_hash)",
+				ErrInvalidInput, rec.Kind, SubjectKindDefinition)
 		}
 		if runID == "" {
 			return fmt.Errorf("%w: run_id is required", ErrInvalidInput)
@@ -248,6 +263,9 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 		if rec.Kind == EvidenceKindSkill {
 			return fmt.Errorf("%w: kind %q requires subject_kind=%q, got %q", ErrInvalidInput, rec.Kind, SubjectKindSkillJob, kind)
 		}
+		if rec.Kind == EvidenceKindActualVsExpected {
+			return fmt.Errorf("%w: kind %q requires subject_kind=%q, got %q", ErrInvalidInput, rec.Kind, SubjectKindDefinition, kind)
+		}
 		if runID == "" {
 			runID = id
 		}
@@ -261,6 +279,15 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 		}
 		if runID != "" {
 			return fmt.Errorf("%w: skill evidence must not carry run_id %q (its subject is skill_job, not a backtest run)",
+				ErrInvalidInput, runID)
+		}
+		rec.SubjectKind, rec.SubjectID, rec.RunID = kind, id, ""
+	case SubjectKindDefinition:
+		if rec.Kind != EvidenceKindActualVsExpected {
+			return fmt.Errorf("%w: subject_kind %q requires kind=%q, got %q", ErrInvalidInput, kind, EvidenceKindActualVsExpected, rec.Kind)
+		}
+		if runID != "" {
+			return fmt.Errorf("%w: definition-subject evidence must not carry run_id %q (its subject is a strategy definition)",
 				ErrInvalidInput, runID)
 		}
 		rec.SubjectKind, rec.SubjectID, rec.RunID = kind, id, ""
@@ -297,6 +324,8 @@ func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage
 		return validateTechnicalValidationPayload(rec.Payload)
 	case EvidenceKindSkill:
 		return validateSkillPayload(obj)
+	case EvidenceKindActualVsExpected:
+		return validateActualVsExpectedPayload(rec.SubjectID, obj)
 	default:
 		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, rec.Kind)
 	}

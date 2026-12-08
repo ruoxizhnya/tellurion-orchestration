@@ -19,6 +19,7 @@ import (
 	"tellurion-orchestration/internal/dualrun"
 	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/forwardpaper"
+	"tellurion-orchestration/internal/monitor"
 	"tellurion-orchestration/internal/parents"
 	"tellurion-orchestration/internal/plan"
 	"tellurion-orchestration/internal/promotion"
@@ -77,7 +78,9 @@ type Server struct {
 	// dr 在 New 收尾构造（装配项齐才建，不建半截）。
 	drStore dualrun.Store
 	dr      *dualrun.Service
-	mux     *http.ServeMux
+	// V3 M3b T10：五维监控服务（svc 为 nil 时两条 monitor 路由不注册）。
+	monitorSvc *monitor.Service
+	mux        *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -277,6 +280,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.drStore != nil {
 		s.dr = dualrun.New(s.drStore)
 		s.registerDualRunRoutes()
+	}
+	// V3 M3b T10：五维监控两条路由（触发 + 回读）。调度触发在进程装配层，
+	// 不在 HTTP 面里；端点本身不重算指标（core 只读端点算，设计 D-4）。
+	if s.monitorSvc != nil {
+		s.registerMonitorRoutes()
 	}
 	// V3 M0-01：协议主账的 service。submitter 复用父作业 service（切窗 / 窗锁都在
 	// 那里，本包不复制），parents / evidence / trades 复用已有装配项；任一项缺失时
@@ -754,6 +762,24 @@ func classify(err error) (int, string) {
 	case errors.Is(err, dualrun.ErrInvalidTransition):
 		return http.StatusConflict, "invalid_transition"
 	case errors.Is(err, dualrun.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
+	// V3 M3b T10：五维监控的具名错误（词表见 docs/api-schema.md §15）。
+	// 顺序在通用兜底之前：这些哨兵是对外承诺的 code。
+	case errors.Is(err, monitor.ErrSnapshotNotFound):
+		return http.StatusNotFound, "monitor_snapshot_not_found"
+	case errors.Is(err, monitor.ErrReporterUnwired):
+		return http.StatusServiceUnavailable, "monitor_reporter_unwired"
+	case errors.Is(err, monitor.ErrReporterUnavailable):
+		return http.StatusServiceUnavailable, "monitor_reporter_unavailable"
+	case errors.Is(err, monitor.ErrReporterRejected):
+		return http.StatusBadGateway, "monitor_reporter_rejected"
+	case errors.Is(err, monitor.ErrSnapshotMismatch):
+		return http.StatusBadGateway, "monitor_snapshot_mismatch"
+	case errors.Is(err, monitor.ErrEvidenceUnwired):
+		return http.StatusServiceUnavailable, "monitor_evidence_unwired"
+	case errors.Is(err, monitor.ErrEvidenceUnreadable):
+		return http.StatusInternalServerError, "monitor_evidence_unreadable"
+	case errors.Is(err, monitor.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, promotion.ErrConflict):
 		// 同 review_id / transition_hash 不同载荷：与队列幂等键同一档语义。

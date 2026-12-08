@@ -17,6 +17,7 @@ import (
 
 	"tellurion-orchestration/internal/dualrun"
 	"tellurion-orchestration/internal/forwardpaper"
+	"tellurion-orchestration/internal/monitor"
 	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
@@ -230,6 +231,14 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/dual-runs/x/switches", "POST /api/dual-runs/{id}/switches"},
 		{http.MethodGet, "/api/dual-runs/x", "GET /api/dual-runs/{id}"},
 		{http.MethodGet, "/api/dual-runs/x/chains/candidate", "GET /api/dual-runs/{id}/chains/{role}"},
+		// V3 M3b T10：五维监控两条。
+		{http.MethodPost, "/api/monitor/actual-vs-expected", "POST /api/monitor/actual-vs-expected"},
+		{http.MethodGet, "/api/monitor/actual-vs-expected", "GET /api/monitor/actual-vs-expected"},
+	}
+	// 角色白名单：默认全部 service（本仓历史口径）；个别路由按任务单另有白名单。
+	roleOverrides := map[string][]string{
+		"POST /api/monitor/actual-vs-expected": {"trader", "admin", "service"},
+		"GET /api/monitor/actual-vs-expected":  {"viewer", "trader", "admin", "service"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -245,6 +254,8 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithPromotionLedger(promotion.NewMemoryStore(promotion.MemoryOptions{Now: clock})),
 		WithForwardPaper(forwardpaper.NewMemoryStore(), nil),
 		WithDualRun(dualrun.NewMemoryStore()),
+		// V3 M3b T10：只装读面（reporter 留 nil），用来对拍两条监控路由的门禁。
+		WithMonitor(monitor.New(monitor.Deps{Evidence: monitor.NewMemoryEvidence(monitor.MemoryOptions{Now: clock})})),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),
@@ -266,8 +277,17 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		if !ok {
 			t.Fatalf("route %q has no policy entry", key)
 		}
-		if len(rule.Roles) != 1 || rule.Roles[0] != auth.ServiceRole {
-			t.Fatalf("%s roles = %v, want [service]", key, rule.Roles)
+		wantRoles := roleOverrides[key]
+		if len(wantRoles) == 0 {
+			wantRoles = []string{auth.ServiceRole}
+		}
+		if len(rule.Roles) != len(wantRoles) {
+			t.Fatalf("%s roles = %v, want %v", key, rule.Roles, wantRoles)
+		}
+		for i, role := range wantRoles {
+			if rule.Roles[i] != role {
+				t.Fatalf("%s roles = %v, want %v", key, rule.Roles, wantRoles)
+			}
 		}
 
 		req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(`{}`))
@@ -277,8 +297,8 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 			t.Fatalf("%s without token = %d, want 401 (gate not applied)", key, rec.Code)
 		}
 	}
-	if AuthStatus != "all-endpoints-service" {
-		t.Fatalf("AuthStatus = %q, want all-endpoints-service", AuthStatus)
+	if AuthStatus != "all-endpoints-authenticated" {
+		t.Fatalf("AuthStatus = %q, want all-endpoints-authenticated", AuthStatus)
 	}
 }
 
