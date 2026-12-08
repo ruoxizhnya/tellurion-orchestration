@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"tellurion-orchestration/internal/dualrun"
 	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/parents"
@@ -72,7 +73,11 @@ type Server struct {
 	fpStore  forwardpaper.Store
 	fpRunner forwardpaper.Runner
 	fp       *forwardpaper.Service
-	mux      *http.ServeMux
+	// V3 M3a T2：双跑控制面（store 为 nil 时八条 dual-runs 路由不注册）。
+	// dr 在 New 收尾构造（装配项齐才建，不建半截）。
+	drStore dualrun.Store
+	dr      *dualrun.Service
+	mux     *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -266,6 +271,12 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	if s.fpStore != nil {
 		s.fp = forwardpaper.New(forwardpaper.Deps{Store: s.fpStore, Runner: s.fpRunner})
 		s.registerForwardPaperRoutes()
+	}
+	// V3 M3a T2：双跑控制面 service。store 装配才建；没有 runner 端口——两链的执行
+	// 与对比本体归 core T3，本仓只收日账与判状态（设计 D-1）。
+	if s.drStore != nil {
+		s.dr = dualrun.New(s.drStore)
+		s.registerDualRunRoutes()
 	}
 	// V3 M0-01：协议主账的 service。submitter 复用父作业 service（切窗 / 窗锁都在
 	// 那里，本包不复制），parents / evidence / trades 复用已有装配项；任一项缺失时
@@ -715,6 +726,34 @@ func classify(err error) (int, string) {
 	case errors.Is(err, forwardpaper.ErrInvalidTransition):
 		return http.StatusConflict, "invalid_transition"
 	case errors.Is(err, forwardpaper.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
+	// V3 M3a T2：双跑控制面的具名错误（词表见 docs/api-schema.md §14）。
+	// 顺序在通用兜底之前：这些哨兵是对外承诺的 code。
+	case errors.Is(err, dualrun.ErrAgentCannotApprove):
+		return http.StatusBadRequest, "agent_cannot_approve"
+	case errors.Is(err, dualrun.ErrSpecNotFound):
+		return http.StatusNotFound, "dual_run_not_found"
+	case errors.Is(err, dualrun.ErrSpecConflict):
+		return http.StatusConflict, "dual_run_spec_conflict"
+	case errors.Is(err, dualrun.ErrNotRunning):
+		return http.StatusConflict, "dual_run_not_running"
+	case errors.Is(err, dualrun.ErrDayOutOfWindow):
+		return http.StatusConflict, "day_outside_window"
+	case errors.Is(err, dualrun.ErrDayLedgerIncomplete):
+		return http.StatusConflict, "day_ledger_incomplete"
+	case errors.Is(err, dualrun.ErrDualRunNotCompleted):
+		return http.StatusConflict, "dual_run_not_completed"
+	case errors.Is(err, dualrun.ErrConclusionNotAdmissible):
+		return http.StatusConflict, "conclusion_not_admissible"
+	case errors.Is(err, dualrun.ErrAuthorityMismatch):
+		return http.StatusConflict, "authority_mismatch"
+	case errors.Is(err, dualrun.ErrSwitchAlreadyRecorded):
+		return http.StatusConflict, "switch_already_recorded"
+	case errors.Is(err, dualrun.ErrSwitchConflict):
+		return http.StatusConflict, "switch_conflict"
+	case errors.Is(err, dualrun.ErrInvalidTransition):
+		return http.StatusConflict, "invalid_transition"
+	case errors.Is(err, dualrun.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, promotion.ErrConflict):
 		// 同 review_id / transition_hash 不同载荷：与队列幂等键同一档语义。

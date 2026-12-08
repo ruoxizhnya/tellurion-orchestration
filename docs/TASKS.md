@@ -42,9 +42,20 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 
 > 来源：`tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §4 / §7 / §8 / §9（T2 / T10 / T13 编排腿）；用户 2026-12-08 授权 M3（D-1 控制面归本仓、D-7 不扩 bundle v1）。三单可分别收口，但段门按 M3a → M3b → M3c 顺序。
 
-##### `ORCH-V3-M3A-DUAL-RUN-CONTROL` ｜ 双跑控制面与权威切换记录 [P0] ⬜
+##### `ORCH-V3-M3A-DUAL-RUN-CONTROL` ｜ 双跑控制面与权威切换记录 [P0] ✅
 
 - **① 目标**：新增双跑控制面（spec / 日账 / 权威切换记录）与读面，候选链输出与权威链读面隔离；切换只写记录，不自动执行（设计 §4.1、§7、§8.1–8.2）。
+- **已落（2026-12-08，单提交）**：
+  - 契约 pin `tellurion-contracts` → **`v0.29.0`**（`dualrun` 形状 T1 冻结版；无 `replace` / 无 `go.work`）。
+  - DDL（`internal/queue/ddl.go`）：`run.dual_run_specs`（PK `dual_run_id` + `spec_json` + `spec_hash` UNIQUE + 物化五态 `state` / `state_reason`，**spec 字段只追加**）、`run.dual_run_days`（PK `(dual_run_id, trading_day)` = 同日幂等键；两链分列）+ 索引、`run.authority_switches`（append-only；库侧三条 CHECK：`from <> to` / `rollback_to = from_freeze_id` / `approver NOT LIKE 'agent:%'`）+ 两条索引。`run_evidence` 词表**只加** `dual_run_diff`（`actual_vs_expected` / `revalidation_trigger` 留给 M3b / M3c，见 ③ 的口径收窄）；`ddl_test.go` 白名单断言同批加宽。
+  - 新包 `internal/dualrun`（service + `Store` 接口 + 内存实现 + 11 个具名错误）；`internal/pgstore/dualrun.go`（`DualRun`）与 `internal/httpapi/dualrun.go`（八条路由，全部 `service` 角色，已进 `policy.go` 与 `g2_test.go` 的路由普查）；`cmd/orchestrationservice` 恒装配（`store.DualRun()`）。
+  - 状态机：`registered → running → completed`；候选链当日 `failed` ⇒ `stopped(candidate_failed: day=… reason=…)`，**旧链日账与读面不改不删**；旧链当日非 ok ⇒ `aborted(authority_unavailable: …)`；人工 ⇒ `aborted(manual: …)`，reason 必填。`stopped` 后不再收日账。
+  - 读面隔离：`GET /api/dual-runs/{id}` 只含 `authority_chain`；`GET /api/dual-runs/{id}/chains/candidate` 逐行 `authority:"candidate"`。
+  - 切换准入（`SubmitSwitch`，写完之后**什么都不触发**）：人类批准人（`agent:` 拒）、spec `completed`、`from` = 当前权威 / `to` = 本轮候选 / `from_freeze_id` = 旧链冻结点、最后一日结论 ∈ {`consistent`, `inconsistent_attributed`}、该双跑尚无裁决。
+  - 用例：`internal/dualrun/service_test.go`（注册校验 / 同日幂等 / 候选失败隔离 / 读面隔离 / `TestDualRunCompletionDoesNotSwitch` / `TestAuthoritySwitchRequiresHumanApproval` / `TestCandidateFailureDoesNotAffectAuthority` / 越窗与窗口未走完 / abort 守卫 / spec 冲突）、`internal/httpapi/dualrun_test.go`（4 条 wire 面）、`internal/pgstore/dualrun_test.go`（真库：往返 / 幂等 / CAS / 库侧约束 / 迁移幂等）。
+  - 破坏验证 3 条（独立 worktree）：候选混入权威读面 → 隔离用例红；双跑完成自动写 switch → `TestDualRunCompletionDoesNotSwitch` 红；去掉 `ON CONFLICT`/幂等读回 → 幂等用例红；三条均还原后复绿。
+- **⚠️ 已知边界（如实登记）**：`complete` 目前只判「日账非空 + 最后一行 = `window_end` + 无越窗行」，**不判窗口内逐日缺口**——缺口检测依赖交易日历（owner = data 仓 `GET /api/v1/trading/calendar`），本单未接；重开条件 = 双跑 worker（core T3）落地时接日历，一并补「窗口内每个交易日都有行」的判据。
+- **口径收窄（相对 ③ 原文）**：本单只加 `dual_run_diff` 一个 kind；`actual_vs_expected` / `revalidation_trigger` 属 M3b / M3c 的写入面，提前进词表会让存量库在重放时把中间态当成最终形态（见 `ddl.go` 注释）。
 - **② 上下文**：M2 已有 `internal/forwardpaper`（`run.forward_paper_specs` / `forward_paper_runs`）与 `run.run_evidence`（`internal/queue/ddl.go:190`，kind 白名单在 `:264` 起）；DDL 唯一入口 `internal/queue/ddl.go`；候选链执行归 core（`cmd/paperday`）。
 - **③ 要求**：① 追加幂等 DDL：`run.dual_run_specs`（`dual_run_id` 主键，`spec_json + spec_hash`）、`run.dual_run_days`（`(dual_run_id, trading_day)` 主键，append-only，重复触发幂等返回既有行）、`run.authority_switches`（append-only）；② `run_evidence` kind 白名单加 `dual_run_diff` / `actual_vs_expected` / `revalidation_trigger`（同批改 `internal/queue/ddl_test.go`）；③ 路由与服务：注册 / 启动 / 日账上报 / 读面 / switch 提交；`switch` 需人类批准、校验 `dual_run_id` 已完成且结论为 `consistent` 或 `inconsistent_attributed`、`rollback_to == from_freeze_id`；④ 候选链失败只标 `stopped(candidate_failed)`，旧链读面不受影响；⑤ 默认读面只读权威链，候选输出必须标 `authority=candidate`。
 - **④ 约束与非目标**：不重算 core 指标；不建第二本账（日账只追加）；双跑完成事件**不得**写 switch（D-2）；不自动改策略状态；不写 `risk.*`。

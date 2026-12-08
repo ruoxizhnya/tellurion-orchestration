@@ -261,6 +261,13 @@ var migrations = []string{
 	// **2026-12-07 补 `batch_event_diff` / `investment_validation` / `technical_validation`
 	// （V3 M2 T2）**：同一条守卫、同一张表；负载是三份策略级报告证据。判据列表一并加宽，
 	// 否则存量 9 值库永远升不上来（同 V-25.P2 的盲区）。
+	//
+	// **2026-12-08 补 `dual_run_diff`（V3 M3a T2，设计 D-7）**：双跑日结论的载荷核心是
+	// contracts `dualrun.DiffConclusion`（T1 冻结）。本单只加宽词表、**不写这张表**：
+	// 落账的生产者是 core T3（跑两链、逐日对比在那边），orchestration 侧另开
+	// `run.dual_run_days` 记日账。`actual_vs_expected` / `revalidation_trigger` 留给
+	// M3b / M3c —— 这一版不许先写进去：词表只能往**最终形态**加，留中间态会让存量库
+	// 在重放时把已有的更宽行判成违约。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
 	// 第一步：存量库若还带着更窄的词表，把它删掉（只在「不是最终词表」时动作，
 	// 终态库零动作，避免每次启动都全表校验）。
@@ -281,6 +288,7 @@ var migrations = []string{
 				AND position('batch_event_diff' in have) > 0
 				AND position('investment_validation' in have) > 0
 				AND position('technical_validation' in have) > 0
+				AND position('dual_run_diff' in have) > 0
 		   ) THEN
 			-- 更窄的词表收不进新 kind，所以库里不可能存在「超出最终词表」的行，
 			-- 换成更宽的一版不会因存量行而失败（这正是先前只 ADD 不换的盲区）。
@@ -296,7 +304,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
-				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation'));
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff'));
 		END IF;
 	END $$`,
 
@@ -747,6 +755,105 @@ var migrations = []string{
 		created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
 		PRIMARY KEY (paper_id, trading_day)
 	)`,
+
+	// ── 2026-12-08 V3.0 M3a T2：双跑控制面（三张表）━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+	//
+	// 设计：`tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §3 D-1 / D-2 /
+	// D-7、§4.1 字段级契约、§7 存储与 owner、§8.1 状态机、§8.2 切换准入。
+	//
+	// 纪律（三条，缺一即越界）：
+	//   1. **不做第二本账、不重算指标**：spec / 日账两链 / 结论全部是调用方（core T3）
+	//      上报的载荷，本仓只落账与判状态；身份（`spec_hash` / `day_hash` /
+	//      `switch_hash`）由 contracts `dualrun` 派生（域标签见设计 §5），本仓不复算
+	//      第二套指纹。
+	//   2. **单一权威**：切换前旧链（当前权威 `frozen_champion` / ForwardPaper）唯一
+	//      权威；候选链只产对照证据，**不自动替换**。`run.authority_switches` 是一条
+	//      人类裁决记录，不是状态机——没有任何 `to`/触发条件列。
+	//   3. **只追加**：`dual_run_specs` 的 spec 字段一经 registered 不可改（改 = 新
+	//      `dual_run_id`）；`dual_run_days` 同 `(dual_run_id, trading_day)` 幂等读回、
+	//      已有行永不覆盖；`authority_switches` 没有任何 UPDATE / DELETE 代码路径。
+	//
+	// **施工单列清单之外的追加列**（与 M2 T7 的 `forward_paper_specs.state` 同一条
+	// 先例）：`state` / `state_reason` 是**物化的运行态**，不是审计流水——§8.1 的
+	// 状态机（registered → running → completed / stopped / aborted）必须能被读面直接
+	// 回答，且 stopped / aborted 的原因必须落库（只活在进程日志里的原因不是证据）。
+	// spec 内容本身仍只追加：状态列之外没有任何列被回写。
+	//
+	// `spec_json` 用 JSONB 只作查询面：**读路径不复算 `spec_hash`**，指纹以列为准。
+	// 这与 `backtest_jobs.request_canonical` 的教训并不矛盾——那边要复算，所以另存
+	// 字节锚点；这边契约在写入时已校验过指纹，读面只回放调用方给的 hash。
+	`CREATE TABLE IF NOT EXISTS run.dual_run_specs (
+		dual_run_id   CHAR(32) PRIMARY KEY,
+		spec_json     JSONB NOT NULL,
+		spec_hash     CHAR(64) NOT NULL UNIQUE,
+		registered_by TEXT NOT NULL,
+		registered_at TIMESTAMPTZ NOT NULL,
+		state         TEXT NOT NULL DEFAULT 'registered'
+		              CHECK (state IN ('registered','running','completed','stopped','aborted')),
+		state_reason  TEXT,
+		created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`,
+
+	// 日账：一行 = 一个交易日两条链各自的当日事实 + 当日差异结论。
+	//
+	// 两链分列（`candidate_json` / `authority_json`）而不是合成一列：读面要能
+	// **只**回权威链（候选链输出必须自带 `authority=candidate` 标注，见设计 D-1），
+	// 合成一列会让「取出候选链」变成解析动作，而解析动作在读面里就是越界的机会。
+	//
+	// `day_hash` 由 `dualrun.DailyRecord.ComputeHash` 派生（域标签
+	// `tellurion.dualrun.daily/v1`）。读面同样不复算它：JSONB 会规范化数字文本
+	// （`1e-05` 读回 `0.00001`），拿读回的 JSONB 复算 hash 会把同一行判成两行。
+	//
+	// 主键即幂等键：同日重复上报读回既有行（`ON CONFLICT DO NOTHING` + 读回），
+	// 不追加、不覆盖——当日那两行是当时的观测，不是可刷新的缓存。
+	`CREATE TABLE IF NOT EXISTS run.dual_run_days (
+		dual_run_id    CHAR(32) NOT NULL REFERENCES run.dual_run_specs (dual_run_id),
+		trading_day    DATE NOT NULL,
+		candidate_json JSONB NOT NULL,
+		authority_json JSONB NOT NULL,
+		diff_json      JSONB NOT NULL,
+		day_hash       CHAR(64) NOT NULL,
+		created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+		PRIMARY KEY (dual_run_id, trading_day)
+	)`,
+
+	// 权威切换：append-only 的单行事实（§4.1 AuthoritySwitch / §8.2）。
+	//
+	// 三条准入判据在库侧也封闭一次（Go 侧校验不能代替库侧约束，否则手写库的记录
+	// 会绕过门禁）：
+	//   - `from <> to`：原地不动不是一次切换；
+	//   - `rollback_to = from_freeze_id`：回退锚点只能是旧链的冻结点（落到别的冻结上
+	//     等于把旧链换掉，那不是回退）；
+	//   - `approver` 不得是 `agent:` 身份：agent 只能提出 / 挑战，不得批准。
+	//
+	// 「双跑必须 completed 且结论为 consistent / inconsistent_attributed」「from 必须
+	// 是当前权威」「to 必须是候选」是**状态相关**的判据，落在服务层（§8.2），库侧
+	// 表达不了「此刻的权威是谁」。
+	`CREATE TABLE IF NOT EXISTS run.authority_switches (
+		switch_id             CHAR(32) PRIMARY KEY,
+		from_definition_hash  CHAR(64) NOT NULL,
+		to_definition_hash    CHAR(64) NOT NULL,
+		from_freeze_id        CHAR(32) NOT NULL,
+		dual_run_id           CHAR(32) NOT NULL REFERENCES run.dual_run_specs (dual_run_id),
+		diff_ref              TEXT NOT NULL,
+		diff_hash             CHAR(64) NOT NULL,
+		candidate_evidence_id CHAR(32) NOT NULL,
+		approver              TEXT NOT NULL,
+		decided_at            TIMESTAMPTZ NOT NULL,
+		rollback_to           CHAR(32) NOT NULL,
+		reason                TEXT NOT NULL,
+		switch_hash           CHAR(64) NOT NULL UNIQUE,
+		created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+		CHECK (from_definition_hash <> to_definition_hash),
+		CHECK (rollback_to = from_freeze_id),
+		CHECK (approver NOT LIKE 'agent:%')
+	)`,
+	// 按定义身份查「这份定义的权威是谁换进来的 / 谁被换掉」（审计与读面的驱动键）。
+	`CREATE INDEX IF NOT EXISTS authority_switches_definition_idx
+		ON run.authority_switches (from_definition_hash, decided_at DESC, switch_id DESC)`,
+	// 按双跑查切换记录（「这轮双跑是否已经产生过裁决」）。
+	`CREATE INDEX IF NOT EXISTS authority_switches_dual_run_idx
+		ON run.authority_switches (dual_run_id, created_at ASC, switch_id ASC)`,
 }
 
 // Migrations 返回 DDL 的副本：调用方只能按序执行，不能改切片的元素。

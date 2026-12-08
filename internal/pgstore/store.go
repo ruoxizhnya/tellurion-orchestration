@@ -68,7 +68,7 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 func (s *Store) Close() { s.pool.Close() }
 
 // Ready 校验持久层就绪（`/readyz` 的存储腿，SVC-ORCH-G4 ②）：池可连 +
-// run.* 八表已迁移。只查存在性，不查数据，也不代替 `/healthz` 的进程语义。
+// run.* 十九表已迁移。只查存在性，不查数据，也不代替 `/healthz` 的进程语义。
 func (s *Store) Ready(ctx context.Context) error {
 	if err := s.pool.Ping(ctx); err != nil {
 		return fmt.Errorf("pgstore: ping: %w", err)
@@ -80,6 +80,7 @@ func (s *Store) Ready(ctx context.Context) error {
 		"research_specs", "research_protocols", "research_trials",
 		"strategy_promotions", "promotion_reviews",
 		"forward_paper_specs", "forward_paper_runs",
+		"dual_run_specs", "dual_run_days", "authority_switches",
 	} {
 		var name *string
 		if err := s.pool.QueryRow(ctx, `SELECT to_regclass($1)::text`, "run."+table).Scan(&name); err != nil {

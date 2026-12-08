@@ -69,6 +69,17 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	"POST /api/forward-paper/{paper_id}/complete": {Roles: []string{"service"}},
 	"POST /api/forward-paper/{paper_id}/abort":    {Roles: []string{"service"}},
 	"GET /api/forward-paper/{paper_id}":           {Roles: []string{"service"}},
+	// V3 M3a T2：双跑控制面（预注册 / 启停 / 日账 / 读面 / 链读面 / 切换记录）。
+	// 全部 service 角色（生产者 = core 双跑 worker 与运维面；消费者 = 晋级门禁与审计）。
+	// 注意：切换记录是**人类裁决记录**，不是自动动作——`agent:` 批准人在报文层被拒。
+	"POST /api/dual-runs/specs":             {Roles: []string{"service"}},
+	"POST /api/dual-runs/{id}/start":        {Roles: []string{"service"}},
+	"POST /api/dual-runs/{id}/days":         {Roles: []string{"service"}},
+	"POST /api/dual-runs/{id}/complete":     {Roles: []string{"service"}},
+	"POST /api/dual-runs/{id}/abort":        {Roles: []string{"service"}},
+	"POST /api/dual-runs/{id}/switches":     {Roles: []string{"service"}},
+	"GET /api/dual-runs/{id}":               {Roles: []string{"service"}},
+	"GET /api/dual-runs/{id}/chains/{role}": {Roles: []string{"service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

@@ -529,6 +529,16 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 | `forward_paper_runner_unavailable` | 503 | FP run-day：runner 上游网络失败 / 5xx（不落行，M2 T7） | 退避重试；「跑失败」与「跑成功但无成交」可区分（失败日无行） |
 | `forward_paper_runner_rejected` | 502 | FP run-day：runner 上游 4xx / 响应不可解析（M2 T7） | 查 runner 侧日志；接线 / 口径问题，不是数据问题 |
 | `abort_reason_missing` | 400 | FP abort 缺 reason（「为什么中止」是审计事实，M2 T7） | 补 reason 重试 |
+| `dual_run_spec_conflict` | 409 | 双跑 spec 登记：同 `dual_run_id` 不同载荷，或同 `spec_hash` 不同 `dual_run_id`（spec 一经 registered 不可改，改 = 新 `dual_run_id`，M3a T2） | 换新 `dual_run_id` 重发；同一份预注册指纹只能有一个身份 |
+| `dual_run_not_found` | 404 | 双跑读面 / start / days / complete / abort / switches 查无此 `dual_run_id`（M3a T2） | 核对 id；先 `POST /api/dual-runs/specs` 注册 |
+| `dual_run_not_running` | 409 | 日账上报时双跑不在 running（含候选链失败后已 `stopped`：**停止只发生一次**，M3a T2） | 读当前态；`stopped` 后不再收日账，收尾走 complete / abort |
+| `day_outside_window` | 409 | 日账的 `trading_day` 不在预注册窗口 `[window_start, window_end]` 内（M3a T2） | 修 `trading_day`；越窗行会让「两链比的是同一段」不再成立 |
+| `day_ledger_incomplete` | 409 | complete 时没有日账 / 最后一行日账不到 `window_end`（窗口没走完，M3a T2） | 补齐到窗口末端再 complete；不得用「零件齐了」顶替「窗口跑完了」 |
+| `dual_run_not_completed` | 409 | 提交切换时双跑不是 `completed`（M3a T2） | 先走 complete；未完成的双跑产不出可复核结论 |
+| `conclusion_not_admissible` | 409 | 提交切换时最后一日结论不是 `consistent` / `inconsistent_attributed`（`inconclusive` / `unavailable`，M3a T2） | 补做当日或重跑双跑；容差内不等于批准，未归因的差异连候选都不算 |
+| `authority_mismatch` | 409 | 切换记录的 `from` / `to` / `from_freeze_id` 与 spec 上的当前权威 / 候选 / 旧链冻结点不一致（M3a T2） | 按 `GET /api/dual-runs/{id}` 的 spec 身份重发；from 必须是当前权威 |
+| `switch_already_recorded` | 409 | 该双跑已经产生过一条切换记录（一轮双跑只产一次裁决，M3a T2） | 不重试；再换一次权威是另一次双跑的结论 |
+| `switch_conflict` | 409 | 同 `switch_id` 不同 `switch_hash`（M3a T2） | 换 `switch_id`；同一身份不得承载两份裁决 |
 
 **限流（ORCH-RATELIMIT，2026-11-12）**：与 data / risk / analytics / strategy 同口径，按调用方身份的**令牌桶**（`internal/httpapi/limit.go`，进程内、不跨副本，不引新依赖）。
 
@@ -582,7 +592,7 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 
 ## 6. 鉴权现状（全量 R5，2026-11-09）
 
-- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 44 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6）。
+- **代码登记**：`internal/httpapi/policy.go` 的 `AuthStatus = "all-endpoints-service"` 与策略表（`/api/*` 全部 52 条路由 → `service` 角色；含 2026-12-01 新增的网格 1 / 影子 1 / 技能 3、2026-12-06 起的协议主账 7、M2 T2 的报告证据 3 + bundle 读面 1、M2 T3 的晋级账本 3、M2 T7 的 FP 控制面 6、M3a T2 的双跑控制面 8）。
 - **全量 R5（2026-11-09，`SVC-ORCH-G1`）**：每一条 `/api/*` 路由都过 `requireAuth`——未装配鉴权 → 503 `auth_unavailable`，无凭证 → 401，角色不足 → 403。公开面只有进程入口的 `/healthz`（进程活着）与 `/readyz`（装配齐）。`service` 是**服务间**角色：core worker（领取 / 续租 / 上报 / artifact）与 analytics（父作业提交 / 查询）持同一档；真人今天走 core 入口，不直连本仓。
 - **wire 形状归 contracts（2026-11-09）**：claim / provenance / 父作业提交三类形状已统一为 `contracts/run`（`ClaimView` / `ProvenanceView` / `ParentSubmitRequest` 族），本仓与 core 不再各写一份；§1 的字段表仍是对外行为描述，形状的唯一 Go 实现在契约包。
 - **fail-closed 与三态（2026-11-12 收紧）**：受保护路由未装配 Authorizer → `503 auth_unavailable`；无凭证 → `401 unauthenticated`；非 service → `403 forbidden`。启动/运行分三态：
@@ -741,3 +751,28 @@ verified-by: `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK`（2026-12-07：新增 §10 
 **装配边界**：六条路由只在 FP store 装配时注册（`pgstore.Store.ForwardPaper()` 恒装配，两张表随启动迁移建）；runner 由 `CORE_PAPER_URL` 决定（未配 ⇒ Start/RunDay 503，读面照常可用）。strategy 定义读面（T2 留的 `DefinitionReader` 端口）由 `STRATEGY_SERVICE_URL` 接线（`internal/strategyclient` 打 T4 的 `GET /api/strategy-definitions/{strategy_id}?definition_hash=...`，200 且身份逐字相等才返回；否则 error ⇒ bundle 如实 unavailable，不降级 absent）；未配置 ⇒ bundle 如实 `definition_reader_unwired`。
 
 **FP 与 Shadow 分开**：这组端点不读也不写影子车道；`baseline_ref` 只是坐标，不触发任何对照执行。
+
+## 14. 双跑控制面（V3 M3a T2，2026-12-08）
+
+> 形状归 **`tellurion-contracts/dualrun`（`v0.29.0`）**：预注册 spec / 日账行 / 差异结论 / 权威切换的 wire 形状与三个指纹（`ComputeSpecHash`·域标签 `tellurion.dualrun.spec/v1`、`DailyRecord.ComputeHash`·`tellurion.dualrun.daily/v1`、`ComputeSwitchHash`·`tellurion.dualrun.authority_switch/v1`）、容差形状与 `Validate` 全部调用契约实现，本仓只做控制面。全部路由 `service` 角色。设计见 `tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §3 D-1 / §8.1 / §8.2。
+
+| 方法 / 路径 | 用途 | 状态码 |
+|---|---|---|
+| `POST /api/dual-runs/specs` | 登记一份预注册 spec（body = contracts `Spec`；严格解码，`spec_hash` 必须与复算值一致；服务端**不**替调用方补 hash） | 201 新建 / 200 幂等（同 id 同指纹）/ 400 `invalid_params`（形状 / 缺 `authority_freeze_id` / 缺 `tolerance_ref` / 未知字段 / hash 不自洽）/ 409 `dual_run_spec_conflict` |
+| `POST /api/dual-runs/{id}/start` | `registered → running`（body `{actor}`） | 200 `{dual_run_id, state:"running"}` / 400 `invalid_params` / 404 `dual_run_not_found` / 409 `invalid_transition` |
+| `POST /api/dual-runs/{id}/days` | 落一行日账（body = contracts `DailyRecord`；路径 id 必须与报文 `dual_run_id` 一致；**同日幂等**） | 201 新行（附 `day_hash` / `conclusion`）/ 200 幂等读回既有行（`created:false`）/ 400 `invalid_params` / 404 `dual_run_not_found` / 409 `dual_run_not_running`、`day_outside_window` |
+| `POST /api/dual-runs/{id}/complete` | `running → completed`（body `{actor}`；日账非空且最后一行到 `window_end`） | 200 `{dual_run_id, state:"completed"}` / 400 `invalid_params` / 404 / 409 `invalid_transition`、`day_ledger_incomplete` |
+| `POST /api/dual-runs/{id}/abort` | 任意非终态 → `aborted`（body `{actor, reason}`；reason 必填） | 200 `{dual_run_id, state:"aborted"}` / 400 `invalid_params` / 404 / 409 `invalid_transition` |
+| `GET /api/dual-runs/{id}` | 读面：spec + 当前态（含 `state_reason`）+ **权威链**日账 + 切换记录 | 200 / 404 `dual_run_not_found` |
+| `GET /api/dual-runs/{id}/chains/{role}` | 按角色读一条链（`authority` / `candidate`）；**候选链每一行都带 `authority:"candidate"`** | 200 / 400 `invalid_params`（角色不在两值内）/ 404 `dual_run_not_found` |
+| `POST /api/dual-runs/{id}/switches` | 提交一条权威切换记录（body = contracts `AuthoritySwitch`；路径 id 必须与报文一致） | 201 新建 / 200 幂等（同 `switch_id` 同指纹）/ 400 `invalid_params`、`agent_cannot_approve` / 404 / 409 `dual_run_not_completed`、`conclusion_not_admissible`、`authority_mismatch`、`switch_already_recorded`、`switch_conflict` |
+
+**状态机（读面直接回答，不猜）**：`registered → running → completed`；候选链当日失败 ⇒ `stopped`（`state_reason` 前缀 `candidate_failed`，点名哪一天与原因），**旧链日账与读面一个字不动**；旧链当日不可用 ⇒ `aborted`（前缀 `authority_unavailable`）；人工中止 ⇒ `aborted`（前缀 `manual`，必须写 reason）。`stopped` 之后不再收日账（停止只发生一次），`completed` / `aborted` 是历史事实不可再迁移。
+
+**读面隔离（设计 D-1 的硬判据）**：默认读面只有 `authority_chain`；候选链必须显式请求且逐行自带 `authority:"candidate"`——候选数据在形状上不存在「被当成权威读数」的路径。
+
+**切换 ≠ 自动动作**：`SubmitSwitch` 只追加一条记录，**不改双跑状态、不写 promotion 账本、不触发任何下游**（「双跑完成事件直接写 switch」是禁止项）。准入五条：人类批准人（`agent:` 前缀拒，库侧另有 `approver NOT LIKE 'agent:%'` 兜底）、spec 存在且 `completed`、`from` = 当前权威 / `to` = 本轮候选 / `from_freeze_id` = 旧链冻结点、最后一日结论 ∈ {`consistent`, `inconsistent_attributed`}、该双跑尚未有裁决。`rollback_to` 必须等于 `from_freeze_id`（契约 + 库侧双保险）。
+
+**边界**：不重算 core 指标、不建第二本账（`run_evidence(kind=dual_run_diff)` 的证据本体归 core T3 写，本仓只记日账）；不写 `risk.*`；M3b / M3c 的调度与触发不在本组端点里。
+
+**装配边界**：八条路由只在双跑 store 装配时注册（`pgstore.Store.DualRun()` 恒装配，三张表随启动迁移建）；没有 runner 端口——两链的执行与逐日对比归 core T3。

@@ -15,6 +15,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-kit/auth"
 
+	"tellurion-orchestration/internal/dualrun"
 	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
@@ -220,6 +221,15 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		{http.MethodPost, "/api/forward-paper/x/complete", "POST /api/forward-paper/{paper_id}/complete"},
 		{http.MethodPost, "/api/forward-paper/x/abort", "POST /api/forward-paper/{paper_id}/abort"},
 		{http.MethodGet, "/api/forward-paper/x", "GET /api/forward-paper/{paper_id}"},
+		// V3 M3a T2：双跑控制面八条。
+		{http.MethodPost, "/api/dual-runs/specs", "POST /api/dual-runs/specs"},
+		{http.MethodPost, "/api/dual-runs/x/start", "POST /api/dual-runs/{id}/start"},
+		{http.MethodPost, "/api/dual-runs/x/days", "POST /api/dual-runs/{id}/days"},
+		{http.MethodPost, "/api/dual-runs/x/complete", "POST /api/dual-runs/{id}/complete"},
+		{http.MethodPost, "/api/dual-runs/x/abort", "POST /api/dual-runs/{id}/abort"},
+		{http.MethodPost, "/api/dual-runs/x/switches", "POST /api/dual-runs/{id}/switches"},
+		{http.MethodGet, "/api/dual-runs/x", "GET /api/dual-runs/{id}"},
+		{http.MethodGet, "/api/dual-runs/x/chains/candidate", "GET /api/dual-runs/{id}/chains/{role}"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -234,6 +244,7 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithResearch(research.NewMemoryStore(), nil, nil),
 		WithPromotionLedger(promotion.NewMemoryStore(promotion.MemoryOptions{Now: clock})),
 		WithForwardPaper(forwardpaper.NewMemoryStore(), nil),
+		WithDualRun(dualrun.NewMemoryStore()),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),

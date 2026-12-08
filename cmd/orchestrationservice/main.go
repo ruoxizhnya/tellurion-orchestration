@@ -3,8 +3,8 @@
 // 今天它做的五件事：连库（DSN 空即拒绝启动）→ 启动迁移（queue.Migrations() 按序
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
 // 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 + research 7
-// + M2 T2 报告证据 3 + bundle 1 + 晋级账本 3 + M2 T7 FP 控制面 6
-// = 44 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
+// + M2 T2 报告证据 3 + bundle 1 + 晋级账本 3 + M2 T7 FP 控制面 6 + M3a T2 双跑控制面 8
+// = 52 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
 // → 技能宿主 loop + （可选）技能调度触发（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
@@ -18,7 +18,7 @@
 //     未配置 ⇒ FP 的 Start/RunDay 503 `forward_paper_runner_unwired`（fail-closed，
 //     不启动一个没人执行的 FP）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 44 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 52 条路由全部 service 角色；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -44,6 +44,7 @@ import (
 	"tellurion-orchestration/internal/corelock"
 	"tellurion-orchestration/internal/coreskill"
 	"tellurion-orchestration/internal/correlation"
+	"tellurion-orchestration/internal/dualrun"
 	"tellurion-orchestration/internal/evidencebundle"
 	"tellurion-orchestration/internal/forwardpaper"
 	"tellurion-orchestration/internal/httpapi"
@@ -93,6 +94,11 @@ type Deps struct {
 	// 503 `forward_paper_runner_unwired`（fail-closed，日循环本体归 core T8）。
 	FPStore  forwardpaper.Store
 	FPRunner forwardpaper.Runner
+
+	// V3 M3a T2：双跑控制面。三张表（dual_run_specs / dual_run_days /
+	// authority_switches）随启动迁移恒装配；没有 runner 端口——两链的执行与对比本体
+	// 归 core T3，本仓只收日账、判状态、记切换裁决。
+	DRStore dualrun.Store
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -111,6 +117,7 @@ var (
 	_ research.Store                  = (*pgstore.Research)(nil)
 	_ forwardpaper.Store              = (*pgstore.ForwardPaper)(nil)
 	_ forwardpaper.Runner             = (*forwardpaper.HTTPRunner)(nil)
+	_ dualrun.Store                   = (*pgstore.DualRun)(nil)
 	_ evidencebundle.DefinitionReader = (*strategyclient.HTTPDefinitionReader)(nil)
 )
 
@@ -306,6 +313,10 @@ func run() error {
 	// `CORE_PAPER_URL`（日循环本体归 core T8 的 cmd/paperday），未配置 ⇒ nil，
 	// Start/RunDay 503 forward_paper_runner_unwired（fail-closed）。
 	deps.FPStore = store.ForwardPaper()
+	// V3 M3a T2：双跑控制面。三张表随启动迁移已建（queue/ddl.go 的
+	// run.dual_run_* + run.authority_switches），store 恒装配 ⇒ 八条 dual-runs 路由
+	// 恒注册。没有执行端开关：两链跑在 core（T3），控制面只记账。
+	deps.DRStore = store.DualRun()
 	if url := strings.TrimSpace(*corePaperURL); url != "" {
 		runner, err := forwardpaper.NewHTTPRunner(url, *coreToken)
 		if err != nil {
@@ -559,6 +570,11 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	// bundle 如实 definition_reader_unwired。
 	if deps.DefinitionReader != nil {
 		opts = append(opts, httpapi.WithDefinitionReader(deps.DefinitionReader))
+	}
+	// V3 M3a T2：双跑控制面八条路由（spec / start / days / complete / abort /
+	// 读面 / 链读面 / 切换记录）。store 恒装配 ⇒ 恒注册。
+	if deps.DRStore != nil {
+		opts = append(opts, httpapi.WithDualRun(deps.DRStore))
 	}
 	return opts
 }

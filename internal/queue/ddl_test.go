@@ -14,11 +14,12 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		t.Fatalf("first statement must create the run schema, got %q", stmts[0])
 	}
 
-	// 十六张表（docs/db-schema.md §1；research_specs / research_protocols /
+	// 十九张表（docs/db-schema.md §1；research_specs / research_protocols /
 	// research_trials 是 V3 M0-01 协议主账新增，strategy_promotions /
 	// promotion_reviews 是 V3 M2 T3 晋级账本新增，forward_paper_specs /
-	// forward_paper_runs 是 V3 M2 T7 FP 控制面新增）：少一张就是没落地，
-	// 多一张要走 ADR。
+	// forward_paper_runs 是 V3 M2 T7 FP 控制面新增，dual_run_specs /
+	// dual_run_days / authority_switches 是 V3 M3a T2 双跑控制面新增）：少一张就是
+	// 没落地，多一张要走 ADR。
 	want := []string{
 		"run.backtest_jobs",
 		"run.run_artifacts",
@@ -36,6 +37,9 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 		"run.promotion_reviews",
 		"run.forward_paper_specs",
 		"run.forward_paper_runs",
+		"run.dual_run_specs",
+		"run.dual_run_days",
+		"run.authority_switches",
 	}
 	joined := strings.Join(stmts, "\n")
 	for _, table := range want {
@@ -108,8 +112,8 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	// reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill
 	// / batch_event_diff / investment_validation / technical_validation
 	// （Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
-	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation'))") {
-		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation")
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation / dual_run_diff")
 	}
 	// 词表只能有**最终形态**这一版：迁移每启动重放一遍，若还留着更窄的中间态
 	// （比如只到 reuse、或只到 shadow 的那一版），库里已有更宽的 kind 行时重放会在
@@ -132,7 +136,7 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 	// 跳过条件必须点名新增值（M0 补 shadow_comparison/shadow_spec/oos，M2 T2 补三份报告类）：
 	// 只查其中一两个会让「补一半」的库继续静默留在旧词表。
-	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation"} {
+	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation", "dual_run_diff"} {
 		if !strings.Contains(normalized, "position('"+kind+"' in have)") {
 			t.Fatalf("vocabulary upgrade guard must test %q in the existing constraint definition", kind)
 		}
@@ -206,6 +210,32 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS research_trials_definition_idx ON run.research_trials") {
 		t.Fatal("research_trials definition index is missing")
+	}
+	// V3 M3a T2 双跑控制面：三张表的主键 / 幂等键 / 库侧准入判据。判据只钉「这条
+	// 约束真的落在库里」，不钉列序（列序改了不影响语义，钉死只会妨碍前滚）。
+	if !strings.Contains(normalized, "CREATE TABLE IF NOT EXISTS run.dual_run_specs ( dual_run_id CHAR(32) PRIMARY KEY, spec_json JSONB NOT NULL, spec_hash CHAR(64) NOT NULL UNIQUE") {
+		t.Fatal("dual_run_specs must be append-only keyed by dual_run_id with a unique spec_hash")
+	}
+	if !strings.Contains(normalized, "state TEXT NOT NULL DEFAULT 'registered' CHECK (state IN ('registered','running','completed','stopped','aborted'))") {
+		t.Fatal("dual_run_specs materialized state vocabulary is missing (registered/running/completed/stopped/aborted)")
+	}
+	if !strings.Contains(normalized, "PRIMARY KEY (dual_run_id, trading_day)") {
+		t.Fatal("dual_run_days must key on (dual_run_id, trading_day) — that key is the same-day idempotency")
+	}
+	if !strings.Contains(normalized, "candidate_json JSONB NOT NULL") || !strings.Contains(normalized, "authority_json JSONB NOT NULL") {
+		t.Fatal("dual_run_days must keep the two chains in separate columns (authority read must not parse candidate out)")
+	}
+	if !strings.Contains(normalized, "CHECK (from_definition_hash <> to_definition_hash)") {
+		t.Fatal("authority_switches must forbid a no-op switch")
+	}
+	if !strings.Contains(normalized, "CHECK (rollback_to = from_freeze_id)") {
+		t.Fatal("authority_switches rollback anchor must be the old chain's freeze id")
+	}
+	if !strings.Contains(normalized, "CHECK (approver NOT LIKE 'agent:%')") {
+		t.Fatal("authority_switches must refuse agent identities as approver at the library side too")
+	}
+	if !strings.Contains(normalized, "switch_hash CHAR(64) NOT NULL UNIQUE") {
+		t.Fatal("authority_switches switch_hash unique is missing (same switch recorded twice must collide)")
 	}
 }
 
