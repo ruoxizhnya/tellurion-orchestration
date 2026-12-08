@@ -2,8 +2,8 @@ package research
 
 // Batch / Event 两侧的 **同版本绑定**（V3 M1 T6，设计 §6）。
 //
-// 本仓没有事件引擎（core 未注册 `event_kernel`，见 capability.go），因此「同版本」
-// 在本仓只落成两件事：
+// 本仓没有事件引擎（core 已注册 `event_kernel` 但 K3 权威切换未完成，见 capability.go），
+// 因此「同版本」在本仓只落成两件事：
 //
 //   - **装配层绑定**：trial 行上的 `definition_hash` 是唯一记账值，`Replay` 写入、
 //     读面只读取它（本仓不复制 strategy 的 hash 算法，只比对字符串）；

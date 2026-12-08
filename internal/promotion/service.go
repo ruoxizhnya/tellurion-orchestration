@@ -9,7 +9,8 @@ package promotion
 //     `evidence_id` / `evidence_hash` 一律来自 T2 的 EvidenceBundle（contracts
 //     evidence 包派生），本仓不自算第二套指纹。
 //  2. **C-3**：`event_validated` 只表示「装配层同版本 + 进程内双入口一致」；
-//     晋级到该级的迁移行 reason 固定写 `event_kernel=absent`，不得宣称事件权威。
+//     晋级到该级的迁移行 reason 固定写 `event_kernel=registered_not_authoritative`，
+//     不得宣称事件权威（core 已注册该内核，但 K3 权威切换未完成）。
 //  3. **C-4**：复核用 attestation，不扩 RBAC；身份三元组（investment reviewer /
 //     technical reviewer / approver）不得同人，破例必须**有限期**（reason +
 //     expires_at，过期即拒）；`agent:` 身份不得签 approved。
@@ -348,9 +349,12 @@ func (s *Service) ApplyTransition(ctx context.Context, req TransitionRequest) (c
 			return cp.Transition{}, false, missingEvidence(missing)
 		}
 		if req.To == cp.StageEventValidated {
-			// C-3：event_validated 的每一行输出都要写 event_kernel=absent——
+			// C-3：event_validated 的每一行输出都要写事件内核的真实地位——
 			// 本级只证明「装配层同版本 + 进程内双入口一致」，不得宣称事件权威。
-			reason += "；event_kernel=absent（C-3：装配层一致性结论，不宣称事件权威）"
+			// core 已注册 event_kernel（2026-12-09），但 K3 权威切换未完成：
+			// 产物只作 reference，所以 token 是 registered_not_authoritative，
+			// 不是 absent（那是注册前的旧事实），也不是 authoritative（那是 K3 之后）。
+			reason += "；event_kernel=registered_not_authoritative（C-3：装配层一致性结论；内核已注册但 K3 权威切换未完成，不宣称事件权威）"
 		}
 	}
 

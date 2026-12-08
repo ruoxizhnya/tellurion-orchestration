@@ -249,7 +249,7 @@ POST /api/research/protocols/{id}/{version}/replay {idempotency_key, definition_
 | 读回 `definition_hash IS NULL`（M0 遗留） | 历史行没有定义身份 | `binding_state=unbound_legacy`（`source=legacy_row`）；**永不**升级成 verified |
 | 解析器未装配 / 与行内不一致 | 「请求自带 hash」只是记账，不是验证 | 未装配 ⇒ `unverified`（`reason=no definition resolver wired`）；不一致 ⇒ 409；**绝不伪造 verified** |
 
-**Batch / Event 同版本（T6，2026-12-07）**：唯一 accessor = `research.Service.DefinitionBinding`（读 trial 行 + 可选解析器比对）。Batch 侧（replay 的读回）与 Event 侧的进程内入口 `EventBinding` **都只调它**，不各自查库、不各自算 hash。`event_kernel` 在本仓**不存在**（core 400 `registered kernels: [go]`；`pkg/event` 仅 K1 骨架）；`research.EventKernelAvailable()` 恒 false，`Registration.EventKernel` 恒 false——读面必须报 `absent`，不得写成 present/pass。真栈 Event 权威归 M3/ADR-044 K2–K4。
+**Batch / Event 同版本（T6，2026-12-07）**：唯一 accessor = `research.Service.DefinitionBinding`（读 trial 行 + 可选解析器比对）。Batch 侧（replay 的读回）与 Event 侧的进程内入口 `EventBinding` **都只调它**，不各自查库、不各自算 hash。`event_kernel` 在 core **已注册**（K3，2026-12-09；K2 六组对拍已过，只支持 `weight_replay` + signals），但 **K3 权威切换未完成**：产物只作 reference；`research.EventKernelAvailable()` 与 `Registration.EventKernel` 仍恒 false（registered ≠ available），读面必须报 `registered_not_authoritative`，不得写成 present/pass。真栈事件权威归 `CORE-V3-K3-AUTHORITY-SWITCH`／ADR-044 K3–K4。
 
 ### 9.1 OOS 证据生产与三态结论（C3，2026-12-07）
 
@@ -350,7 +350,7 @@ GET /api/evidence-bundles/{definition_hash}
 
 **回退**：不查准入证据，但必须带 actor / reason；`frozen_champion` 回退的 reason 必须含解冻审计坐标（解冻执行归 strategy T4，本仓只留痕）。回退是**新增一行**，历史永久可读。
 
-**fail-closed 点位**：`forward_paper` / `champion_candidate` 的 FP 准入在 FP 控制面未接线或查不到相符 spec 时恒 409 `forward_paper_spec_missing`（fail-closed，见 §13）；`event_validated` 的迁移行 reason 固定写 `event_kernel=absent`（C-3）；三条路由只在「研究账本 + 证据门 + 晋级账本」齐时注册。
+**fail-closed 点位**：`forward_paper` / `champion_candidate` 的 FP 准入在 FP 控制面未接线或查不到相符 spec 时恒 409 `forward_paper_spec_missing`（fail-closed，见 §13）；`event_validated` 的迁移行 reason 固定写 `event_kernel=registered_not_authoritative`（C-3）；三条路由只在「研究账本 + 证据门 + 晋级账本」齐时注册。
 
 **不变量**：两张账本 append-only、当前态派生不物化、`evidence_id` / `transition_hash` / `review_id` 一律来自 contracts 派生（不建第二本账）；准入缺口逐项点名；agent 不得 approved；分离破例必须有限期且留痕。
 

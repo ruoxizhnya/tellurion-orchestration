@@ -314,14 +314,14 @@ func TestEventValidatedRequiresDiffAndWritesEventKernelAbsent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "inconclusive") {
 		t.Fatalf("inconclusive 应被点名拒，得到 %v", err)
 	}
-	// consistent ⇒ 放行，且 reason 固定写 event_kernel=absent（C-3）。
+	// consistent ⇒ 放行，且 reason 固定写内核的真实地位（C-3：已注册、未获权威）。
 	saveRow(t, h, h.run1, queue.EvidenceKindBatchEventDiff, diffBody(queue.DiffConsistent))
 	tr, created, err := h.svc.ApplyTransition(context.Background(), req(cp.StageResearchReady, cp.StageEventValidated, "alice", "推进"))
 	if err != nil || !created {
 		t.Fatalf("consistent 应放行：%v", err)
 	}
-	if !strings.Contains(tr.Reason, "event_kernel=absent") {
-		t.Fatalf("C-3：reason 必须含 event_kernel=absent：%q", tr.Reason)
+	if !strings.Contains(tr.Reason, "event_kernel=registered_not_authoritative") {
+		t.Fatalf("C-3：reason 必须含 event_kernel=registered_not_authoritative：%q", tr.Reason)
 	}
 }
 

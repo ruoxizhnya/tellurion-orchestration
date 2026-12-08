@@ -184,13 +184,13 @@ func TestDualEntrySameVersionInProcess(t *testing.T) {
 
 func TestEventKernelAbsentNotPass(t *testing.T) {
 	if EventKernelAvailable() {
-		t.Fatal("EventKernelAvailable() = true; 本仓没有事件引擎，absent 不得映射成 available")
+		t.Fatal("EventKernelAvailable() = true; registered ≠ available，事件权威未验证")
 	}
-	if EventKernelState != "absent" {
-		t.Fatalf("EventKernelState = %q, want absent", EventKernelState)
+	if EventKernelState != "registered_not_authoritative" {
+		t.Fatalf("EventKernelState = %q, want registered_not_authoritative", EventKernelState)
 	}
-	if !strings.Contains(EventKernelReason, "event_kernel") || !strings.Contains(EventKernelReason, "[go]") {
-		t.Fatalf("EventKernelReason = %q, want the measured 400/[go] evidence", EventKernelReason)
+	if !strings.Contains(EventKernelReason, "event_kernel") || !strings.Contains(EventKernelReason, "K3") {
+		t.Fatalf("EventKernelReason = %q, want the registered-but-not-authoritative evidence", EventKernelReason)
 	}
 	// absent 不能被任何分支折成 present / pass：单一出口里不许有 `return true`
 	// 或 present/available/pass 这类取值。

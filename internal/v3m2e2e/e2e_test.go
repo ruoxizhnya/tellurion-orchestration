@@ -419,9 +419,9 @@ func TestV3M2FullLadderHappyPath(t *testing.T) {
 	if evRow == nil {
 		t.Fatalf("history 缺 event_validated 行：%s", body)
 	}
-	// C-3：event_validated 的迁移行 reason 必须带 event_kernel=absent。
-	if !strings.Contains(*evRow, "event_kernel=absent") {
-		t.Fatalf("event_validated 行 reason 缺 event_kernel=absent：%q", *evRow)
+	// C-3：event_validated 的迁移行 reason 必须带内核的真实地位（已注册、未获权威）。
+	if !strings.Contains(*evRow, "event_kernel=registered_not_authoritative") {
+		t.Fatalf("event_validated 行 reason 缺 event_kernel=registered_not_authoritative：%q", *evRow)
 	}
 }
 

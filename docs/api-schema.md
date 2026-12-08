@@ -736,7 +736,7 @@ verified-by: `ORCH-V3-M3B-MONITOR-SCHEDULE`（2026-12-08：新增 §15 —— �
 
 1. **只追加、不物化**：两张账本表（`run.strategy_promotions` / `run.promotion_reviews`）没有 UPDATE / DELETE；回退是新增一行；当前态 = 定义下 `id` 最大迁移行的 `to`，永不落成状态列。`evidence_id` / `evidence_hash` 一律来自 T2 的 EvidenceBundle，本仓不自算第二套指纹。
 2. **准入读账本载荷**：bundle 条目只带坐标；`batch_event_diff` 的结论闭集（`consistent` / `inconsistent_attributed`，`inconclusive` 可入账不得晋级）、`shadow_comparison` 的 `basis=out_of_sample && complete && metrics_failed=0`、`oos` 的 `passed` 都从 `run.run_evidence` 最新行解出；复核账本（`run.promotion_reviews`）每身份最新声明参与 `independently_challenged` / `champion_candidate` / `frozen_champion` 判定。缺一即拒 409 `missing_evidence`，报文逐项点名。
-3. **C-3 / C-4**：`event_validated` 的迁移行 reason 固定追加 `event_kernel=absent`（装配层一致性结论，不宣称事件权威）；角色分离（同人不得占 investment reviewer / technical reviewer / approver 两个身份）破例必须**有限期**（reason + expires_at，过期即拒，沿用 `domain.SignOff` 口径）且例外事实落账留痕（`exception_reason` / `exception_expires_at`）；`agent:` 身份不得签 `approved`。
+3. **C-3 / C-4**：`event_validated` 的迁移行 reason 固定追加 `event_kernel=registered_not_authoritative`（core 已注册该内核、K3 权威切换未完成；本级只是装配层一致性结论，不宣称事件权威）；角色分离（同人不得占 investment reviewer / technical reviewer / approver 两个身份）破例必须**有限期**（reason + expires_at，过期即拒，沿用 `domain.SignOff` 口径）且例外事实落账留痕（`exception_reason` / `exception_expires_at`）；`agent:` 身份不得签 `approved`。
 
 **不可达级（T7 施工后的现状，2026-12-07）**：`forward_paper` 与 `champion_candidate` 的 FP 判据已接入 T7 控制面（见 §13）——FP 控制面未接线、或查不到 definition_hash 相符且 state ∈ {registered, running} 的 spec 时，`forward_paper` 恒 409 `forward_paper_spec_missing`；FP 最新态未终结（registered/running/aborted）时 `champion_candidate` 409 `forward_paper_not_finished`。frozen_champion 的回退必须在 reason 里带解冻审计坐标（`scheme://`）；解冻执行归 strategy（T4），本仓只留痕。
 
