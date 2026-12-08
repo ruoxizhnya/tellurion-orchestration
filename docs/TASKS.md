@@ -38,6 +38,37 @@ verified-by: 2026-12-07 `ORCH-V3-M0-EXIT4-LEGACY-UNFROZEN-MARK` 落账（旧读�
 
 **明确不做**：本仓不建 `SkillSpec` 的镜像类型、不 mock agent / core、不在本仓补锁定参数默认值。
 
+#### 2026-12-08 V3.0 M3 编排三单（已授权施工）
+
+> 来源：`tellurion-docs:docs/design/v3-0-m3-implementation-design.md` §4 / §7 / §8 / §9（T2 / T10 / T13 编排腿）；用户 2026-12-08 授权 M3（D-1 控制面归本仓、D-7 不扩 bundle v1）。三单可分别收口，但段门按 M3a → M3b → M3c 顺序。
+
+##### `ORCH-V3-M3A-DUAL-RUN-CONTROL` ｜ 双跑控制面与权威切换记录 [P0] ⬜
+
+- **① 目标**：新增双跑控制面（spec / 日账 / 权威切换记录）与读面，候选链输出与权威链读面隔离；切换只写记录，不自动执行（设计 §4.1、§7、§8.1–8.2）。
+- **② 上下文**：M2 已有 `internal/forwardpaper`（`run.forward_paper_specs` / `forward_paper_runs`）与 `run.run_evidence`（`internal/queue/ddl.go:190`，kind 白名单在 `:264` 起）；DDL 唯一入口 `internal/queue/ddl.go`；候选链执行归 core（`cmd/paperday`）。
+- **③ 要求**：① 追加幂等 DDL：`run.dual_run_specs`（`dual_run_id` 主键，`spec_json + spec_hash`）、`run.dual_run_days`（`(dual_run_id, trading_day)` 主键，append-only，重复触发幂等返回既有行）、`run.authority_switches`（append-only）；② `run_evidence` kind 白名单加 `dual_run_diff` / `actual_vs_expected` / `revalidation_trigger`（同批改 `internal/queue/ddl_test.go`）；③ 路由与服务：注册 / 启动 / 日账上报 / 读面 / switch 提交；`switch` 需人类批准、校验 `dual_run_id` 已完成且结论为 `consistent` 或 `inconsistent_attributed`、`rollback_to == from_freeze_id`；④ 候选链失败只标 `stopped(candidate_failed)`，旧链读面不受影响；⑤ 默认读面只读权威链，候选输出必须标 `authority=candidate`。
+- **④ 约束与非目标**：不重算 core 指标；不建第二本账（日账只追加）；双跑完成事件**不得**写 switch（D-2）；不自动改策略状态；不写 `risk.*`。
+- **⑤ 验收**：`go build ./...` / `go vet ./...` / `gofmt -l .` 空 / `go test ./... -count=1 -p 1` 全绿；真库腿 `TEST_DATABASE_DSN=…tellurion_orch_m3_test` 实跑迁移幂等与三类行；`TestDualRunCompletionDoesNotSwitch`、`TestAuthoritySwitchRequiresHumanApproval`、`TestCandidateFailureDoesNotAffectAuthority`。破坏验证 3 条（候选混入权威读面 / 双跑完成自动切换 / 同日写两行），独立 worktree 真做。
+- **⑥ 边界**：控制面与读面在本仓；执行与对比归 core；报告归 analytics；契约形状 pin 待 `CT-V3-M3-DUALRUN-SHAPES` 发 tag 后升级。
+
+##### `ORCH-V3-M3B-MONITOR-SCHEDULE` ｜ 五维监控调度接线 [P1] ⬜
+
+- **① 目标**：按日 / 按窗口触发五维实际 vs 预期快照，证据写既有 `run.run_evidence`，读不到输入落 `unavailable`（设计 §4.2、§9.2 T10）。
+- **② 上下文**：core 提供成对计算与只读端点（`CORE-V3-M3B-ACTUAL-EXPECTED`）；调度复用既有调度，不新增出网 / 超时语义；analytics 出内容寻址报告（`ANA-V3-M3B-FIVE-DIM-REPORT`）。
+- **③ 要求**：① 复用既有调度按日 / 窗口触发；② 同 `(definition_hash, period_start, period_end)` 幂等；③ 证据写 `run.run_evidence(kind=actual_vs_expected)`，不建第二张证据表；④ 读不到或 core 5xx ⇒ 该维 `unavailable` 并带 reason，不得当 `absent` 或 0。
+- **④ 约束与非目标**：不算指标、不做归因（归 analytics）；不新增第二本账；不改 core 计算。
+- **⑤ 验收**：`go test ./internal/... -count=1 -p 1` 全绿 + 真库腿幂等；破坏验证 2 条（调度失败吞掉 / 写第二账）。
+- **⑥ 边界**：调度与入账在本仓；计算归 core；报告归 analytics。
+
+##### `ORCH-V3-M3C-REVALIDATION` ｜ 再验证触发评估器（八类）[P1] ⬜
+
+- **① 目标**：实现八类再验证触发评估，只产 `revalidation_trigger` 事件与证据坐标，不自动改状态（设计 §4.3、§8.4；D-5）。
+- **② 上下文**：可观测源由 core 提供（`CORE-V3-M3C-REVALIDATION-SOURCES`）；触发形状来自 `CT-V3-M3-LIFECYCLE-SHAPES`；退役迁移归 strategy（D-6），本仓不写 `strategy.lifecycle_transitions`。
+- **③ 要求**：① 八类闭集（snapshot_changed / label_changed / definition_changed / execution_semantics_changed / drift_detected / cost_capacity_invalid / dependency_upgraded / dormant_restart），每类绑定可观测源与判据；② 同 `(definition_hash, kind, source_ref, observed_at)` 幂等；③ 读不到源 ⇒ `state=unavailable` + reason，不得当 `not_fired`；④ 触发永不携带 `to`、永不调用迁移写入面。
+- **④ 约束与非目标**：不自动休眠 / 降权 / 退役；不定义判据阈值之外的业务策略；不建第二本账。
+- **⑤ 验收**：八类各有正例 + 反例；`TestRevalidationTriggerDoesNotChangeState`；破坏验证 3 条（未触发当触发 / 触发直接 suspended / 读不到当未触发）。
+- **⑥ 边界**：评估器在本仓；源归 core；状态迁移归 strategy；报告归 analytics。
+
 #### 2026-12-06 V3.0 M0 研究协议主账（`ORCH-V3-M0-RESEARCH-LEDGER`）🔶
 
 > 来源：`tellurion-docs:docs/design/v3-0-m0-implementation-design.md`（`f435309`，orchestration 行）。契约形状 `tellurion-contracts/research v0.25.1`。
