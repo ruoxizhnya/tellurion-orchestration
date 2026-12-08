@@ -269,9 +269,12 @@ var migrations = []string{
 	//
 	// **2026-12-08 补 `actual_vs_expected`（V3 M3b T10）**：五维快照的载荷核心是
 	// contracts `monitor.ActualVsExpected`（T7 冻结），生产者在**本仓**
-	// `internal/monitor`（调度触发 → 调 core 只读端点 → 落本表）。`revalidation_trigger`
-	// 仍留 M3c —— 词表只能往**最终形态**加，提前写进去会让存量库在重放时把中间态
-	// 当成最终形态。
+	// `internal/monitor`（调度触发 → 调 core 只读端点 → 落本表）。
+	//
+	// **2026-12-08 补 `revalidation_trigger`（V3 M3c T13）**：再验证触发的载荷核心是
+	// contracts `lifecycle.Trigger`（T11 冻结），生产者在**本仓** `internal/revalidation`
+	// （显式触发 → 调 core 只读端点 → 八条全部落本表）。词表到这里是**最终形态**：
+	// 触发只产事件、不写状态（设计 D-5 / §8.4）。
 	`ALTER TABLE run.run_evidence DROP CONSTRAINT IF EXISTS run_evidence_kind_check`,
 	// 第一步：存量库若还带着更窄的词表，把它删掉（只在「不是最终词表」时动作，
 	// 终态库零动作，避免每次启动都全表校验）。
@@ -294,6 +297,7 @@ var migrations = []string{
 				AND position('technical_validation' in have) > 0
 				AND position('dual_run_diff' in have) > 0
 				AND position('actual_vs_expected' in have) > 0
+				AND position('revalidation_trigger' in have) > 0
 		   ) THEN
 			-- 更窄的词表收不进新 kind，所以库里不可能存在「超出最终词表」的行，
 			-- 换成更宽的一版不会因存量行而失败（这正是先前只 ADD 不换的盲区）。
@@ -309,7 +313,7 @@ var migrations = []string{
 			  AND conrelid = 'run.run_evidence'::regclass
 		) THEN
 			ALTER TABLE run.run_evidence ADD CONSTRAINT run_evidence_kind_vocab
-				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected'));
+				CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected','revalidation_trigger'));
 		END IF;
 	END $$`,
 

@@ -90,6 +90,11 @@ var orchestrationPolicy = kithttp.MustNewPolicy(map[string]kithttp.Rule{
 	// 注意：触发本身**不改任何状态**（不算指标、不判容差、不做归因）。
 	"POST /api/monitor/actual-vs-expected": {Roles: []string{"trader", "admin", "service"}},
 	"GET /api/monitor/actual-vs-expected":  {Roles: []string{"viewer", "trader", "admin", "service"}},
+	// V3 M3c T13：八类再验证触发。写面（立即评估 + 八条入账）是服务间动作 → service；
+	// 读面（回读既有触发行）→ viewer / trader / admin / service。
+	// 注意：评估**只产事件**，不改任何状态（设计 D-5）。
+	"POST /api/revalidation/triggers": {Roles: []string{"service"}},
+	"GET /api/revalidation/triggers":  {Roles: []string{"viewer", "trader", "admin", "service"}},
 })
 
 // PolicyEntries 返回策略表副本，供守卫测试与路由表对拍。

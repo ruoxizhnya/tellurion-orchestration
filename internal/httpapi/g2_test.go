@@ -21,6 +21,7 @@ import (
 	"tellurion-orchestration/internal/promotion"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
+	"tellurion-orchestration/internal/revalidation"
 )
 
 // allowAllAuthorizer 只给「不测鉴权」的用例用；生产装配永远过 kit。
@@ -234,11 +235,15 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		// V3 M3b T10：五维监控两条。
 		{http.MethodPost, "/api/monitor/actual-vs-expected", "POST /api/monitor/actual-vs-expected"},
 		{http.MethodGet, "/api/monitor/actual-vs-expected", "GET /api/monitor/actual-vs-expected"},
+		// V3 M3c T13：再验证触发两条。
+		{http.MethodPost, "/api/revalidation/triggers", "POST /api/revalidation/triggers"},
+		{http.MethodGet, "/api/revalidation/triggers?definition_hash=x", "GET /api/revalidation/triggers"},
 	}
 	// 角色白名单：默认全部 service（本仓历史口径）；个别路由按任务单另有白名单。
 	roleOverrides := map[string][]string{
 		"POST /api/monitor/actual-vs-expected": {"trader", "admin", "service"},
 		"GET /api/monitor/actual-vs-expected":  {"viewer", "trader", "admin", "service"},
+		"GET /api/revalidation/triggers":       {"viewer", "trader", "admin", "service"},
 	}
 
 	tokens := auth.NewTokenService(auth.Config{JWTSecret: []byte("g2-orch-secret")})
@@ -256,6 +261,10 @@ func TestPolicyCoversAllRoutesAsService(t *testing.T) {
 		WithDualRun(dualrun.NewMemoryStore()),
 		// V3 M3b T10：只装读面（reporter 留 nil），用来对拍两条监控路由的门禁。
 		WithMonitor(monitor.New(monitor.Deps{Evidence: monitor.NewMemoryEvidence(monitor.MemoryOptions{Now: clock})})),
+		// V3 M3c T13：只装读面（source 留 nil），用来对拍两条再验证路由的门禁。
+		WithRevalidation(revalidation.New(revalidation.Deps{
+			Evidence: revalidation.NewMemoryEvidence(revalidation.MemoryOptions{Now: clock}),
+		})),
 		WithCorrelation(&fakeCorrelation{}),
 		WithWorkers(reg),
 		WithAuthorizer(NewAuthorizer(tokens)),

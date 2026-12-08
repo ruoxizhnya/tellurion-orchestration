@@ -4,7 +4,8 @@
 // 幂等执行）→ 全量 HTTP 面（jobs 4 + parents 2 + provenance / 证据读面 1 +
 // 重放 1 + 相关性证据 1 + artifacts 1 + workers 8 + 网格 1 + 影子 1 + 技能 3 + research 7
 // + M2 T2 报告证据 3 + bundle 1 + 晋级账本 3 + M2 T7 FP 控制面 6 + M3a T2 双跑控制面 8
-// = 52 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
+// + M3b T10 五维监控 2 + M3c T13 再验证触发 2
+// = 54 条 `/api/*`，加 `/healthz` / `/readyz`）→ 周期回收（租约过期 + 心跳超时 + 技能租约）
 // → 技能宿主 loop + （可选）技能调度触发（仅当 `CORE_BACKTEST_URL` 非空）。
 //
 // 它**不做**的（都在 docs/ARCHITECTURE.md §9.8 如实登记）：
@@ -18,7 +19,7 @@
 //     未配置 ⇒ FP 的 Start/RunDay 503 `forward_paper_runner_unwired`（fail-closed，
 //     不启动一个没人执行的 FP）。
 //
-// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 52 条路由全部 service 角色；
+// 鉴权（全量 R5，SVC-ORCH-G1，2026-11-09）：`/api/*` 54 条路由全部要凭证；
 // `/healthz` / `/readyz` 公开。R5 最小面先由 SVC-ORCH-G2 ④ 覆盖 artifact 写端点。
 package main
 
@@ -53,6 +54,7 @@ import (
 	"tellurion-orchestration/internal/pgstore"
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/research"
+	"tellurion-orchestration/internal/revalidation"
 	"tellurion-orchestration/internal/strategyclient"
 )
 
@@ -105,6 +107,11 @@ type Deps struct {
 	// （CORE_PAPER_URL 未配置）⇒ 两条路由里 POST 503 `monitor_reporter_unwired`，
 	// GET 照常可读。nil = 未装配（路由不注册）。
 	MonitorSvc *monitor.Service
+
+	// V3 M3c T13：八类再验证触发评估。证据账本同上；Source 缺省（CORE_PAPER_URL 未配置）
+	// ⇒ POST 运行期 503 `revalidation_source_unwired`，GET 照常可读。
+	// 没有后台调度（本单只做显式触发，台账登记为已知边界）。
+	RevalidationSvc *revalidation.Service
 }
 
 // 编译期断言：装配点声明的 port 必须真能被 pgstore 的实现满足。
@@ -350,6 +357,19 @@ func run() error {
 		monitorReporter = reporter
 	}
 	deps.MonitorSvc = monitor.New(monitor.Deps{Reporter: monitorReporter, Evidence: deps.Evidence})
+
+	// V3 M3c T13：八类再验证触发。同一个 `CORE_PAPER_URL`（触发源与 FP / 监控是同一个
+	// core paper 服务）；未配置 ⇒ source 为 nil：POST 503 revalidation_source_unwired，
+	// GET 仍可回读既有触发行。**不加后台调度**（本单只做显式触发）。
+	var revalidationSource revalidation.SourceReader
+	if url := strings.TrimSpace(*corePaperURL); url != "" {
+		reader, err := revalidation.NewHTTPSourceReader(url, *coreToken)
+		if err != nil {
+			return fmt.Errorf("revalidation source reader: %w", err)
+		}
+		revalidationSource = reader
+	}
+	deps.RevalidationSvc = revalidation.New(revalidation.Deps{Source: revalidationSource, Evidence: deps.Evidence})
 
 	// 心跳回收是可选能力：要开就得真能开，装配期 fail-closed，而不是运行到
 	// 第一轮才发现注册表根本没实现它（§9.8 取舍 6 的同一类代价）。
@@ -628,6 +648,11 @@ func apiOptions(deps Deps, authorizer httpapi.Authorizer, ratePerSec float64, ra
 	// POST 运行期 503 monitor_reporter_unwired，GET 照常回读既有证据。
 	if deps.MonitorSvc != nil {
 		opts = append(opts, httpapi.WithMonitor(deps.MonitorSvc))
+	}
+	// V3 M3c T13：再验证触发两条路由。source 未装配时仍注册：POST 运行期 503
+	// revalidation_source_unwired，GET 照常回读既有触发行。
+	if deps.RevalidationSvc != nil {
+		opts = append(opts, httpapi.WithRevalidation(deps.RevalidationSvc))
 	}
 	return opts
 }

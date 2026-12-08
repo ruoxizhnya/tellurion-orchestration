@@ -26,6 +26,7 @@ import (
 	"tellurion-orchestration/internal/queue"
 	"tellurion-orchestration/internal/replay"
 	"tellurion-orchestration/internal/research"
+	"tellurion-orchestration/internal/revalidation"
 )
 
 // MaxBodyBytes 是单个请求体上限。提交的 run_spec 是完整 RunSpec JSON，管理面小 JSON。
@@ -80,7 +81,9 @@ type Server struct {
 	dr      *dualrun.Service
 	// V3 M3b T10：五维监控服务（svc 为 nil 时两条 monitor 路由不注册）。
 	monitorSvc *monitor.Service
-	mux        *http.ServeMux
+	// V3 M3c T13：再验证触发评估服务（svc 为 nil 时两条 revalidation 路由不注册）。
+	revalidationSvc *revalidation.Service
+	mux             *http.ServeMux
 }
 
 // Option 是装配可选项（父作业端点需要 ParentStore，单跑 jobs 时不必提供）。
@@ -285,6 +288,11 @@ func New(q queue.JobQueue, opts ...Option) *Server {
 	// 不在 HTTP 面里；端点本身不重算指标（core 只读端点算，设计 D-4）。
 	if s.monitorSvc != nil {
 		s.registerMonitorRoutes()
+	}
+	// V3 M3c T13：再验证触发两条路由（评估入账 + 回读）。只产事件、不写状态；
+	// core 只读源未配置时 POST 运行期 503 `revalidation_source_unwired`，GET 照常。
+	if s.revalidationSvc != nil {
+		s.registerRevalidationRoutes()
 	}
 	// V3 M0-01：协议主账的 service。submitter 复用父作业 service（切窗 / 窗锁都在
 	// 那里，本包不复制），parents / evidence / trades 复用已有装配项；任一项缺失时
@@ -780,6 +788,22 @@ func classify(err error) (int, string) {
 	case errors.Is(err, monitor.ErrEvidenceUnreadable):
 		return http.StatusInternalServerError, "monitor_evidence_unreadable"
 	case errors.Is(err, monitor.ErrInvalidRequest):
+		return http.StatusBadRequest, "invalid_params"
+	// V3 M3c T13：再验证触发的具名错误（词表见 docs/api-schema.md §16）。
+	// 顺序在通用兜底之前：这些哨兵是对外承诺的 code。
+	case errors.Is(err, revalidation.ErrSourceUnwired):
+		return http.StatusServiceUnavailable, "revalidation_source_unwired"
+	case errors.Is(err, revalidation.ErrSourceUnavailable):
+		return http.StatusServiceUnavailable, "revalidation_source_unavailable"
+	case errors.Is(err, revalidation.ErrSourceRejected):
+		return http.StatusBadGateway, "revalidation_source_rejected"
+	case errors.Is(err, revalidation.ErrSourceMismatch):
+		return http.StatusBadGateway, "revalidation_source_mismatch"
+	case errors.Is(err, revalidation.ErrEvidenceUnwired):
+		return http.StatusServiceUnavailable, "revalidation_evidence_unwired"
+	case errors.Is(err, revalidation.ErrEvidenceUnreadable):
+		return http.StatusInternalServerError, "revalidation_evidence_unreadable"
+	case errors.Is(err, revalidation.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_params"
 	case errors.Is(err, promotion.ErrConflict):
 		// 同 review_id / transition_hash 不同载荷：与队列幂等键同一档语义。

@@ -270,21 +270,16 @@ func TestPGDualRunMigrateIdempotent(t *testing.T) {
 			t.Fatalf("run.%s 缺失", table)
 		}
 	}
-	// 词表里真的有 dual_run_diff（M3a T2）与 actual_vs_expected（M3b T10）。
+	// 词表里真的有 dual_run_diff（M3a T2）、actual_vs_expected（M3b T10）与
+	// revalidation_trigger（M3c T13——到此词表是最终形态，不再有「提前写入」的禁线）。
 	var def string
 	if err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
 		WHERE conname = 'run_evidence_kind_vocab' AND conrelid = 'run.run_evidence'::regclass`).Scan(&def); err != nil {
 		t.Fatalf("read vocabulary: %v", err)
 	}
-	for _, kind := range []string{"dual_run_diff", "actual_vs_expected"} {
+	for _, kind := range []string{"dual_run_diff", "actual_vs_expected", "revalidation_trigger"} {
 		if !strings.Contains(def, "'"+kind+"'") {
 			t.Fatalf("kind 词表缺 %s：%s", kind, def)
-		}
-	}
-	// M3c 的 kind 仍不得提前写进词表（提前进词表 = 把中间态当最终形态）。
-	for _, kind := range []string{"revalidation_trigger"} {
-		if strings.Contains(def, "'"+kind+"'") {
-			t.Fatalf("M3c 的 kind %q 不得提前写进词表：%s", kind, def)
 		}
 	}
 	// 主体词表含 definition（五维快照的主体是策略定义，不是某条 run）。

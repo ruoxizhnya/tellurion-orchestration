@@ -10,7 +10,8 @@ package queue
 // 三条口径：
 //   - **只追加**：证据是审计流水，不是幂等键；同参数重放两次就是两条证据；
 //   - **上游响应按原字节存**：`response_hash = sha256(原字节)`，读面逐字节可回读；
-//   - **必须指向真实主体**：`subject_kind` / `subject_id` 二选一（run 或 skill_job）。
+//   - **必须指向真实主体**：`subject_kind` / `subject_id` 二选一（run / skill_job /
+//     definition）。
 //     run 主体仍由 `run_id` 外键兜底（内存实现在写入前显式查）；技能主体由
 //     `run.skill_jobs` 的行证明——两张表共用同一套证据字段语义，不再让两份账分家
 //     （ADR 0005 的合并记录）。
@@ -97,6 +98,14 @@ const (
 	// 周期查，挂在某条 backtest run 上会伪造出一条不相干的主体关系。快照本体是
 	// core 的只读端点产物，本表只存摘要，不存第二本快照账（设计 D-7 / §4.4）。
 	EvidenceKindActualVsExpected EvidenceKind = "actual_vs_expected"
+	// EvidenceKindRevalidationTrigger 是八类再验证触发的观测事实（V3 M3c T13）：
+	// 载荷就是 contracts `lifecycle.Trigger` 原文（含派生指纹 `trigger_hash`）。
+	//
+	// 主体是**策略定义**（`subject_kind=definition`），与五维快照同一条纪律：触发按
+	// `definition_hash` 判，挂在某条 run 上会伪造出一条不相干的主体关系。一条记录 =
+	// 一次「判据命中与否」的观测（`not_fired` 也是合法记录），**不是**状态迁移——
+	// `lifecycle.Trigger` 形状上没有 `to`（设计 §4.3 规则 6 / D-5）。
+	EvidenceKindRevalidationTrigger EvidenceKind = "revalidation_trigger"
 )
 
 // 证据主体类型。加这两维之前，主体只能由 `run_id` 表达（隐含 = run）；
@@ -246,6 +255,9 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 		case EvidenceKindActualVsExpected:
 			return fmt.Errorf("%w: %s evidence requires subject_kind=%q and subject_id (= definition_hash)",
 				ErrInvalidInput, rec.Kind, SubjectKindDefinition)
+		case EvidenceKindRevalidationTrigger:
+			return fmt.Errorf("%w: %s evidence requires subject_kind=%q and subject_id (= definition_hash)",
+				ErrInvalidInput, rec.Kind, SubjectKindDefinition)
 		}
 		if runID == "" {
 			return fmt.Errorf("%w: run_id is required", ErrInvalidInput)
@@ -266,6 +278,9 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 		if rec.Kind == EvidenceKindActualVsExpected {
 			return fmt.Errorf("%w: kind %q requires subject_kind=%q, got %q", ErrInvalidInput, rec.Kind, SubjectKindDefinition, kind)
 		}
+		if rec.Kind == EvidenceKindRevalidationTrigger {
+			return fmt.Errorf("%w: kind %q requires subject_kind=%q, got %q", ErrInvalidInput, rec.Kind, SubjectKindDefinition, kind)
+		}
 		if runID == "" {
 			runID = id
 		}
@@ -283,8 +298,9 @@ func prepareEvidenceSubject(rec *EvidenceRecord) error {
 		}
 		rec.SubjectKind, rec.SubjectID, rec.RunID = kind, id, ""
 	case SubjectKindDefinition:
-		if rec.Kind != EvidenceKindActualVsExpected {
-			return fmt.Errorf("%w: subject_kind %q requires kind=%q, got %q", ErrInvalidInput, kind, EvidenceKindActualVsExpected, rec.Kind)
+		if rec.Kind != EvidenceKindActualVsExpected && rec.Kind != EvidenceKindRevalidationTrigger {
+			return fmt.Errorf("%w: subject_kind %q requires kind=%q or %q, got %q",
+				ErrInvalidInput, kind, EvidenceKindActualVsExpected, EvidenceKindRevalidationTrigger, rec.Kind)
 		}
 		if runID != "" {
 			return fmt.Errorf("%w: definition-subject evidence must not carry run_id %q (its subject is a strategy definition)",
@@ -326,6 +342,8 @@ func validateEvidencePayload(rec *EvidenceRecord, obj map[string]json.RawMessage
 		return validateSkillPayload(obj)
 	case EvidenceKindActualVsExpected:
 		return validateActualVsExpectedPayload(rec.SubjectID, obj)
+	case EvidenceKindRevalidationTrigger:
+		return validateRevalidationTriggerPayload(rec.SubjectID, rec.Payload)
 	default:
 		return fmt.Errorf("%w: unknown evidence kind %q", ErrInvalidInput, rec.Kind)
 	}

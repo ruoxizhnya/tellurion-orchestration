@@ -108,12 +108,13 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	if !strings.Contains(normalized, "CREATE INDEX IF NOT EXISTS evidence_attempts_run_idx ON run.evidence_attempts") {
 		t.Fatal("evidence_attempts run_id index is missing")
 	}
-	// I-V24.P6 / I-V25.P4 / ADR 0005 / V-25.P2 / V3 M2 T2：证据词表要在**库侧**放行
-	// reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill
-	// / batch_event_diff / investment_validation / technical_validation
-	// （Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
-	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected'))") {
-		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation / dual_run_diff / actual_vs_expected")
+	// I-V24.P6 / I-V25.P4 / ADR 0005 / V-25.P2 / V3 M2 T2 / V3 M3a T2 / V3 M3b T10 /
+	// V3 M3c T13：证据词表要在**库侧**放行 reuse / reuse_conflict / shadow /
+	// shadow_comparison / shadow_spec / oos / skill / batch_event_diff /
+	// investment_validation / technical_validation / dual_run_diff / actual_vs_expected /
+	// revalidation_trigger（Go 侧校验不能代替库侧约束，否则手写库的记录会绕过门禁）。
+	if !strings.Contains(normalized, "CHECK (kind IN ('replay','correlation','reuse','reuse_conflict','shadow','shadow_comparison','shadow_spec','oos','skill','batch_event_diff','investment_validation','technical_validation','dual_run_diff','actual_vs_expected','revalidation_trigger'))") {
+		t.Fatal("run_evidence kind allowlist must include reuse / reuse_conflict / shadow / shadow_comparison / shadow_spec / oos / skill / batch_event_diff / investment_validation / technical_validation / dual_run_diff / actual_vs_expected / revalidation_trigger")
 	}
 	// 词表只能有**最终形态**这一版：迁移每启动重放一遍，若还留着更窄的中间态
 	// （比如只到 reuse、或只到 shadow 的那一版），库里已有更宽的 kind 行时重放会在
@@ -136,7 +137,7 @@ func TestMigrationsCoverAllRunTables(t *testing.T) {
 	}
 	// 跳过条件必须点名新增值（M0 补 shadow_comparison/shadow_spec/oos，M2 T2 补三份报告类）：
 	// 只查其中一两个会让「补一半」的库继续静默留在旧词表。
-	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation", "dual_run_diff", "actual_vs_expected"} {
+	for _, kind := range []string{"shadow_comparison", "shadow_spec", "''oos''", "batch_event_diff", "investment_validation", "technical_validation", "dual_run_diff", "actual_vs_expected", "revalidation_trigger"} {
 		if !strings.Contains(normalized, "position('"+kind+"' in have)") {
 			t.Fatalf("vocabulary upgrade guard must test %q in the existing constraint definition", kind)
 		}
