@@ -562,6 +562,14 @@ func researchCalendar(dataURL, dataToken string) (research.CalendarSource, error
 	return cal, nil
 }
 
+// skillSubmitTimeout 覆盖 coreskill.DefaultTimeout（30s）的生产取值。
+//
+// C1（2026-12-12）：异步提交在 core 侧要过参数锁定闸门、建 job 并落库，30s 在
+// 有排队/GC 抖动时会把一次**已提交**的请求误报成 core_unreachable（可重试），
+// 重试虽然由幂等键兜住，但诊断上会读成对端不可达。提交本身不跑回测，取 2 分钟
+// 足够宽裕；真正的运行预算由 core 的 job 自己掌握。
+const skillSubmitTimeout = 2 * time.Minute
+
 // skillExecutor 按配置构造技能执行端（core 的 `POST /api/backtest`）。
 //
 // URL 空 ⇒ nil：调用方据此**不注册**技能面、不启动宿主。与 analyticsRunner 同一条
@@ -570,7 +578,7 @@ func skillExecutor(baseURL, token string) (queue.SkillExecutor, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, nil
 	}
-	client, err := coreskill.New(baseURL, coreskill.Options{Token: token})
+	client, err := coreskill.New(baseURL, coreskill.Options{Token: token, Timeout: skillSubmitTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("core backtest: %w", err)
 	}

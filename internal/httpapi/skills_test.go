@@ -33,8 +33,31 @@ const skillHTTPBody = `{
 	"skill_name": "grid-search",
 	"skill_version": "1.2.0",
 	"locked_params": {"fill_timing":"next_open","slippage_rate":0.00030,"commission_rate":0.0001},
-	"backtest": {"strategy_id":"s-1","start_date":"2026-01-01"}
+	"backtest": {"strategy_id":"s-1","universe":"600000.SH","start_date":"2026-01-01"}
 }`
+
+// TestSkillHTTPBodyCarriesCoreAsyncShape 钉住夹具与真实 core 的异步形状一致
+// （C1，2026-12-12）：core 的 `classifyBacktestRequest` 要求 `strategy_id` 与
+// `universe` 两件套齐全，缺 universe 直接 400「async backtest requires
+// universe」。此前夹具只有 strategy_id，fake core 不回 400，只有接真 core 才暴露。
+func TestSkillHTTPBodyCarriesCoreAsyncShape(t *testing.T) {
+	var envelope struct {
+		Backtest map[string]json.RawMessage `json:"backtest"`
+	}
+	if err := json.Unmarshal([]byte(skillHTTPBody), &envelope); err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+	for _, field := range []string{"strategy_id", "universe"} {
+		var s string
+		raw, ok := envelope.Backtest[field]
+		if !ok {
+			t.Fatalf("fixture backtest missing %q: %s", field, skillHTTPBody)
+		}
+		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+			t.Fatalf("fixture backtest.%s = %s (err %v), want non-empty string", field, raw, err)
+		}
+	}
+}
 
 func TestSubmitSkillHTTP(t *testing.T) {
 	t.Run("新建 202 且回技能身份", func(t *testing.T) {
@@ -132,7 +155,7 @@ func TestSubmitSkillHTTP(t *testing.T) {
 		}
 		other := `{"idempotency_key":"skill-http-1","skill_name":"grid-search","skill_version":"1.2.0",
 			"locked_params":{"fill_timing":"next_open","slippage_rate":0.001,"commission_rate":0.0001},
-			"backtest":{"strategy_id":"s-1","start_date":"2026-01-01"}}`
+			"backtest":{"strategy_id":"s-1","universe":"600000.SH","start_date":"2026-01-01"}}`
 		code, resp := do(t, s, "POST", "/api/runs/skills", other)
 		if code != http.StatusConflict {
 			t.Fatalf("conflicting submit = %d, want 409 (body %s)", code, resp)

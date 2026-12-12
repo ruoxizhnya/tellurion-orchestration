@@ -141,7 +141,7 @@ func TestHostRetryCreatesSingleCoreRun(t *testing.T) {
 		SkillName:      "grid-search",
 		SkillVersion:   "1.2.0",
 		LockedParams:   []byte(`{"fill_timing":"next_open","slippage_rate":0.00030,"commission_rate":0.0001}`),
-		Request:        []byte(`{"strategy_id":"s-1","start_date":"2026-01-01"}`),
+		Request:        []byte(`{"strategy_id":"s-1","universe":"600000.SH","start_date":"2026-01-01"}`),
 		SubmittedBy:    "svc-core",
 	})
 	if err != nil || !created {

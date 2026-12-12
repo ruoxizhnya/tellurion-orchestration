@@ -203,13 +203,22 @@ func upstreamCodeAndMessage(status int, raw []byte) (string, string) {
 	return fmt.Sprintf("core_status_%d", status), message
 }
 
-// parseOutcome 解析 2xx 的结论体：`{id, status, ...}`（contracts.BacktestResponse）。
+// parseOutcome 解析 2xx 的结论体，覆盖 core 的两种合法形状：
 //
-// 2xx 但没有 id 视为**不可重试**失败：重试可能再造一个 core run，而这条结论又
-// 无法挂到任何 run 上（证据缺一维）。
+//   - 同步腿 200：`{id, status}`（contracts.BacktestResponse）；
+//   - 异步腿 202：`{job_id, status:"pending", queued:true, ...}`（CORE-BACKTEST-REQUEST-UNION）。
+//
+// 202 异步腿**不轮询**（C1 裁决，2026-12-12）：技能执行的结论是「core 已受理并
+// 建出 job」，`result_status=completed` 表示这段提交成功，`core_run_id` 指向
+// core 的 job，后续跑没跑完由 core 的读面回答——把提交说成「已完成」会伪造
+// 一个本仓没有观测过的结论，而在本仓内轮询等于把一次技能执行拉长成整段回测。
+//
+// 2xx 但两种 id 都没有视为**不可重试**失败：重试可能再造一个 core run，而这条
+// 结论又无法挂到任何 run 上（证据缺一维）。
 func parseOutcome(status int, raw []byte, replay bool) (queue.SkillOutcome, error) {
 	var body struct {
 		ID     string `json:"id"`
+		JobID  string `json:"job_id"`
 		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -217,7 +226,11 @@ func parseOutcome(status int, raw []byte, replay bool) (queue.SkillOutcome, erro
 			Retryable: false, Code: "core_response_invalid", Message: err.Error(), UpstreamStatus: status,
 		}
 	}
-	if strings.TrimSpace(body.ID) == "" {
+	runID := strings.TrimSpace(body.ID)
+	if runID == "" {
+		runID = strings.TrimSpace(body.JobID)
+	}
+	if runID == "" {
 		return queue.SkillOutcome{}, &queue.SkillExecError{
 			Retryable: false, Code: "core_response_invalid",
 			Message: "core accepted the request but returned no run id", UpstreamStatus: status,
@@ -225,9 +238,12 @@ func parseOutcome(status int, raw []byte, replay bool) (queue.SkillOutcome, erro
 	}
 	switch strings.TrimSpace(body.Status) {
 	case "", "completed", "ok":
-		return queue.SkillOutcome{ResultStatus: queue.ResultCompleted, CoreRunID: body.ID, Replayed: replay}, nil
+		return queue.SkillOutcome{ResultStatus: queue.ResultCompleted, CoreRunID: runID, Replayed: replay}, nil
+	case "pending", "queued", "running", "accepted":
+		// 异步腿的「已受理」：job 已建出，本仓拿到可追的 id 即视为提交成功。
+		return queue.SkillOutcome{ResultStatus: queue.ResultCompleted, CoreRunID: runID, Replayed: replay}, nil
 	case "invalid":
-		return queue.SkillOutcome{ResultStatus: queue.ResultInvalid, CoreRunID: body.ID, Replayed: replay}, nil
+		return queue.SkillOutcome{ResultStatus: queue.ResultInvalid, CoreRunID: runID, Replayed: replay}, nil
 	default:
 		// `failed` 等：对端跑完了但结论是失败。重试同一份输入不会改变结论。
 		return queue.SkillOutcome{}, &queue.SkillExecError{

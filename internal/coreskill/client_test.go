@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"tellurion-orchestration/internal/coreskill"
 	"tellurion-orchestration/internal/queue"
@@ -18,7 +19,7 @@ const verbatimLocked = `{"fill_timing":"next_open", "slippage_rate":0.00030,"com
 // TestExecuteInjectsLockedParamsVerbatim 钉住「原样下发」：请求体里的
 // `locked_params` 与技能行上的**原字节**逐字节相同，且请求对象原样跟在后面。
 func TestExecuteInjectsLockedParamsVerbatim(t *testing.T) {
-	backtest := `{"strategy_id":"s-1","start_date":"2026-01-01","initial_capital":100000}`
+	backtest := `{"strategy_id":"s-1","universe":"600000.SH","start_date":"2026-01-01","initial_capital":100000}`
 
 	var gotBody []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +139,68 @@ func TestExecuteNetworkFailureIsRetryable(t *testing.T) {
 	var se *queue.SkillExecError
 	if !asExecError(err, &se) || !se.Retryable || se.Code != "core_unreachable" {
 		t.Fatalf("err = %v, want retryable core_unreachable", err)
+	}
+}
+
+// TestExecuteAcceptsAsync202JobID 钉住 core 异步腿的真实响应形状（C1）：
+// `POST /api/backtest` 的 `strategy_id + universe` 形状回 202 + `job_id`
+// （不是同步腿的 `id`）。202 不轮询——job_id = 「已受理」的证据，本仓把它
+// 挂成 core_run_id 后即收尾。
+func TestExecuteAcceptsAsync202JobID(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"job_id":"core-job-7","status":"pending","queued":true,"idempotent_replay":false}`))
+	}))
+	defer srv.Close()
+
+	client, err := coreskill.New(srv.URL)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	backtest := `{"strategy_id":"s-1","universe":"600000.SH","start_date":"2026-01-01"}`
+	outcome, err := client.Execute(context.Background(), queue.SkillJob{
+		LockedParams: []byte(verbatimLocked),
+		RequestJSON:  []byte(backtest),
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.ResultStatus != queue.ResultCompleted || outcome.CoreRunID != "core-job-7" {
+		t.Fatalf("outcome = %+v, want completed / core-job-7（202 只算已受理）", outcome)
+	}
+	// 请求体必须带 core 异步形状的两件套（缺 universe 会被真 core 400）。
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal(gotBody, &sent); err != nil {
+		t.Fatalf("request body is not JSON: %v (%s)", err, gotBody)
+	}
+	for _, field := range []string{"strategy_id", "universe"} {
+		var s string
+		if err := json.Unmarshal(sent[field], &s); err != nil || s == "" {
+			t.Fatalf("request body.%s = %s, want non-empty string", field, sent[field])
+		}
+	}
+}
+
+// TestExecuteHonorsTimeoutOption：装配侧覆盖 DefaultTimeout 的旋钮必须真的生效
+// （生产装配用 skillSubmitTimeout，见 cmd/orchestrationservice）。
+func TestExecuteHonorsTimeoutOption(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"id":"core-run-1","status":"completed"}`))
+	}))
+	defer srv.Close()
+
+	client, err := coreskill.New(srv.URL, coreskill.Options{Timeout: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = client.Execute(context.Background(), queue.SkillJob{LockedParams: []byte(`{}`), RequestJSON: []byte(`{}`)})
+	var se *queue.SkillExecError
+	if !asExecError(err, &se) || !se.Retryable || se.Code != "core_unreachable" {
+		t.Fatalf("err = %v, want retryable core_unreachable（注入的 20ms 超时必须生效）", err)
 	}
 }
 
