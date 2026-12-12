@@ -161,9 +161,74 @@ func TestPGSkillJobsNonRetryableFailure(t *testing.T) {
 		t.Fatalf("attempts = %d, want 0（确定拒绝不消耗预算）", row.Attempts)
 	}
 
-	// 非 owner 写回：租约已释放 → ErrLeaseLost（不许别的进程替它收尾）。
+	// 非 owner 写回：行已终态 → ErrInvalidTransition（不是租约判据；
+	// 运行中/租约过期两态见 TestPGSkillJobsNonOwnerFencing）。
 	if err := store.FailSkill(ctx, job.ID, "w-other", "x", "y"); !errors.Is(err, queue.ErrInvalidTransition) {
 		t.Fatalf("fail by other worker = %v, want ErrInvalidTransition（已终态）", err)
+	}
+}
+
+// TestPGSkillJobsNonOwnerFencing 钉住租约 fencing 的两种状态：原 worker 仍持
+// 有效租约、以及租约已过期。两种情况都必须 ErrLeaseLost，而不是落到终态检查
+// 的 ErrInvalidTransition——后者只能证明「行已经不在 running」，证明不了
+// 「非 owner 不能替它收尾」。
+func TestPGSkillJobsNonOwnerFencing(t *testing.T) {
+	ctx := context.Background()
+	base := newStore(t)
+	store := base.SkillJobs(pgstore.Options{DefaultMaxAttempts: 3})
+	job := enqueueSkill(t, store, "pg-skill-fencing", 3)
+
+	claimed, err := store.ClaimSkill(ctx, "w-owner", time.Minute)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimSkill = %v / %v", claimed, err)
+	}
+
+	// ① 原 worker 仍持有效租约：非 owner 的 complete / fail / retry 全部 ErrLeaseLost。
+	if err := store.CompleteSkill(ctx, job.ID, "w-other", queue.SkillOutcome{
+		ResultStatus: queue.ResultCompleted, CoreRunID: "core-run-x",
+	}); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("non-owner complete = %v, want ErrLeaseLost（租约仍有效）", err)
+	}
+	if err := store.FailSkill(ctx, job.ID, "w-other", "x", "y"); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("non-owner fail = %v, want ErrLeaseLost（租约仍有效）", err)
+	}
+	if _, err := store.RetrySkill(ctx, job.ID, "w-other", "core_5xx", "y"); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("non-owner retry = %v, want ErrLeaseLost（租约仍有效）", err)
+	}
+	row, err := store.GetSkill(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("GetSkill: %v", err)
+	}
+	if row.Status != queue.RunRunning || row.WorkerID != "w-owner" || row.Attempts != 0 {
+		t.Fatalf("row after fenced writes = %+v, want running / w-owner / attempts 0", row)
+	}
+
+	// ② 租约过期（确定性地把 lease_until 拨到过去，不 sleep）：owner 自己也不能再写。
+	if _, err := base.Pool().Exec(ctx, `
+		UPDATE run.skill_jobs SET lease_until = now() - interval '1 minute' WHERE id = $1`,
+		job.ID); err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if err := store.CompleteSkill(ctx, job.ID, "w-owner", queue.SkillOutcome{
+		ResultStatus: queue.ResultCompleted, CoreRunID: "core-run-x",
+	}); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("owner complete after expiry = %v, want ErrLeaseLost", err)
+	}
+	if err := store.FailSkill(ctx, job.ID, "w-owner", "x", "y"); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("owner fail after expiry = %v, want ErrLeaseLost", err)
+	}
+	if _, err := store.RetrySkill(ctx, job.ID, "w-owner", "core_5xx", "y"); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Fatalf("owner retry after expiry = %v, want ErrLeaseLost", err)
+	}
+
+	// ③ 租约过期只挡住写回，不挡住回收：Reap 后回 pending，另一个 worker 能领取。
+	n, err := store.ReapExpiredSkills(ctx, time.Now().UTC())
+	if err != nil || n != 1 {
+		t.Fatalf("ReapExpiredSkills = %d / %v, want 1", n, err)
+	}
+	reclaimed, err := store.ClaimSkill(ctx, "w-next", time.Minute)
+	if err != nil || reclaimed == nil || reclaimed.ID != job.ID || reclaimed.WorkerID != "w-next" {
+		t.Fatalf("reclaim after reap = %+v / %v, want the job held by w-next", reclaimed, err)
 	}
 }
 
